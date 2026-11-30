@@ -745,8 +745,19 @@ ZHIHU_DOCUMENT_INFO_SCRIPT = r"""
       let answerBodyLength = 0;
       for (const bodyElement of item.querySelectorAll('.RichContent-inner')) {
         if (bodyElement.closest('.AnswerItem') !== item || !isVisible(bodyElement)) continue;
-        const bodyText = (bodyElement.innerText || bodyElement.textContent || '').trim();
-        answerBodyLength = Math.max(answerBodyLength, bodyText.length);
+        let bodyText = bodyElement.innerText || '';
+        if (bodyElement.querySelector('.AnswerItem')) {
+          const ownText = [];
+          const walker = document.createTreeWalker(bodyElement, NodeFilter.SHOW_TEXT);
+          for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+            const parent = node.parentElement;
+            if (parent.closest('.AnswerItem') === item && isVisible(parent)) {
+              ownText.push(node.nodeValue);
+            }
+          }
+          bodyText = ownText.join('');
+        }
+        answerBodyLength = Math.max(answerBodyLength, bodyText.trim().length);
       }
       if (!candidateIds.has(normalizeId(answerId))) continue;
       answerItems.push({
