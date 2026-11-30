@@ -14,6 +14,7 @@ __pycache__/
 
 # Local secrets and machine-specific runtime config.
 config.toml
+/.local-signing/
 
 # Cloudflare local runtime data and deployment secrets.
 cloud/.wrangler/
