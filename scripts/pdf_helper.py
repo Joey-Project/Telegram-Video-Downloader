@@ -2,8 +2,13 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import errno
+import fcntl
 import html as html_lib
+import os
 import re
+import stat
+import sys
 import urllib.request
 from contextlib import suppress
 from dataclasses import dataclass
@@ -34,6 +39,239 @@ PLACEHOLDER_IMAGE_SOURCE_TOKENS = (
     "loading",
     "pixel",
 )
+ZHIHU_HOSTS = frozenset({"zhihu.com", "www.zhihu.com", "zhuanlan.zhihu.com"})
+ZHIHU_PROFILE_RELATIVE_PATH = Path(".config/telegram-video-downloader/zhihu-chrome")
+ZHIHU_PROFILE_LOCK_NAME = ".telegram-login.lock"
+ZHIHU_PRINT_CSS = """
+@media print {
+  .AppHeader,
+  .ColumnPageHeader {
+    display: none !important;
+  }
+
+  html,
+  body {
+    background: #fff !important;
+  }
+}
+"""
+
+
+class ZhihuPdfError(RuntimeError):
+    """A fixed, non-sensitive error suitable for the PDF helper CLI."""
+
+
+def _zhihu_url_parts(url: str):
+    try:
+        parsed = urlparse(url)
+        hostname = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        return None
+
+    if (
+        parsed.scheme.lower() != "https"
+        or hostname is None
+        or hostname.lower() not in ZHIHU_HOSTS
+        or parsed.username is not None
+        or parsed.password is not None
+        or "@" in parsed.netloc
+        or parsed.netloc.endswith(":")
+        or port not in (None, 443)
+    ):
+        return None
+
+    return parsed
+
+
+def is_zhihu_site_url(url: str) -> bool:
+    return _zhihu_url_parts(url) is not None
+
+
+def _is_positive_decimal(value: str) -> bool:
+    return bool(value) and value.isascii() and value.isdecimal() and any(
+        digit != "0" for digit in value
+    )
+
+
+def _zhihu_route_identity(url: str) -> tuple[str, ...] | None:
+    parsed = _zhihu_url_parts(url)
+    if parsed is None:
+        return None
+
+    post_match = re.fullmatch(r"/p/([0-9]+)/?", parsed.path)
+    if post_match and _is_positive_decimal(post_match.group(1)):
+        return ("post", post_match.group(1).lstrip("0"))
+
+    question_match = re.fullmatch(
+        r"/question/([0-9]+)(?:/answer/([0-9]+))?/?", parsed.path
+    )
+    if not question_match:
+        return None
+
+    question_id, answer_id = question_match.groups()
+    if not _is_positive_decimal(question_id):
+        return None
+    if answer_id is not None and not _is_positive_decimal(answer_id):
+        return None
+    return (
+        "question",
+        question_id.lstrip("0"),
+        answer_id.lstrip("0") if answer_id is not None else "",
+    )
+
+
+def is_zhihu_article_url(url: str) -> bool:
+    return _zhihu_route_identity(url) is not None
+
+
+def _private_directory_info(path: Path) -> os.stat_result | None:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise ZhihuPdfError("Zhihu browser profile is unavailable; PDF was not created") from None
+
+    if (
+        not stat.S_ISDIR(info.st_mode)
+        or stat.S_IMODE(info.st_mode) != 0o700
+        or info.st_uid != os.getuid()
+    ):
+        raise ZhihuPdfError("Zhihu browser profile is unavailable; PDF was not created")
+    return info
+
+
+def safe_zhihu_profile(profile: Path | None = None) -> Path | None:
+    use_default_profile = profile is None
+    profile = profile or (Path.home() / ZHIHU_PROFILE_RELATIVE_PATH)
+    parent_info = _private_directory_info(profile.parent)
+    if parent_info is None:
+        return None
+    if use_default_profile:
+        try:
+            canonical_parent = profile.parent.resolve(strict=True)
+        except (OSError, RuntimeError):
+            raise ZhihuPdfError(
+                "Zhihu browser profile is unavailable; PDF was not created"
+            ) from None
+        if canonical_parent != profile.parent.absolute():
+            raise ZhihuPdfError("Zhihu browser profile is unavailable; PDF was not created")
+
+    profile_info = _private_directory_info(profile)
+    if profile_info is None:
+        return None
+    if use_default_profile:
+        try:
+            canonical_profile = profile.resolve(strict=True)
+        except (OSError, RuntimeError):
+            raise ZhihuPdfError(
+                "Zhihu browser profile is unavailable; PDF was not created"
+            ) from None
+        if canonical_profile != profile.absolute():
+            raise ZhihuPdfError("Zhihu browser profile is unavailable; PDF was not created")
+
+    default_info = _private_directory_info(profile / "Default")
+    if default_info is None:
+        # Do not let Chrome create a missing profile directory as a side effect.
+        return None
+    return profile
+
+
+class ZhihuProfileLock:
+    def __init__(self, lock_fd: int, directory_fd: int) -> None:
+        self._lock_fd = lock_fd
+        self._directory_fd = directory_fd
+
+    def close(self) -> None:
+        if self._lock_fd < 0:
+            return
+        with suppress(OSError):
+            fcntl.flock(self._lock_fd, fcntl.LOCK_UN)
+        with suppress(OSError):
+            os.close(self._lock_fd)
+        self._lock_fd = -1
+        with suppress(OSError):
+            os.close(self._directory_fd)
+        self._directory_fd = -1
+
+
+def acquire_zhihu_profile_lock(profile: Path) -> ZhihuProfileLock:
+    safe_profile = safe_zhihu_profile(profile)
+    if safe_profile is None:
+        raise ZhihuPdfError("Zhihu browser profile is unavailable; PDF was not created")
+
+    expected = safe_profile.lstat()
+    directory_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | os.O_NOFOLLOW
+    try:
+        directory_fd = os.open(safe_profile, directory_flags)
+    except OSError:
+        raise ZhihuPdfError("Zhihu browser profile is unavailable; PDF was not created") from None
+
+    lock_fd = -1
+    try:
+        opened = os.fstat(directory_fd)
+        if (
+            not stat.S_ISDIR(opened.st_mode)
+            or opened.st_dev != expected.st_dev
+            or opened.st_ino != expected.st_ino
+            or opened.st_uid != os.getuid()
+            or stat.S_IMODE(opened.st_mode) != 0o700
+        ):
+            raise ZhihuPdfError("Zhihu browser profile is unavailable; PDF was not created")
+
+        lock_flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+        created = False
+        try:
+            lock_fd = os.open(
+                ZHIHU_PROFILE_LOCK_NAME,
+                lock_flags,
+                0o600,
+                dir_fd=directory_fd,
+            )
+            created = True
+        except FileExistsError:
+            lock_fd = os.open(
+                ZHIHU_PROFILE_LOCK_NAME,
+                os.O_RDWR | os.O_NONBLOCK | os.O_NOFOLLOW,
+                dir_fd=directory_fd,
+            )
+
+        if created:
+            os.fchmod(lock_fd, 0o600)
+        lock_info = os.fstat(lock_fd)
+        if (
+            not stat.S_ISREG(lock_info.st_mode)
+            or stat.S_IMODE(lock_info.st_mode) != 0o600
+            or lock_info.st_uid != os.getuid()
+            or lock_info.st_nlink != 1
+        ):
+            raise ZhihuPdfError("Zhihu browser profile is unavailable; PDF was not created")
+
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EAGAIN):
+                raise ZhihuPdfError(
+                    "Zhihu browser profile is in use; PDF was not created"
+                ) from None
+            raise
+
+        return ZhihuProfileLock(lock_fd, directory_fd)
+    except ZhihuPdfError:
+        if lock_fd >= 0:
+            with suppress(OSError):
+                os.close(lock_fd)
+        with suppress(OSError):
+            os.close(directory_fd)
+        raise
+    except OSError:
+        if lock_fd >= 0:
+            with suppress(OSError):
+                os.close(lock_fd)
+        with suppress(OSError):
+            os.close(directory_fd)
+        raise ZhihuPdfError("Zhihu browser profile is unavailable; PDF was not created") from None
 
 
 def safe_stem(title: str, url: str, max_length: int = 96) -> str:
@@ -403,6 +641,100 @@ async def scroll_until_stable(page, max_rounds: int = 80, stable_rounds: int = 3
     await page.wait_for_timeout(500)
 
 
+ZHIHU_DOCUMENT_INFO_SCRIPT = """
+(kind) => {
+  const isVisible = (element) => {
+    const style = window.getComputedStyle(element);
+    const rect = element.getBoundingClientRect();
+    return style.display !== 'none' && style.visibility !== 'hidden' &&
+      Number(style.opacity) !== 0 && rect.width > 0 && rect.height > 0;
+  };
+  const visibleText = (selectors) => {
+    for (const selector of selectors) {
+      for (const element of document.querySelectorAll(selector)) {
+        if (!isVisible(element)) continue;
+        const text = (element.innerText || element.textContent || '')
+          .replace(/\\s+/g, ' ').trim();
+        if (text) return text;
+      }
+    }
+    return '';
+  };
+  const titleSelectors = kind === 'post'
+    ? ['.Post-Title', '.PostHeader-title', '.Post-Main h1']
+    : ['.QuestionHeader-title'];
+  const bodySelectors = kind === 'post'
+    ? ['.Post-RichText', '.Post-Main .RichText']
+    : ['.QuestionRichText', '.AnswerItem .RichContent-inner'];
+  const title = visibleText(titleSelectors);
+  const body = visibleText(bodySelectors);
+  return { title, bodyLength: body.length };
+}
+"""
+
+ZHIHU_PREPARE_PRINT_SCRIPT = """
+(title) => {
+  document.title = title;
+  let style = document.getElementById('telegram-pdf-zhihu-print-style');
+  if (!style) {
+    style = document.createElement('style');
+    style.id = 'telegram-pdf-zhihu-print-style';
+    document.head.appendChild(style);
+  }
+  style.textContent = `%s`;
+}
+""" % ZHIHU_PRINT_CSS
+
+
+async def validate_zhihu_page(page, response, source_url: str) -> str:
+    status = getattr(response, "status", None)
+    if not isinstance(status, int) or not 200 <= status < 300:
+        if status == 401:
+            raise ZhihuPdfError("Zhihu login is required (401); PDF was not created")
+        if status == 403:
+            raise ZhihuPdfError("Zhihu access is restricted (403); PDF was not created")
+        if status == 429:
+            raise ZhihuPdfError("Zhihu rate limited the request (429); PDF was not created")
+        if status == 404:
+            raise ZhihuPdfError("Zhihu article was unavailable (404); PDF was not created")
+        raise ZhihuPdfError("Zhihu returned an error; PDF was not created")
+
+    final_url = getattr(page, "url", "")
+    if not is_zhihu_site_url(final_url):
+        raise ZhihuPdfError("Zhihu redirected outside the supported site; PDF was not created")
+    requested_identity = _zhihu_route_identity(source_url)
+    final_identity = _zhihu_route_identity(final_url)
+    if final_identity is None:
+        final_path = urlparse(final_url).path.lower()
+        if re.fullmatch(r"/(?:signin|sign-in|login)/?", final_path):
+            raise ZhihuPdfError("Zhihu login is required; PDF was not created")
+        raise ZhihuPdfError("Zhihu verification or content was unavailable; PDF was not created")
+    if final_identity != requested_identity:
+        raise ZhihuPdfError("Zhihu redirected to a different article; PDF was not created")
+
+    info = await page.evaluate(ZHIHU_DOCUMENT_INFO_SCRIPT, final_identity[0])
+    title = re.sub(r"\s+", " ", str(info.get("title", ""))).strip()
+    try:
+        body_length = int(info.get("bodyLength", 0))
+    except (TypeError, ValueError):
+        body_length = 0
+    if not title or body_length <= 0:
+        raise ZhihuPdfError("Zhihu article content was unavailable; PDF was not created")
+    return title
+
+
+async def capture_zhihu_page_pdf(page, response, output_dir: Path, source_url: str) -> Path:
+    title = await validate_zhihu_page(page, response, source_url)
+    await scroll_until_stable(page)
+    await wait_for_images(page)
+    await scroll_until_stable(page, max_rounds=20, stable_rounds=2)
+
+    # Recheck after lazy loading in case the page navigated away during capture.
+    title = await validate_zhihu_page(page, response, source_url)
+    await page.evaluate(ZHIHU_PREPARE_PRINT_SCRIPT, title)
+    return await print_page_pdf(page, output_dir, title, source_url)
+
+
 async def print_page_pdf(page, output_dir: Path, title: str, url: str) -> Path:
     reservation = reserve_unique_pdf_path(output_dir, title, url)
     try:
@@ -531,12 +863,73 @@ async def render_snapshot_pdf(browser, url: str, output_dir: Path) -> Path:
             await snapshot_context.close()
 
 
+async def render_zhihu_page(page, url: str, output_dir: Path, timeout_error_type) -> Path:
+    try:
+        response = await page.goto(url, wait_until="domcontentloaded", timeout=60_000)
+        with suppress(timeout_error_type):
+            await page.wait_for_load_state("networkidle", timeout=15_000)
+        return await capture_zhihu_page_pdf(page, response, output_dir, url)
+    except ZhihuPdfError:
+        raise
+    except Exception:
+        raise ZhihuPdfError("Zhihu page could not be rendered; PDF was not created") from None
+
+
 async def render_pdf(url: str, output_dir: Path, chrome: Path) -> Path:
     from playwright.async_api import Error as PlaywrightError
     from playwright.async_api import TimeoutError as PlaywrightTimeoutError
     from playwright.async_api import async_playwright
 
     output_dir.mkdir(parents=True, exist_ok=True)
+
+    if is_zhihu_article_url(url):
+        async with async_playwright() as playwright:
+            profile = safe_zhihu_profile()
+            if profile is None:
+                try:
+                    browser = await playwright.chromium.launch(
+                        executable_path=str(chrome),
+                        headless=True,
+                        args=["--disable-gpu"],
+                    )
+                except Exception:
+                    raise ZhihuPdfError(
+                        "Zhihu page could not be rendered; PDF was not created"
+                    ) from None
+                try:
+                    page = await browser.new_page(viewport={"width": 1440, "height": 1000})
+                    return await render_zhihu_page(
+                        page, url, output_dir, PlaywrightTimeoutError
+                    )
+                finally:
+                    with suppress(PlaywrightError):
+                        await browser.close()
+
+            profile_lock = acquire_zhihu_profile_lock(profile)
+            try:
+                try:
+                    context = await playwright.chromium.launch_persistent_context(
+                        user_data_dir=str(profile),
+                        executable_path=str(chrome),
+                        headless=True,
+                        args=["--disable-gpu"],
+                        ignore_default_args=["--password-store=basic", "--use-mock-keychain"],
+                        viewport={"width": 1440, "height": 1000},
+                    )
+                except Exception:
+                    raise ZhihuPdfError(
+                        "Zhihu browser profile could not be opened; PDF was not created"
+                    ) from None
+                try:
+                    page = context.pages[0] if context.pages else await context.new_page()
+                    return await render_zhihu_page(
+                        page, url, output_dir, PlaywrightTimeoutError
+                    )
+                finally:
+                    with suppress(PlaywrightError):
+                        await context.close()
+            finally:
+                profile_lock.close()
 
     async def render_with_browser(executable_path: Path | None) -> Path:
         launch_options = {
@@ -586,7 +979,11 @@ def parse_args() -> argparse.Namespace:
 
 async def async_main() -> int:
     args = parse_args()
-    output_path = await render_pdf(args.url, args.output_dir, args.chrome)
+    try:
+        output_path = await render_pdf(args.url, args.output_dir, args.chrome)
+    except ZhihuPdfError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
     print(output_path)
     return 0
 

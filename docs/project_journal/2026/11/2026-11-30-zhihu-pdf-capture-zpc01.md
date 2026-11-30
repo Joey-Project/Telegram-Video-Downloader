@@ -1,0 +1,34 @@
+---
+id: 20261130-zpc01
+title: Save Zhihu articles and answers as PDF
+status: completed
+created: 2026-11-30
+updated: 2026-11-30
+branch: "wip/zhihu-pdf-capture"
+pr: ""
+supersedes: []
+superseded_by: ""
+---
+
+# Save Zhihu articles and answers as PDF
+
+## Scope
+
+- Route supported Zhihu article, question, and answer URLs through the same PDF
+  queue as WeChat. Keep explicit PDF domain configuration authoritative.
+- Use the Mac's dedicated Zhihu profile when available. Keep profile data local
+  and share its launch lock with the local site login command.
+- Require an actual article heading and body before printing. Report HTTP
+  restrictions, sign-in redirects, and unavailable content as failures.
+- Ship the default PDF helper with the Bot release so a deployed binary uses the
+  corresponding helper even when the canonical checkout is at another revision.
+
+## Verification
+
+- The provided Zhihu column URL returned HTTP 403 with error 40362 in the
+  anonymous browser. The dedicated Chrome session returned HTTP 200 and printed
+  13 pages with the article heading and four sampled paragraphs. The filename
+  and extracted PDF content were checked for account notification counts.
+- Mock Telegram covers a bare Zhihu URL from receipt through queue completion
+  and the PDF reply. Offline helper tests cover restricted pages, wrong-content
+  redirects, profile locking, and clean print titles.

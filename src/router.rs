@@ -371,16 +371,60 @@ where
 fn classify_auto_pdf_url(raw_url: &str, auto_pdf_domains: &[String]) -> Option<JobRequest> {
     let url = Url::parse(raw_url).ok()?;
     let host = url.host_str()?.to_ascii_lowercase();
+    let zhihu_related = domain_or_subdomain(&host, "zhihu.com");
+    if zhihu_related && !is_recognized_zhihu_article_url(&url, &host) {
+        return None;
+    }
+
     if auto_pdf_domains
         .iter()
         .any(|domain| domain_or_subdomain(&host, &domain.to_ascii_lowercase()))
     {
         Some(JobRequest::Pdf {
-            url: raw_url.to_string(),
+            // Keep the Python worker's URL classification aligned with the parsed
+            // path and port used for the Zhihu auto-route decision.
+            url: if zhihu_related {
+                url.to_string()
+            } else {
+                raw_url.to_string()
+            },
         })
     } else {
         None
     }
+}
+
+fn is_recognized_zhihu_article_url(url: &Url, host: &str) -> bool {
+    if url.scheme() != "https"
+        || url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || !matches!(host, "zhihu.com" | "www.zhihu.com" | "zhuanlan.zhihu.com")
+    {
+        return false;
+    }
+
+    let Some(path) = url.path().strip_prefix('/') else {
+        return false;
+    };
+    let mut segments: Vec<_> = path.split('/').collect();
+    if segments.last() == Some(&"") {
+        segments.pop();
+    }
+
+    match segments.as_slice() {
+        ["p", id] | ["question", id] => is_positive_decimal_id(id),
+        ["question", question_id, "answer", answer_id] => {
+            is_positive_decimal_id(question_id) && is_positive_decimal_id(answer_id)
+        }
+        _ => false,
+    }
+}
+
+fn is_positive_decimal_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.bytes().all(|byte| byte.is_ascii_digit())
+        && value.bytes().any(|byte| byte != b'0')
 }
 
 fn is_help_command(text: &str) -> bool {
@@ -538,7 +582,7 @@ mod tests {
     use super::*;
 
     fn auto_pdf_domains() -> Vec<String> {
-        vec!["mp.weixin.qq.com".to_string()]
+        vec!["mp.weixin.qq.com".to_string(), "zhihu.com".to_string()]
     }
 
     #[test]
@@ -925,6 +969,69 @@ mod tests {
             ),
             RouteResult::Jobs(vec![JobRequest::Pdf {
                 url: "https://mp.weixin.qq.com/s?__biz=abc&mid=1&idx=1#rd".to_string()
+            }])
+        );
+    }
+
+    #[test]
+    fn routes_only_recognized_zhihu_articles_to_auto_pdf() {
+        let eligible = [
+            "https://zhihu.com/p/123",
+            "https://zhihu.com:443/p/123",
+            "https://www.zhihu.com/question/123/",
+            "https://zhuanlan.zhihu.com/p/456?utm_source=chat",
+            "https://www.zhihu.com/question/123/answer/456?share=1",
+            "https://www.zhihu.com/old/../question/123",
+        ];
+        for input in eligible {
+            assert_eq!(
+                route_message(input, &auto_pdf_domains()),
+                RouteResult::Jobs(vec![JobRequest::Pdf {
+                    url: Url::parse(input).unwrap().to_string()
+                }]),
+                "{input}"
+            );
+        }
+
+        assert_eq!(
+            route_message(
+                "https://www.zhihu.com/question/123",
+                &["mp.weixin.qq.com".into()]
+            ),
+            RouteResult::UnsupportedLinks,
+            "removing zhihu.com from auto_domains disables its automatic PDF route"
+        );
+    }
+
+    #[test]
+    fn rejects_unrecognized_zhihu_auto_pdf_urls_but_keeps_explicit_pdf() {
+        let invalid = [
+            "http://www.zhihu.com/question/123",
+            "https://foo.zhihu.com/p/123",
+            "https://zhihu.com.evil.example/p/123",
+            "https://www.zhihu.com:444/question/123",
+            "https://user@www.zhihu.com/question/123",
+            "https://www.zhihu.com/signin",
+            "https://www.zhihu.com/people/alice",
+            "https://www.zhihu.com/account/unhuman",
+            "https://www.zhihu.com/question/0",
+            "https://www.zhihu.com/question/123/answer/0",
+            "https://www.zhihu.com/question/123/answer/456/extra",
+            "https://zhuanlan.zhihu.com/p/not-a-number",
+        ];
+
+        for input in invalid {
+            assert_eq!(
+                route_message(input, &auto_pdf_domains()),
+                RouteResult::UnsupportedLinks,
+                "{input}"
+            );
+        }
+
+        assert_eq!(
+            route_message("/pdf https://www.zhihu.com/signin", &auto_pdf_domains()),
+            RouteResult::Jobs(vec![JobRequest::Pdf {
+                url: "https://www.zhihu.com/signin".to_string()
             }])
         );
     }

@@ -7,12 +7,24 @@ async fn completed_pdf_reply_preserves_artifact_when_attachment_fails_e2e() {
     const PDF_BYTES: &[u8] = b"%PDF-1.7\nsynthetic PDF fixture\n";
     let expected_sha256 = format!("{:x}", sha2::Sha256::digest(PDF_BYTES));
 
-    for (case_index, (case, sender_succeeds, final_suffix)) in [
-        ("success", true, "Replied with the saved PDF."),
+    for (case_index, (case, text, sender_succeeds, final_suffix)) in [
+        (
+            "success",
+            "/pdf https://example.test/report.pdf",
+            true,
+            "Replied with the saved PDF.",
+        ),
         (
             "attachment-failure",
+            "/pdf https://example.test/report.pdf",
             false,
             "Telegram did not confirm delivery of the PDF attachment.",
+        ),
+        (
+            "automatic-zhihu",
+            "https://zhuanlan.zhihu.com/p/12345",
+            true,
+            "Replied with the saved PDF.",
         ),
     ]
     .into_iter()
@@ -138,7 +150,7 @@ else:
                     "message_id": original_message_id,
                     "chat": {"id": chat_id, "type": "private"},
                     "from": {"id": chat_id},
-                    "text": "/pdf https://example.test/report.pdf"
+                    "text": text
                 }
             })])
             .expect("fake Telegram should accept the PDF request");
@@ -185,6 +197,12 @@ else:
             .expect("completed task should load")
             .expect("completed task should remain in the queue");
         assert_eq!(completed.status, TaskStatus::Completed);
+        assert_eq!(
+            completed.job,
+            JobRequest::Pdf {
+                url: text.strip_prefix("/pdf ").unwrap_or(text).to_owned(),
+            }
+        );
         assert_eq!(completed.message_id, original_message_id);
         assert_eq!(completed.pdf_reply_bot_id, Some(bot_id));
         assert_eq!(

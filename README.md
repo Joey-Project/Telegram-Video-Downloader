@@ -119,7 +119,9 @@ cp config.example.toml config.toml
 
 云端文件管理仅支持单一用户私聊。示例配置中的 `[cloud]` 默认保持注释，未配置时继续使用现有长轮询。云端资源、私有密钥和 webhook 切换步骤见 [Cloud ingress and file management](docs/CLOUD_FILE_MANAGEMENT.md) 和 [Cloud Worker](cloud/README.md)。本地测试和构建不会切换 webhook 或重启已安装的 bot。设置和迁移说明见 [媒体库管理](docs/MEDIA_LIBRARIES.md)。
 
-`pdf.auto_domains` 默认包含 `mp.weixin.qq.com`。Bilibili 视频和 YouTube 链接始终优先按视频处理，不会被 PDF 白名单吞掉；Bilibili `opus` 文章链接会自动走 PDF，并丢弃分享 query 参数。Bilibili `opus` PDF 会使用 archive print 样式隐藏页面导航、目录、分享和反馈控件，保留作者、标题、正文、图片和版权信息。
+`pdf.auto_domains` 默认包含 `mp.weixin.qq.com` 和 `zhihu.com`。知乎专栏文章、问题及单条回答链接可直接发给 Bot 自动保存。已有显式 `auto_domains` 配置继续使用原列表，可在列表中加入 `zhihu.com` 启用。Bilibili 视频和 YouTube 链接优先走视频流程。Bilibili `opus` 文章链接会自动保存为 PDF，并丢弃分享 query 参数。它的打印样式会隐藏页面导航、目录、分享和反馈控件，保留作者、标题、正文、图片和版权信息。
+
+知乎正文捕获可复用 Mac 上 `~/.config/telegram-video-downloader/zhihu-chrome` 的专用 Chrome profile。登录完成后请退出这个 Chrome 实例，以便 Bot 使用该 profile。登录页、限流页和没有正文的页面会报告失败。默认 PDF helper 随 Bot 构建，`tools.pdf_helper` 仍可指定自定义脚本。
 
 `video.subtitle_languages` 默认按中文、英文、日语优先。YouTube 会先找人工字幕；如果这些语言没有人工字幕，再使用自动字幕。`write_nfo = true` 会为视频生成同 basename 的 `.nfo`，`keep_sidecars = true` 会让 yt-dlp 保留 `.info.json`、`.description` 和封面 sidecar。
 

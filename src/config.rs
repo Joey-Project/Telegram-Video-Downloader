@@ -1117,7 +1117,7 @@ fn default_command_idle_timeout_seconds() -> u64 {
 }
 
 fn default_auto_pdf_domains() -> Vec<String> {
-    vec!["mp.weixin.qq.com".to_string()]
+    vec!["mp.weixin.qq.com".to_string(), "zhihu.com".to_string()]
 }
 
 fn default_subtitle_languages() -> Vec<String> {
@@ -1264,7 +1264,10 @@ mod tests {
                 .video_dir
                 .join(".telegram-video-downloader-torrents")
         );
-        assert_eq!(config.pdf.auto_domains, vec!["mp.weixin.qq.com"]);
+        assert_eq!(
+            config.pdf.auto_domains,
+            vec!["mp.weixin.qq.com", "zhihu.com"]
+        );
         assert_eq!(
             config.video.subtitle_languages,
             vec!["zh-Hans", "zh-Hant", "zh", "zh-CN", "zh-TW", "en", "ja"]

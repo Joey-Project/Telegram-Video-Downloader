@@ -67,6 +67,8 @@ use crate::safe_fs::{
 };
 
 const NFO_ATTACHMENT_DECLARATION_LIMIT: usize = 128;
+const DEFAULT_PDF_HELPER_PATH: &str = "scripts/pdf_helper.py";
+const EMBEDDED_PDF_HELPER_SOURCE: &str = include_str!("../scripts/pdf_helper.py");
 
 static VIDEO_OUTPUT_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static VIDEO_STAGING_CLEANUP_LEASE_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -16324,22 +16326,33 @@ pub fn youtube_download_command_spec(
 }
 
 pub fn pdf_command_spec(config: &AppConfig, url: &str) -> CommandSpec {
-    CommandSpec {
-        program: config.tools.uv.clone(),
-        args: vec![
-            "run".to_string(),
-            "python".to_string(),
+    let mut args = vec!["run".to_string(), "python".to_string()];
+    if config.tools.pdf_helper == Path::new(DEFAULT_PDF_HELPER_PATH) {
+        args.extend([
+            "-I".to_string(),
+            "-c".to_string(),
+            EMBEDDED_PDF_HELPER_SOURCE.to_string(),
+        ]);
+    } else {
+        args.push(
             config
                 .resolve_project_path(&config.tools.pdf_helper)
                 .display()
                 .to_string(),
-            "--url".to_string(),
-            url.to_string(),
-            "--output-dir".to_string(),
-            config.downloads.pdf_dir.display().to_string(),
-            "--chrome".to_string(),
-            config.tools.chrome.display().to_string(),
-        ],
+        );
+    }
+    args.extend([
+        "--url".to_string(),
+        url.to_string(),
+        "--output-dir".to_string(),
+        config.downloads.pdf_dir.display().to_string(),
+        "--chrome".to_string(),
+        config.tools.chrome.display().to_string(),
+    ]);
+
+    CommandSpec {
+        program: config.tools.uv.clone(),
+        args,
         cwd: config.resolve_project_path(Path::new(".")),
         activity_dir: Some(config.downloads.pdf_dir.clone()),
         cleanup_paths: Vec::new(),
@@ -43679,7 +43692,7 @@ mv video.original video.m4s || exit 46
     }
 
     #[test]
-    fn builds_pdf_command_with_uv() {
+    fn builds_pdf_command_with_embedded_default_helper() {
         let config = test_config();
         let spec = command_spec(
             &config,
@@ -43692,12 +43705,36 @@ mv video.original video.m4s || exit 46
         assert_eq!(spec.program, PathBuf::from("uv"));
         assert_eq!(spec.args[0], "run");
         assert_eq!(spec.args[1], "python");
-        assert!(
-            spec.args
-                .iter()
-                .any(|arg| arg.ends_with("scripts/pdf_helper.py"))
-        );
+        assert_eq!(spec.args[2..4], ["-I", "-c"]);
+        assert_eq!(spec.args[4], EMBEDDED_PDF_HELPER_SOURCE);
+        assert_eq!(spec.args[5], "--url");
+        assert_eq!(spec.args[6], "https://example.com");
         assert!(spec.args.contains(&"--chrome".to_string()));
+        assert_eq!(spec.cwd, config.resolve_project_path(Path::new(".")));
+    }
+
+    #[test]
+    fn builds_pdf_command_with_custom_helper_path() {
+        for helper_path in [
+            PathBuf::from("custom/pdf_helper.py"),
+            PathBuf::from("/opt/custom/pdf_helper.py"),
+        ] {
+            let mut config = test_config();
+            config.tools.pdf_helper = helper_path;
+            let spec = pdf_command_spec(&config, "https://example.com");
+
+            assert_eq!(
+                spec.args[2],
+                config
+                    .resolve_project_path(&config.tools.pdf_helper)
+                    .display()
+                    .to_string()
+            );
+            assert_ne!(spec.args[2], "-c");
+            assert_eq!(spec.args[3], "--url");
+            assert_eq!(spec.args[4], "https://example.com");
+            assert_eq!(spec.cwd, config.resolve_project_path(Path::new(".")));
+        }
     }
 
     #[test]
