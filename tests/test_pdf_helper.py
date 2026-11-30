@@ -1,26 +1,41 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import stat
+import sys
 import tempfile
 import unittest
 from datetime import datetime
 from pathlib import Path
+from types import ModuleType, SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 from scripts.pdf_helper import (
     archive_print_css,
+    acquire_zhihu_profile_lock,
+    capture_zhihu_page_pdf,
     ensure_base_tag,
     extract_title_from_html,
     inject_head_style,
     is_bilibili_opus_url,
     is_placeholder_image_source,
+    is_zhihu_article_url,
     is_wechat_article_url,
+    matching_zhihu_answer_body_length,
+    parse_args,
     prepare_snapshot_html,
     print_page_pdf,
     reserve_unique_pdf_path,
+    render_pdf,
     rewrite_lazy_image_sources,
+    safe_zhihu_profile,
     safe_stem,
     should_render_snapshot,
     strip_scripts,
+    ZHIHU_DOCUMENT_INFO_SCRIPT,
+    ZHIHU_PREPARE_PRINT_SCRIPT,
+    ZHIHU_PRINT_CSS,
 )
 
 
@@ -28,6 +43,59 @@ class FailingPdfPage:
     async def pdf(self, path: str, **_: object) -> None:
         Path(path).write_text("partial")
         raise RuntimeError("print failed")
+
+
+class FakeZhihuResponse:
+    def __init__(self, status: int) -> None:
+        self.status = status
+
+
+class FakeZhihuPage:
+    def __init__(
+        self,
+        url: str,
+        title: str = "A Zhihu title",
+        body_length: int = 24,
+        answer_items: list[dict[str, object]] | None = None,
+    ) -> None:
+        self.url = url
+        self.title = title
+        self.body_length = body_length
+        self.answer_items = answer_items or []
+        self.print_title: str | None = None
+        self.evaluations: list[str] = []
+
+    async def evaluate(self, script: str, *args: object) -> dict[str, object] | None:
+        self.evaluations.append(script)
+        if script == ZHIHU_DOCUMENT_INFO_SCRIPT:
+            return {
+                "title": self.title,
+                "bodyLength": self.body_length,
+                "answerItems": self.answer_items,
+            }
+        if script == ZHIHU_PREPARE_PRINT_SCRIPT:
+            self.print_title = str(args[0])
+            return None
+        raise AssertionError("unexpected evaluation in the offline capture test")
+
+
+class FakeBrowser:
+    async def new_page(self, **_: object) -> object:
+        return object()
+
+    async def close(self) -> None:
+        return None
+
+
+class FakePlaywrightManager:
+    def __init__(self, chromium: object) -> None:
+        self.chromium = chromium
+
+    async def __aenter__(self) -> SimpleNamespace:
+        return SimpleNamespace(chromium=self.chromium)
+
+    async def __aexit__(self, *_: object) -> None:
+        return None
 
 
 class PdfHelperTests(unittest.TestCase):
@@ -51,6 +119,285 @@ class PdfHelperTests(unittest.TestCase):
         self.assertTrue(should_render_snapshot("https://mp.weixin.qq.com/s?__biz=abc"))
         self.assertTrue(should_render_snapshot("https://www.bilibili.com/opus/1206098216310800386"))
         self.assertFalse(should_render_snapshot("https://example.com/article"))
+
+    def test_detects_only_supported_zhihu_content_routes(self) -> None:
+        accepted = (
+            "https://zhuanlan.zhihu.com/p/2095095452555391143",
+            "https://ZHihu.com/p/00012/?from=share#section",
+            "https://www.zhihu.com/question/123",
+            "https://www.zhihu.com/question/123/answer/00456/",
+            "https://zhihu.com/question/1/answer/2?utm_source=mail",
+        )
+        rejected = (
+            "http://zhihu.com/p/123",
+            "https://zhihu.com/p/0",
+            "https://zhihu.com/p/000",
+            "https://zhihu.com/p/not-a-number",
+            "https://zhihu.com/p/123/extra",
+            "https://zhihu.com/question/1/answer/0",
+            "https://zhihu.com/question/1/answer/2/extra",
+            "https://zhihu.com/question/1/answer/2//",
+            "https://www.zhihu.com:444/p/123",
+            "https://www.zhihu.com:/p/123",
+            "https://user@zhihu.com/p/123",
+            "https://zhihu.com.evil.example/p/123",
+            "https://example.com/p/123",
+            "https://zhihu.com/pdf/123",
+        )
+
+        for url in accepted:
+            with self.subTest(url=url):
+                self.assertTrue(is_zhihu_article_url(url))
+        for url in rejected:
+            with self.subTest(url=url):
+                self.assertFalse(is_zhihu_article_url(url))
+
+    def test_cli_zhihu_profile_flag_defaults_off_and_can_be_enabled(self) -> None:
+        base_argv = [
+            "pdf_helper.py",
+            "--url",
+            "https://zhuanlan.zhihu.com/p/123",
+            "--output-dir",
+            "/tmp/pdfs",
+            "--chrome",
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        ]
+        with patch.object(sys, "argv", base_argv):
+            self.assertFalse(parse_args().use_zhihu_profile)
+        with patch.object(sys, "argv", [*base_argv, "--use-zhihu-profile"]):
+            self.assertTrue(parse_args().use_zhihu_profile)
+
+    def test_zhihu_profile_is_not_inspected_by_default(self) -> None:
+        class FakePlaywrightError(Exception):
+            pass
+
+        class FakePlaywrightTimeoutError(FakePlaywrightError):
+            pass
+
+        class FakeChromium:
+            def __init__(self) -> None:
+                self.launch = AsyncMock(return_value=FakeBrowser())
+                self.launch_persistent_context = AsyncMock(return_value=FakeBrowser())
+
+        chromium = FakeChromium()
+        manager = FakePlaywrightManager(chromium)
+        playwright_package = ModuleType("playwright")
+        playwright_package.__path__ = []  # type: ignore[attr-defined]
+        async_api = ModuleType("playwright.async_api")
+        async_api.Error = FakePlaywrightError  # type: ignore[attr-defined]
+        async_api.TimeoutError = FakePlaywrightTimeoutError  # type: ignore[attr-defined]
+        async_api.async_playwright = lambda: manager  # type: ignore[attr-defined]
+        output_path = Path("fake.pdf")
+        chrome = Path("/fake/Chrome")
+
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(
+            sys.modules,
+            {"playwright": playwright_package, "playwright.async_api": async_api},
+        ), patch(
+            "scripts.pdf_helper.safe_zhihu_profile",
+            side_effect=AssertionError("default path must not inspect the profile"),
+        ) as profile_check, patch(
+            "scripts.pdf_helper.render_zhihu_page", new=AsyncMock(return_value=output_path)
+        ):
+            result = asyncio.run(
+                render_pdf(
+                    "https://zhuanlan.zhihu.com/p/123",
+                    Path(tmp) / "pdfs",
+                    chrome,
+                )
+            )
+
+        self.assertEqual(result, output_path)
+        profile_check.assert_not_called()
+        chromium.launch.assert_awaited_once_with(
+            executable_path=str(chrome), headless=True, args=["--disable-gpu"]
+        )
+        chromium.launch_persistent_context.assert_not_awaited()
+
+    def test_zhihu_denied_response_stops_before_reservation_and_print(self) -> None:
+        page = FakeZhihuPage("https://zhuanlan.zhihu.com/p/123")
+        with tempfile.TemporaryDirectory() as tmp, patch(
+            "scripts.pdf_helper.reserve_unique_pdf_path"
+        ) as reserve, patch("scripts.pdf_helper.print_page_pdf", new=AsyncMock()) as print_pdf:
+            with self.assertRaisesRegex(RuntimeError, r"access is restricted \(403\)"):
+                asyncio.run(
+                    capture_zhihu_page_pdf(
+                        page,
+                        FakeZhihuResponse(403),
+                        Path(tmp),
+                        "https://zhuanlan.zhihu.com/p/123",
+                    )
+                )
+
+            reserve.assert_not_called()
+            print_pdf.assert_not_awaited()
+            self.assertEqual(page.evaluations, [])
+
+    def test_zhihu_rejects_login_redirect_before_reservation(self) -> None:
+        page = FakeZhihuPage("https://www.zhihu.com/signin?next=%2Fp%2F123")
+        with tempfile.TemporaryDirectory() as tmp, patch(
+            "scripts.pdf_helper.reserve_unique_pdf_path"
+        ) as reserve, patch("scripts.pdf_helper.print_page_pdf", new=AsyncMock()) as print_pdf:
+            with self.assertRaisesRegex(RuntimeError, "login is required"):
+                asyncio.run(
+                    capture_zhihu_page_pdf(
+                        page,
+                        FakeZhihuResponse(200),
+                        Path(tmp),
+                        "https://zhuanlan.zhihu.com/p/123",
+                    )
+                )
+
+            reserve.assert_not_called()
+            print_pdf.assert_not_awaited()
+
+    def test_zhihu_rejects_redirect_to_a_different_article_before_reservation(self) -> None:
+        page = FakeZhihuPage("https://www.zhihu.com/p/124")
+        with tempfile.TemporaryDirectory() as tmp, patch(
+            "scripts.pdf_helper.reserve_unique_pdf_path"
+        ) as reserve, patch("scripts.pdf_helper.print_page_pdf", new=AsyncMock()) as print_pdf:
+            with self.assertRaisesRegex(RuntimeError, "different article"):
+                asyncio.run(
+                    capture_zhihu_page_pdf(
+                        page,
+                        FakeZhihuResponse(200),
+                        Path(tmp),
+                        "https://zhuanlan.zhihu.com/p/00123/",
+                    )
+                )
+
+            reserve.assert_not_called()
+            print_pdf.assert_not_awaited()
+            self.assertEqual(page.evaluations, [])
+
+    def test_zhihu_requires_visible_heading_and_body_before_reservation(self) -> None:
+        page = FakeZhihuPage("https://zhuanlan.zhihu.com/p/123", title="", body_length=0)
+        with tempfile.TemporaryDirectory() as tmp, patch(
+            "scripts.pdf_helper.reserve_unique_pdf_path"
+        ) as reserve, patch("scripts.pdf_helper.print_page_pdf", new=AsyncMock()) as print_pdf:
+            with self.assertRaisesRegex(RuntimeError, "content was unavailable"):
+                asyncio.run(
+                    capture_zhihu_page_pdf(
+                        page,
+                        FakeZhihuResponse(200),
+                        Path(tmp),
+                        "https://zhuanlan.zhihu.com/p/123",
+                    )
+                )
+
+            reserve.assert_not_called()
+            print_pdf.assert_not_awaited()
+
+    def test_zhihu_answer_payload_uses_only_the_requested_visible_answer_node(self) -> None:
+        payload = {
+            "bodyLength": 900,
+            "answerItems": [
+                {"candidateIds": ["999"], "bodyLength": 80, "citedAnswerIds": ["456"]},
+                {"candidateIds": ["456"], "bodyLength": 0},
+                {"candidateIds": ["000456"], "bodyLength": 27},
+            ],
+        }
+        self.assertEqual(matching_zhihu_answer_body_length(payload, "456"), 27)
+        self.assertEqual(matching_zhihu_answer_body_length(payload, "789"), 0)
+
+        self.assertIn("document.querySelectorAll('.AnswerItem')", ZHIHU_DOCUMENT_INFO_SCRIPT)
+        self.assertIn("data-za-detail-view-id", ZHIHU_DOCUMENT_INFO_SCRIPT)
+        self.assertIn("data-zop", ZHIHU_DOCUMENT_INFO_SCRIPT)
+        self.assertIn(".ContentItem-time a[href]", ZHIHU_DOCUMENT_INFO_SCRIPT)
+        self.assertNotIn("item.querySelectorAll('a[href]')", ZHIHU_DOCUMENT_INFO_SCRIPT)
+        self.assertNotIn("const visit =", ZHIHU_DOCUMENT_INFO_SCRIPT)
+
+    def test_zhihu_answer_rejects_other_answer_citing_requested_answer_before_reservation(self) -> None:
+        source_url = "https://www.zhihu.com/question/123/answer/456"
+        page = FakeZhihuPage(
+            source_url,
+            title="Question title",
+            body_length=900,
+            answer_items=[
+                {"candidateIds": ["999"], "bodyLength": 80, "citedAnswerIds": ["456"]}
+            ],
+        )
+        with tempfile.TemporaryDirectory() as tmp, patch(
+            "scripts.pdf_helper.reserve_unique_pdf_path"
+        ) as reserve, patch("scripts.pdf_helper.print_page_pdf", new=AsyncMock()) as print_pdf:
+            with self.assertRaisesRegex(RuntimeError, "content was unavailable"):
+                asyncio.run(
+                    capture_zhihu_page_pdf(
+                        page,
+                        FakeZhihuResponse(200),
+                        Path(tmp),
+                        source_url,
+                    )
+                )
+
+            reserve.assert_not_called()
+            print_pdf.assert_not_awaited()
+
+    def test_zhihu_uses_clean_heading_as_pdf_title_and_hides_only_page_chrome(self) -> None:
+        page = FakeZhihuPage("https://zhuanlan.zhihu.com/p/123", title="  Clean\nTitle  ")
+        expected_pdf = Path("capture.pdf")
+        with tempfile.TemporaryDirectory() as tmp, patch(
+            "scripts.pdf_helper.scroll_until_stable", new=AsyncMock()
+        ), patch("scripts.pdf_helper.wait_for_images", new=AsyncMock()), patch(
+            "scripts.pdf_helper.print_page_pdf", new=AsyncMock(return_value=expected_pdf)
+        ) as print_pdf:
+            result = asyncio.run(
+                capture_zhihu_page_pdf(
+                    page,
+                    FakeZhihuResponse(200),
+                    Path(tmp),
+                    "https://zhuanlan.zhihu.com/p/000123/",
+                )
+            )
+
+        self.assertEqual(result, expected_pdf)
+        self.assertEqual(page.print_title, "Clean Title")
+        print_pdf.assert_awaited_once_with(
+            page, Path(tmp), "Clean Title", "https://zhuanlan.zhihu.com/p/000123/"
+        )
+        self.assertIn(".AppHeader", ZHIHU_PRINT_CSS)
+        self.assertIn(".ColumnPageHeader", ZHIHU_PRINT_CSS)
+        self.assertNotIn(".Post-RichText", ZHIHU_PRINT_CSS)
+        self.assertIn(".Post-RichText", ZHIHU_DOCUMENT_INFO_SCRIPT)
+        self.assertIn(".QuestionRichText", ZHIHU_DOCUMENT_INFO_SCRIPT)
+        self.assertIn(".AnswerItem .RichContent-inner", ZHIHU_DOCUMENT_INFO_SCRIPT)
+        self.assertNotIn(
+            "visibleText(['.Post-Title', '.QuestionHeader-title', 'h1'])",
+            ZHIHU_DOCUMENT_INFO_SCRIPT,
+        )
+
+    def test_zhihu_profile_lock_is_private_nonblocking_and_reusable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            profile = Path(tmp) / "zhihu-chrome"
+            profile.mkdir(mode=0o700)
+            (profile / "Default").mkdir(mode=0o700)
+            os.chmod(profile, 0o700)
+            os.chmod(profile / "Default", 0o700)
+
+            lock = acquire_zhihu_profile_lock(profile)
+            try:
+                lock_info = (profile / ".telegram-login.lock").stat()
+                self.assertEqual(stat.S_IMODE(lock_info.st_mode), 0o600)
+                self.assertEqual(lock_info.st_uid, os.getuid())
+                with self.assertRaisesRegex(RuntimeError, "profile is in use"):
+                    acquire_zhihu_profile_lock(profile)
+            finally:
+                lock.close()
+
+            second_lock = acquire_zhihu_profile_lock(profile)
+            second_lock.close()
+
+    def test_zhihu_profile_rejects_nonprivate_directories_and_falls_back_when_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            missing_profile = Path(tmp) / "missing"
+            self.assertIsNone(safe_zhihu_profile(missing_profile))
+
+            unsafe_profile = Path(tmp) / "unsafe"
+            unsafe_profile.mkdir(mode=0o755)
+            (unsafe_profile / "Default").mkdir(mode=0o700)
+            os.chmod(unsafe_profile, 0o755)
+            with self.assertRaisesRegex(RuntimeError, "profile is unavailable"):
+                safe_zhihu_profile(unsafe_profile)
 
     def test_ensure_base_tag_inserts_into_head(self) -> None:
         self.assertEqual(

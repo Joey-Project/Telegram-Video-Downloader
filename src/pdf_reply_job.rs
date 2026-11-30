@@ -30,6 +30,20 @@ pub(crate) fn admission_bot_id(
     social_media_job::bot_id(config)
 }
 
+pub(crate) fn permits_zhihu_profile(config: &AppConfig, task: &TaskRecord) -> bool {
+    // A saved admitting bot ID proves that admission saw a private owner message.
+    // Recheck the owner and bot binding against the configuration used to run it.
+    task.pdf_reply_bot_id.is_some()
+        && task.pdf_reply_bot_id
+            == admission_bot_id(
+                config,
+                true,
+                task.chat_id,
+                task.submitter_user_id,
+                task.message_id,
+            )
+}
+
 pub(crate) async fn send_completed_pdf_reply(
     config: &AppConfig,
     admitted_task: &TaskRecord,

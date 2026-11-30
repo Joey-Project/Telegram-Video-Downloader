@@ -67,6 +67,8 @@ use crate::safe_fs::{
 };
 
 const NFO_ATTACHMENT_DECLARATION_LIMIT: usize = 128;
+const DEFAULT_PDF_HELPER_PATH: &str = "scripts/pdf_helper.py";
+const EMBEDDED_PDF_HELPER_SOURCE: &str = include_str!("../scripts/pdf_helper.py");
 
 static VIDEO_OUTPUT_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static VIDEO_STAGING_CLEANUP_LEASE_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -1856,7 +1858,9 @@ pub async fn run_job(
         JobRequest::Bilibili { .. } | JobRequest::Youtube { .. } => {
             run_video_job_staged_keep_both(config, job, progress).await
         }
-        JobRequest::Pdf { .. } => run_simple_job(config, job, progress).await,
+        JobRequest::Pdf { .. } => {
+            run_simple_job(config, command_spec(config, job)?, progress).await
+        }
         JobRequest::Social { .. } => {
             bail!("Social media downloads require a saved Telegram reply target")
         }
@@ -6321,7 +6325,7 @@ pub async fn run_video_job_staged_keep_both_with_plan(
     progress: Option<JobProgressSender>,
 ) -> Result<JobReport> {
     let Some(identity) = fallback_video_identity(job) else {
-        return run_simple_job(config, job, progress).await;
+        return run_simple_job(config, command_spec(config, job)?, progress).await;
     };
     let duplicate = VideoDuplicate {
         skip_summary: None,
@@ -8660,12 +8664,25 @@ fn duplicate_scan_video_dir(config: &AppConfig, _job: &JobRequest) -> PathBuf {
     config.downloads.video_dir.clone()
 }
 
-async fn run_simple_job(
+pub(crate) async fn run_pdf_job(
     config: &AppConfig,
-    job: &JobRequest,
+    url: &str,
+    permits_profile: bool,
     progress: Option<JobProgressSender>,
 ) -> Result<JobReport> {
-    let spec = command_spec(config, job)?;
+    run_simple_job(
+        config,
+        pdf_command_spec(config, url, permits_profile),
+        progress,
+    )
+    .await
+}
+
+async fn run_simple_job(
+    config: &AppConfig,
+    spec: CommandSpec,
+    progress: Option<JobProgressSender>,
+) -> Result<JobReport> {
     let output = run_command(config, &spec, progress.clone()).await?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -15105,7 +15122,9 @@ async fn run_staged_video_job(
                 Err(err) => Err(err),
             }
         }
-        JobRequest::Pdf { .. } => run_simple_job(config, job, progress.clone()).await,
+        JobRequest::Pdf { .. } => {
+            run_simple_job(config, command_spec(config, job)?, progress.clone()).await
+        }
         JobRequest::Social { .. } => {
             bail!("Social media downloads require a saved Telegram reply target")
         }
@@ -15900,7 +15919,7 @@ pub fn command_spec(config: &AppConfig, job: &JobRequest) -> Result<CommandSpec>
             url,
             &SubtitlePlan::none(),
         )),
-        JobRequest::Pdf { url } => Ok(pdf_command_spec(config, url)),
+        JobRequest::Pdf { url } => Ok(pdf_command_spec(config, url, false)),
         JobRequest::Social { .. } => {
             bail!("Social media downloads use a provider-specific original-media worker")
         }
@@ -16323,23 +16342,49 @@ pub fn youtube_download_command_spec(
     }
 }
 
-pub fn pdf_command_spec(config: &AppConfig, url: &str) -> CommandSpec {
-    CommandSpec {
-        program: config.tools.uv.clone(),
-        args: vec![
-            "run".to_string(),
-            "python".to_string(),
+pub(crate) fn uses_bundled_pdf_helper(config: &AppConfig) -> bool {
+    config.tools.pdf_helper == Path::new(DEFAULT_PDF_HELPER_PATH)
+}
+
+pub fn pdf_command_spec(config: &AppConfig, url: &str, permits_profile: bool) -> CommandSpec {
+    let mut args = vec!["run".to_string(), "python".to_string()];
+    let embedded = uses_bundled_pdf_helper(config);
+    let zhihu_url = if embedded {
+        crate::router::normalized_zhihu_pdf_url(url)
+    } else {
+        None
+    };
+    if embedded {
+        args.extend([
+            "-I".to_string(),
+            "-c".to_string(),
+            EMBEDDED_PDF_HELPER_SOURCE.to_string(),
+        ]);
+    } else {
+        args.push(
             config
                 .resolve_project_path(&config.tools.pdf_helper)
                 .display()
                 .to_string(),
-            "--url".to_string(),
-            url.to_string(),
-            "--output-dir".to_string(),
-            config.downloads.pdf_dir.display().to_string(),
-            "--chrome".to_string(),
-            config.tools.chrome.display().to_string(),
-        ],
+        );
+    }
+    args.extend([
+        "--url".to_string(),
+        zhihu_url
+            .as_ref()
+            .map_or_else(|| url.to_string(), ToString::to_string),
+        "--output-dir".to_string(),
+        config.downloads.pdf_dir.display().to_string(),
+        "--chrome".to_string(),
+        config.tools.chrome.display().to_string(),
+    ]);
+    if permits_profile && zhihu_url.is_some() {
+        args.push("--use-zhihu-profile".to_string());
+    }
+
+    CommandSpec {
+        program: config.tools.uv.clone(),
+        args,
         cwd: config.resolve_project_path(Path::new(".")),
         activity_dir: Some(config.downloads.pdf_dir.clone()),
         cleanup_paths: Vec::new(),
@@ -43679,7 +43724,7 @@ mv video.original video.m4s || exit 46
     }
 
     #[test]
-    fn builds_pdf_command_with_uv() {
+    fn builds_pdf_command_with_embedded_default_helper() {
         let config = test_config();
         let spec = command_spec(
             &config,
@@ -43692,12 +43737,37 @@ mv video.original video.m4s || exit 46
         assert_eq!(spec.program, PathBuf::from("uv"));
         assert_eq!(spec.args[0], "run");
         assert_eq!(spec.args[1], "python");
-        assert!(
-            spec.args
-                .iter()
-                .any(|arg| arg.ends_with("scripts/pdf_helper.py"))
-        );
+        assert_eq!(spec.args[2..4], ["-I", "-c"]);
+        assert_eq!(spec.args[4], EMBEDDED_PDF_HELPER_SOURCE);
+        assert_eq!(spec.args[5], "--url");
+        assert_eq!(spec.args[6], "https://example.com");
         assert!(spec.args.contains(&"--chrome".to_string()));
+        assert_eq!(spec.cwd, config.resolve_project_path(Path::new(".")));
+    }
+
+    #[test]
+    fn builds_pdf_command_with_custom_helper_path() {
+        for helper_path in [
+            PathBuf::from("custom/pdf_helper.py"),
+            PathBuf::from("/opt/custom/pdf_helper.py"),
+        ] {
+            let mut config = test_config();
+            config.tools.pdf_helper = helper_path;
+            let spec = pdf_command_spec(&config, "https://zhuanlan.zhihu.com/p/12345", true);
+
+            assert_eq!(
+                spec.args[2],
+                config
+                    .resolve_project_path(&config.tools.pdf_helper)
+                    .display()
+                    .to_string()
+            );
+            assert_ne!(spec.args[2], "-c");
+            assert_eq!(spec.args[3], "--url");
+            assert_eq!(spec.args[4], "https://zhuanlan.zhihu.com/p/12345");
+            assert!(!spec.args.iter().any(|arg| arg == "--use-zhihu-profile"));
+            assert_eq!(spec.cwd, config.resolve_project_path(Path::new(".")));
+        }
     }
 
     #[test]

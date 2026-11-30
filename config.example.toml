@@ -20,7 +20,7 @@ chrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 ffmpeg = "ffmpeg"
 
 [pdf]
-auto_domains = ["mp.weixin.qq.com"]
+auto_domains = ["mp.weixin.qq.com", "zhihu.com"]
 
 [video]
 subtitle_languages = ["zh-Hans", "zh-Hant", "zh", "zh-CN", "zh-TW", "en", "ja"]
