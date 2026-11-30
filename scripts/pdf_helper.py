@@ -641,8 +641,8 @@ async def scroll_until_stable(page, max_rounds: int = 80, stable_rounds: int = 3
     await page.wait_for_timeout(500)
 
 
-ZHIHU_DOCUMENT_INFO_SCRIPT = """
-(kind) => {
+ZHIHU_DOCUMENT_INFO_SCRIPT = r"""
+([kind, questionId, answerId]) => {
   const isVisible = (element) => {
     const style = window.getComputedStyle(element);
     const rect = element.getBoundingClientRect();
@@ -654,7 +654,7 @@ ZHIHU_DOCUMENT_INFO_SCRIPT = """
       for (const element of document.querySelectorAll(selector)) {
         if (!isVisible(element)) continue;
         const text = (element.innerText || element.textContent || '')
-          .replace(/\\s+/g, ' ').trim();
+          .replace(/\s+/g, ' ').trim();
         if (text) return text;
       }
     }
@@ -667,8 +667,95 @@ ZHIHU_DOCUMENT_INFO_SCRIPT = """
     ? ['.Post-RichText', '.Post-Main .RichText']
     : ['.QuestionRichText', '.AnswerItem .RichContent-inner'];
   const title = visibleText(titleSelectors);
-  const body = visibleText(bodySelectors);
-  return { title, bodyLength: body.length };
+  const body = kind === 'answer' ? '' : visibleText(bodySelectors);
+  const normalizeId = (value) => {
+    const text = String(value ?? '');
+    if (!/^[0-9]+$/.test(text)) return '';
+    return text.replace(/^0+/, '');
+  };
+  const answerItems = [];
+
+  if (kind === 'answer') {
+    const expectedQuestionId = normalizeId(questionId);
+    const hosts = new Set(['zhihu.com', 'www.zhihu.com', 'zhuanlan.zhihu.com']);
+    for (const item of document.querySelectorAll('.AnswerItem')) {
+      if (!isVisible(item)) continue;
+
+      const candidateIds = new Set();
+      const addId = (value) => {
+        const normalized = normalizeId(value);
+        if (normalized) candidateIds.add(normalized);
+      };
+      const detailId = item.getAttribute('data-za-detail-view-id') || '';
+      addId(detailId);
+      for (const match of detailId.matchAll(/(?:answer(?:item)?|item)[_:-]?([0-9]+)/ig)) {
+        addId(match[1]);
+      }
+
+      const schemaText = item.getAttribute('data-zop') || '';
+      try {
+        const schema = JSON.parse(schemaText);
+        if (schema && typeof schema === 'object' && !Array.isArray(schema)) {
+          for (const [key, child] of Object.entries(schema)) {
+            if (/^(?:answer_?id|item_?id)$/i.test(key)) {
+              if (typeof child === 'string' || Number.isSafeInteger(child)) addId(child);
+            }
+          }
+        }
+        const schemaId = /"(?:answer_?id|item_?id)"\s*:\s*(?:"([0-9]+)"|([0-9]+))/ig;
+        for (const match of schemaText.matchAll(schemaId)) {
+          let depth = 0;
+          let inString = false;
+          let escaped = false;
+          for (let index = 0; index < match.index; index += 1) {
+            const character = schemaText[index];
+            if (inString) {
+              if (escaped) escaped = false;
+              else if (character === '\\') escaped = true;
+              else if (character === '"') inString = false;
+            } else if (character === '"') inString = true;
+            else if (character === '{' || character === '[') depth += 1;
+            else if (character === '}' || character === ']') depth -= 1;
+          }
+          if (depth === 1) addId(match[1] || match[2]);
+        }
+      } catch (_) {
+        // Ignore malformed page metadata; scoped permalink evidence may still identify it.
+      }
+
+      const addPermalink = (value) => {
+        if (!value) return;
+        try {
+          const link = new URL(value, window.location.href);
+          if (link.protocol !== 'https:' || !hosts.has(link.hostname.toLowerCase())) return;
+          const match = link.pathname.match(/^\/question\/([0-9]+)\/answer\/([0-9]+)\/?$/);
+          if (match && normalizeId(match[1]) === expectedQuestionId) addId(match[2]);
+        } catch (_) {
+          // Ignore malformed candidate URLs.
+        }
+      };
+      for (const node of item.querySelectorAll(
+        'meta[itemprop="url"][content], a[itemprop="url"][href], .ContentItem-time a[href]'
+      )) {
+        if (node.closest('.RichContent-inner, .RichText')) continue;
+        addPermalink(node.getAttribute('content') || node.getAttribute('href'));
+      }
+
+      let answerBodyLength = 0;
+      for (const bodyElement of item.querySelectorAll('.RichContent-inner, .RichText')) {
+        if (!isVisible(bodyElement)) continue;
+        const bodyText = (bodyElement.innerText || bodyElement.textContent || '').trim();
+        answerBodyLength = Math.max(answerBodyLength, bodyText.length);
+      }
+      if (!candidateIds.has(normalizeId(answerId))) continue;
+      answerItems.push({
+        candidateIds: Array.from(candidateIds),
+        bodyLength: answerBodyLength,
+      });
+    }
+  }
+
+  return { title, bodyLength: body.length, answerItems };
 }
 """
 
@@ -712,15 +799,51 @@ async def validate_zhihu_page(page, response, source_url: str) -> str:
     if final_identity != requested_identity:
         raise ZhihuPdfError("Zhihu redirected to a different article; PDF was not created")
 
-    info = await page.evaluate(ZHIHU_DOCUMENT_INFO_SCRIPT, final_identity[0])
+    if final_identity[0] == "post":
+        kind, question_id, answer_id = "post", "", ""
+    else:
+        question_id, answer_id = final_identity[1:]
+        kind = "answer" if answer_id else "question"
+
+    info = await page.evaluate(
+        ZHIHU_DOCUMENT_INFO_SCRIPT, [kind, question_id, answer_id]
+    )
     title = re.sub(r"\s+", " ", str(info.get("title", ""))).strip()
-    try:
-        body_length = int(info.get("bodyLength", 0))
-    except (TypeError, ValueError):
-        body_length = 0
+    if kind == "answer":
+        body_length = matching_zhihu_answer_body_length(info, answer_id)
+    else:
+        try:
+            body_length = int(info.get("bodyLength", 0))
+        except (TypeError, ValueError):
+            body_length = 0
     if not title or body_length <= 0:
         raise ZhihuPdfError("Zhihu article content was unavailable; PDF was not created")
     return title
+
+
+def matching_zhihu_answer_body_length(info: dict, answer_id: str) -> int:
+    expected_answer_id = answer_id.lstrip("0")
+    answer_items = info.get("answerItems", [])
+    if not isinstance(answer_items, list):
+        return 0
+
+    matching_lengths = []
+    for item in answer_items:
+        if not isinstance(item, dict):
+            continue
+        candidate_ids = item.get("candidateIds", [])
+        if not isinstance(candidate_ids, list):
+            continue
+        if not any(
+            isinstance(candidate, str) and candidate.lstrip("0") == expected_answer_id
+            for candidate in candidate_ids
+        ):
+            continue
+        try:
+            matching_lengths.append(max(0, int(item.get("bodyLength", 0))))
+        except (TypeError, ValueError):
+            continue
+    return max(matching_lengths, default=0)
 
 
 async def capture_zhihu_page_pdf(page, response, output_dir: Path, source_url: str) -> Path:
@@ -875,7 +998,13 @@ async def render_zhihu_page(page, url: str, output_dir: Path, timeout_error_type
         raise ZhihuPdfError("Zhihu page could not be rendered; PDF was not created") from None
 
 
-async def render_pdf(url: str, output_dir: Path, chrome: Path) -> Path:
+async def render_pdf(
+    url: str,
+    output_dir: Path,
+    chrome: Path,
+    *,
+    use_zhihu_profile: bool = False,
+) -> Path:
     from playwright.async_api import Error as PlaywrightError
     from playwright.async_api import TimeoutError as PlaywrightTimeoutError
     from playwright.async_api import async_playwright
@@ -884,7 +1013,7 @@ async def render_pdf(url: str, output_dir: Path, chrome: Path) -> Path:
 
     if is_zhihu_article_url(url):
         async with async_playwright() as playwright:
-            profile = safe_zhihu_profile()
+            profile = safe_zhihu_profile() if use_zhihu_profile else None
             if profile is None:
                 try:
                     browser = await playwright.chromium.launch(
@@ -974,13 +1103,19 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--url", required=True)
     parser.add_argument("--output-dir", required=True, type=Path)
     parser.add_argument("--chrome", required=True, type=Path)
+    parser.add_argument("--use-zhihu-profile", action="store_true")
     return parser.parse_args()
 
 
 async def async_main() -> int:
     args = parse_args()
     try:
-        output_path = await render_pdf(args.url, args.output_dir, args.chrome)
+        output_path = await render_pdf(
+            args.url,
+            args.output_dir,
+            args.chrome,
+            use_zhihu_profile=args.use_zhihu_profile,
+        )
     except ZhihuPdfError as exc:
         print(str(exc), file=sys.stderr)
         return 1

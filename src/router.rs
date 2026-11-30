@@ -372,7 +372,7 @@ fn classify_auto_pdf_url(raw_url: &str, auto_pdf_domains: &[String]) -> Option<J
     let url = Url::parse(raw_url).ok()?;
     let host = url.host_str()?.to_ascii_lowercase();
     let zhihu_related = domain_or_subdomain(&host, "zhihu.com");
-    if zhihu_related && !is_recognized_zhihu_article_url(&url, &host) {
+    if zhihu_related && !is_recognized_zhihu_article_url(&url) {
         return None;
     }
 
@@ -394,12 +394,19 @@ fn classify_auto_pdf_url(raw_url: &str, auto_pdf_domains: &[String]) -> Option<J
     }
 }
 
-fn is_recognized_zhihu_article_url(url: &Url, host: &str) -> bool {
+pub(crate) fn normalized_zhihu_pdf_url(url: &str) -> Option<Url> {
+    Url::parse(url).ok().filter(is_recognized_zhihu_article_url)
+}
+
+fn is_recognized_zhihu_article_url(url: &Url) -> bool {
     if url.scheme() != "https"
         || url.port().is_some()
         || !url.username().is_empty()
         || url.password().is_some()
-        || !matches!(host, "zhihu.com" | "www.zhihu.com" | "zhuanlan.zhihu.com")
+        || !matches!(
+            url.host_str(),
+            Some("zhihu.com" | "www.zhihu.com" | "zhuanlan.zhihu.com")
+        )
     {
         return false;
     }

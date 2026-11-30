@@ -98,7 +98,10 @@ use bbdown_core::{
 };
 use futures_util::{SinkExt, StreamExt};
 use sha2::{Digest, Sha256};
-use tokio::sync::{Mutex, Notify, Semaphore, mpsc, oneshot, watch};
+use tokio::sync::{
+    AcquireError, Mutex, Notify, OwnedSemaphorePermit, Semaphore, SemaphorePermit, mpsc, oneshot,
+    watch,
+};
 use tokio::time::{Instant, MissedTickBehavior, interval, sleep, timeout as tokio_timeout};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tracing::{debug, error, info, warn};
@@ -125,7 +128,7 @@ use crate::downloader::{
     human_bytes, inspect_job_display_metadata, inspect_job_plan_with_progress_and_context,
     is_bilibili_episode_group, job_progress_channel, recover_pending_overwrite_transactions,
     run_bilibili_episode_group, run_bilibili_worker, run_job, run_job_with_duplicate_action,
-    run_video_job_staged_keep_both, run_video_job_staged_keep_both_with_plan,
+    run_pdf_job, run_video_job_staged_keep_both, run_video_job_staged_keep_both_with_plan,
     sync_bilibili_rust_credentials, validate_bilibili_report_media_hashes,
     validate_existing_bilibili_report_for_completion,
 };
@@ -14880,6 +14883,18 @@ async fn hash_and_validate_published_media(
     Ok(hashes)
 }
 
+async fn acquire_download_permits(
+    download: Arc<Semaphore>,
+    site: Option<&Semaphore>,
+) -> std::result::Result<(OwnedSemaphorePermit, Option<SemaphorePermit<'_>>), AcquireError> {
+    // Wait for a shared site profile without taking a general download slot.
+    let site_permit = match site {
+        Some(site) => Some(site.acquire().await?),
+        None => None,
+    };
+    Ok((download.acquire_owned().await?, site_permit))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_queued_job(
     context: BotContext,
@@ -14896,7 +14911,11 @@ async fn run_queued_job(
     let queue = Arc::clone(&context.queue);
     let semaphore = Arc::clone(&context.job_dispatch.download_semaphore);
     let is_collection = is_confirmed_bilibili_ugc_collection_job(&job);
-    let permit = tokio::select! {
+    static ZHIHU_PDF_SLOT: Semaphore = Semaphore::const_new(1);
+    let uses_profile_slot = downloader::uses_bundled_pdf_helper(&context.config)
+        && matches!(&job, JobRequest::Pdf { url } if router::normalized_zhihu_pdf_url(url).is_some());
+    let site_slot = uses_profile_slot.then_some(&ZHIHU_PDF_SLOT);
+    let (permit, site_permit) = tokio::select! {
         biased;
         _ = cancel.notified() => {
             let _ = queue.unregister_cancellation_if_current(&task_id, &cancel);
@@ -14924,7 +14943,7 @@ async fn run_queued_job(
             }
             return;
         }
-        result = semaphore.acquire_owned() => match result {
+        result = acquire_download_permits(semaphore, site_slot) => match result {
             Ok(permit) => permit,
             Err(err) => {
                 error!(job_id, error = %err, "job semaphore closed");
@@ -15346,12 +15365,22 @@ async fn run_queued_job(
                     JobRequest::Social { url } => {
                         social_media_job::run(&config, &updated_task, url, Some(&progress_tx)).await
                     }
+                    JobRequest::Pdf { url } => {
+                        run_pdf_job(
+                            &config,
+                            url,
+                            pdf_reply_job::permits_zhihu_profile(&config, &updated_task),
+                            Some(progress_tx),
+                        )
+                        .await
+                    }
                     _ => run_job(&config, &job, Some(progress_tx)).await,
                 },
             }
         }),
     )
     .await;
+    drop(site_permit);
     let mut bilibili_attempt = completion_progress.bilibili_attempt_snapshot();
     if (result.is_none() || result.as_ref().is_some_and(Result::is_err))
         && let Err(err) = queue.finish_cancellation_with_bilibili_attempt_if_generation(

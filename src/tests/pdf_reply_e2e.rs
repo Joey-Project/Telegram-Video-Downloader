@@ -53,14 +53,17 @@ async fn completed_pdf_reply_preserves_artifact_when_attachment_fails_e2e() {
             r#"#!/bin/sh
 set -eu
 output_dir=
+profile=anonymous
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --output-dir) output_dir=$2; shift 2 ;;
+    --use-zhihu-profile) profile=owner; shift ;;
     *) shift ;;
   esac
 done
 test -n "$output_dir"
 mkdir -p "$output_dir"
+printf '%s\n' "$profile" > "$(dirname "$0")/profile-mode"
 printf '%s\n' '%PDF-1.7' 'synthetic PDF fixture' > "$output_dir/report.pdf"
 printf '%s\n' "$output_dir/report.pdf"
 "#,
@@ -206,6 +209,46 @@ else:
         assert_eq!(completed.message_id, original_message_id);
         assert_eq!(completed.pdf_reply_bot_id, Some(bot_id));
         assert_eq!(
+            fs::read_to_string(root.join("profile-mode"))
+                .unwrap()
+                .trim(),
+            if case == "automatic-zhihu" {
+                "owner"
+            } else {
+                "anonymous"
+            }
+        );
+        if case == "automatic-zhihu" {
+            assert!(pdf_reply_job::permits_zhihu_profile(
+                &context.config,
+                &completed
+            ));
+            let mut legacy = completed.clone();
+            legacy.pdf_reply_bot_id = None;
+            assert!(!pdf_reply_job::permits_zhihu_profile(
+                &context.config,
+                &legacy
+            ));
+            let mut group = completed.clone();
+            group.chat_id = -chat_id;
+            assert!(!pdf_reply_job::permits_zhihu_profile(
+                &context.config,
+                &group
+            ));
+            let mut public_config = (*context.config).clone();
+            public_config.telegram.allow_all_chats = true;
+            assert!(!pdf_reply_job::permits_zhihu_profile(
+                &public_config,
+                &completed
+            ));
+            let mut other_bot = completed.clone();
+            other_bot.pdf_reply_bot_id = Some(bot_id + 1);
+            assert!(!pdf_reply_job::permits_zhihu_profile(
+                &context.config,
+                &other_bot
+            ));
+        }
+        assert_eq!(
             completed.saved_location.as_deref(),
             Some(saved_pdf.to_str().unwrap())
         );
@@ -239,4 +282,33 @@ else:
 
         stop_fake_telegram_api(shutdown, server).await;
     }
+}
+
+#[tokio::test]
+async fn queued_zhihu_pdf_waits_for_profile_without_using_a_general_download_slot() {
+    let download = Arc::new(Semaphore::new(2));
+    let site = Semaphore::new(1);
+    let first = acquire_download_permits(Arc::clone(&download), Some(&site))
+        .await
+        .unwrap();
+    let waiting = acquire_download_permits(Arc::clone(&download), Some(&site));
+    tokio::pin!(waiting);
+    assert!(
+        tokio_timeout(Duration::from_millis(20), &mut waiting)
+            .await
+            .is_err()
+    );
+    let unrelated = tokio_timeout(
+        Duration::from_secs(1),
+        acquire_download_permits(Arc::clone(&download), None),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    drop(first);
+    let _second = tokio_timeout(Duration::from_secs(1), waiting)
+        .await
+        .unwrap()
+        .unwrap();
+    drop(unrelated);
 }

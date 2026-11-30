@@ -16,8 +16,10 @@ superseded_by: ""
 
 - Route supported Zhihu article, question, and answer URLs through the same PDF
   queue as WeChat. Keep explicit PDF domain configuration authoritative.
-- Use the Mac's dedicated Zhihu profile when available. Keep profile data local
-  and share its launch lock with the local site login command.
+- Use the Mac's dedicated Zhihu profile for a task bound to the configured
+  private owner and the admitting bot. Other jobs use anonymous capture.
+- Serialize Zhihu captures before taking a general download slot. The profile's
+  lock path is compatible with the separate local site-login workstream.
 - Require an actual article heading and body before printing. Report HTTP
   restrictions, sign-in redirects, and unavailable content as failures.
 - Ship the default PDF helper with the Bot release so a deployed binary uses the
