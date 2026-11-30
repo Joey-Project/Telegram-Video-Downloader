@@ -34,3 +34,5 @@ superseded_by: ""
 - Mock Telegram covers a bare Zhihu URL from receipt through queue completion
   and the PDF reply. Offline helper tests cover restricted pages, wrong-content
   redirects, profile locking, and clean print titles.
+- Offline Chromium checks accept an identified answer's own body and reject a
+  citation, unrelated rich text, or nested answer as evidence for that body.

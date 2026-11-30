@@ -737,13 +737,14 @@ ZHIHU_DOCUMENT_INFO_SCRIPT = r"""
       for (const node of item.querySelectorAll(
         'meta[itemprop="url"][content], a[itemprop="url"][href], .ContentItem-time a[href]'
       )) {
-        if (node.closest('.RichContent-inner, .RichText')) continue;
+        if (node.closest('.AnswerItem') !== item ||
+            node.closest('.RichContent-inner, .RichText')) continue;
         addPermalink(node.getAttribute('content') || node.getAttribute('href'));
       }
 
       let answerBodyLength = 0;
-      for (const bodyElement of item.querySelectorAll('.RichContent-inner, .RichText')) {
-        if (!isVisible(bodyElement)) continue;
+      for (const bodyElement of item.querySelectorAll('.RichContent-inner')) {
+        if (bodyElement.closest('.AnswerItem') !== item || !isVisible(bodyElement)) continue;
         const bodyText = (bodyElement.innerText || bodyElement.textContent || '').trim();
         answerBodyLength = Math.max(answerBodyLength, bodyText.length);
       }
