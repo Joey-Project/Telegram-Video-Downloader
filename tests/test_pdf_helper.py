@@ -429,7 +429,8 @@ class PdfHelperTests(unittest.TestCase):
         self.assertIn(".opus-toc", css)
         self.assertIn(".opus-module-bottom__share", css)
         self.assertIn("max-width: 820px", css)
-        self.assertEqual(archive_print_css("https://mp.weixin.qq.com/s?__biz=abc"), "")
+        self.assertNotIn("#js_content", css)
+        self.assertEqual(archive_print_css("https://example.com/article"), "")
 
     def test_prepare_snapshot_html_injects_bilibili_archive_css(self) -> None:
         html = (
@@ -447,13 +448,22 @@ class PdfHelperTests(unittest.TestCase):
         self.assertIn('src="//i0.hdslb.com/article.jpg"', prepared)
         self.assertNotIn("window.close()", prepared)
 
-    def test_prepare_snapshot_html_keeps_wechat_without_bilibili_css(self) -> None:
+    def test_wechat_snapshot_reveals_article_body_when_printing_without_scripts(self) -> None:
         prepared = prepare_snapshot_html(
-            "<html><head></head><body>Article</body></html>",
+            '<html><head></head><body>'
+            '<div id="js_content" style="visibility: hidden; opacity: 0">Article</div>'
+            '<script>document.getElementById("js_content").style.opacity = 1</script>'
+            '</body></html>',
             "https://mp.weixin.qq.com/s?__biz=abc",
         )
 
         self.assertIn('<base href="https://mp.weixin.qq.com/">', prepared)
+        self.assertIn('style="visibility: hidden; opacity: 0">Article</div>', prepared)
+        self.assertIn("@media print", prepared)
+        self.assertIn("#js_content {", prepared)
+        self.assertIn("visibility: visible !important", prepared)
+        self.assertIn("opacity: 1 !important", prepared)
+        self.assertNotIn("<script", prepared)
         self.assertNotIn("#bili-header-container", prepared)
 
     def test_extract_title_from_wechat_html(self) -> None:
