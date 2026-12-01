@@ -336,6 +336,17 @@ def inject_head_style(html: str, css: str) -> str:
 
 
 def archive_print_css(url: str) -> str:
+    if is_wechat_article_url(url):
+        # WeChat reveals the article body with scripts that the snapshot strips.
+        return """
+@media print {
+  #js_content {
+    visibility: visible !important;
+    opacity: 1 !important;
+  }
+}
+"""
+
     if not is_bilibili_opus_url(url):
         return ""
 
