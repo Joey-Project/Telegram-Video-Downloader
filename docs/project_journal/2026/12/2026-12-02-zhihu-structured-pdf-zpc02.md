@@ -15,11 +15,15 @@ superseded_by: ""
 ## Scope
 
 - A local PDF tool reads a versioned answer or article export, or Markdown
-  exported by Zhihu++. The existing Telegram `/pdf` capture route is independent.
+  exported by Zhihu++.
+- Configured owner-only Telegram PDF jobs resolve individual Zhihu articles and
+  answers through a separately licensed Zhihu++ macOS app on loopback. The app
+  supplies content, metadata, and raster image bytes in a single response.
+  The Downloader renders the response offline and identifies unavailable images.
 - Browser rendering uses a static document, inline raster images supplied with
   the export, and the same PDF naming and write path as the existing helper.
-- Optional image preparation retrieves missing public Zhihu CDN assets before
-  rendering. Chromium prints offline.
+- Manual imports can optionally prepare missing public CDN images. The Telegram
+  route takes all Zhihu data from Zhihu++ and uses the same offline printer.
 
 ## Verification
 
@@ -31,3 +35,10 @@ superseded_by: ""
   answer whose direct page capture returned a restriction. The exported source,
   title, author, date, and opening and ending body text matched the PDF. The
   complete PDF had 11 pages and four embedded source images.
+- A macOS trial bundle served the same answer over IPv4 loopback and
+  rejected unauthenticated and unrelated URL requests. The offline PDF retained
+  the four original illustrations and the author, question, and answer links.
+- The final macOS bridge and local Downloader CLI produced an 11-page answer
+  with four embedded images and a 13-page column with 22 embedded images. Both
+  PDFs had zero missing-image placeholders. The final column check recovered all
+  seven images that the earlier trial omitted.

@@ -99,6 +99,8 @@ class ZhihuDocument:
     updated_at: str | None
     body_html: str
     images: dict[str, str]
+    author_url: str | None = None
+    question_url: str | None = None
 
     @classmethod
     def read(cls, path: Path, source_url: str) -> ZhihuDocument:
@@ -123,6 +125,8 @@ class ZhihuDocument:
             updated_at=export_text(export, "updated_at"),
             body_html=body,
             images=load_images(export.get("images", {})),
+            author_url=export_text(export, "author_url"),
+            question_url=export_text(export, "question_url"),
         )
 
     @classmethod
@@ -160,6 +164,8 @@ def document_html(document: ZhihuDocument, public_images: dict[str, str] | None)
         source_url=document.source_url,
         body_html=document.body_html,
         images=document.images,
+        author_url=document.author_url,
+        question_url=document.question_url,
     )
     try:
         return render_document_html(**arguments, public_images=public_images)

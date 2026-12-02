@@ -21,6 +21,13 @@ ffmpeg = "ffmpeg"
 
 [pdf]
 auto_domains = ["mp.weixin.qq.com", "zhihu.com"]
+# Optional bridge to the local Zhihu++ app. Only normalized article/answer URLs
+# from an owner private chat use this provider; other PDF requests keep the
+# bundled capture helper. The token file must be a regular file owned by this
+# user with mode 0600 and contain 64 lowercase hex characters.
+# [pdf.zhihu_local]
+# port = 18765
+# token_file = "~/.config/telegram-video-downloader/zhihu-local-token"
 
 [video]
 subtitle_languages = ["zh-Hans", "zh-Hant", "zh", "zh-CN", "zh-TW", "en", "ja"]

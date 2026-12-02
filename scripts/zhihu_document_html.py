@@ -14,6 +14,7 @@ from scripts.zhihu_document_images import IMAGE_SOURCE_ATTRIBUTES
 NO_RENDERABLE_BODY_MESSAGE = "Document body contains no renderable content."
 MAX_EMBEDDED_IMAGE_CHARACTERS = 64 * 1024 * 1024
 MAX_TAG_DEPTH = 256
+_ZHIHU_IMAGE_TOKEN = re.compile(r"v2-[A-Za-z0-9_.-]{1,250}\Z", re.ASCII)
 
 
 class EmbeddedImageBudgetError(ValueError):
@@ -305,6 +306,26 @@ def _safe_link(value: str | None, source_url: str) -> str | None:
     return _absolute_http_url(resolved)
 
 
+def _safe_zhihu_metadata_link(value: str | None, source_url: str) -> str | None:
+    resolved = _safe_link(value, source_url)
+    if resolved is None:
+        return None
+    try:
+        parsed = urlsplit(resolved)
+        hostname = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        return None
+    if (
+        parsed.scheme.lower() != "https"
+        or not hostname
+        or not (hostname.lower() == "zhihu.com" or hostname.lower().endswith(".zhihu.com"))
+        or port not in (None, 443)
+    ):
+        return None
+    return resolved
+
+
 def _clean_text_attribute(value: str | None) -> str | None:
     if value is None or any(ord(char) < 0x20 and char not in "\t\n\r" for char in value):
         return None
@@ -445,6 +466,9 @@ class _BodySanitizer(HTMLParser):
 
     def _handle_image(self, attrs: dict[str, str | None]) -> None:
         sources = [source for name in IMAGE_SOURCE_ATTRIBUTES if (source := attrs.get(name))]
+        token = attrs.get("data-original-token")
+        if token is not None and _ZHIHU_IMAGE_TOKEN.fullmatch(token):
+            sources.insert(0, f"https://pic1.zhimg.com/{token}")
         resolved = next((self.images[src] for src in sources if src in self.images), None)
         public = resolved is None
         if public:
@@ -560,6 +584,8 @@ def render_document_html(
     source_url: str,
     body_html: str,
     images: dict[str, str],
+    author_url: str | None = None,
+    question_url: str | None = None,
     public_images: dict[str, str] | None = None,
 ) -> tuple[str, int]:
     """Return a sanitized, offline HTML document and the number of omitted images."""
@@ -578,11 +604,26 @@ def render_document_html(
     escaped_title = html_lib.escape(title, quote=True)
     source_href = _safe_link(source_url, source_url)
     metadata: list[str] = []
-    for label, value in (("Author", author), ("Published", published_at), ("Updated", updated_at)):
+    for label, value, link in (
+        ("Author", author, author_url),
+        ("Published", published_at, None),
+        ("Updated", updated_at, None),
+    ):
         if value is not None and value.strip():
-            metadata.append(
-                f"<p><strong>{label}:</strong> {html_lib.escape(value, quote=False)}</p>"
+            safe_link = _safe_zhihu_metadata_link(link, source_url)
+            rendered_value = (
+                f'<a href="{html_lib.escape(safe_link, quote=True)}">'
+                f"{html_lib.escape(value, quote=False)}</a>"
+                if safe_link is not None
+                else html_lib.escape(value, quote=False)
             )
+            metadata.append(f"<p><strong>{label}:</strong> {rendered_value}</p>")
+    safe_question_url = _safe_zhihu_metadata_link(question_url, source_url)
+    if safe_question_url is not None:
+        metadata.append(
+            "<p><strong>Question:</strong> "
+            f'<a href="{html_lib.escape(safe_question_url, quote=True)}">Open question</a></p>'
+        )
     if source_href is not None:
         metadata.append(
             "<p><strong>Source:</strong> "

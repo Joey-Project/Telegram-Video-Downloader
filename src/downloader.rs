@@ -69,6 +69,41 @@ use crate::safe_fs::{
 const NFO_ATTACHMENT_DECLARATION_LIMIT: usize = 128;
 const DEFAULT_PDF_HELPER_PATH: &str = "scripts/pdf_helper.py";
 const EMBEDDED_PDF_HELPER_SOURCE: &str = include_str!("../scripts/pdf_helper.py");
+const EMBEDDED_ZHIHU_DOCUMENT_PDF_SOURCE: &str = include_str!("../scripts/zhihu_document_pdf.py");
+const EMBEDDED_ZHIHU_DOCUMENT_HTML_SOURCE: &str = include_str!("../scripts/zhihu_document_html.py");
+const EMBEDDED_ZHIHU_DOCUMENT_IMAGES_SOURCE: &str =
+    include_str!("../scripts/zhihu_document_images.py");
+const EMBEDDED_ZHIHU_PDF_BOOTSTRAP: &str = r#"
+import sys
+import types
+
+names = (
+    "scripts.pdf_helper",
+    "scripts.zhihu_document_images",
+    "scripts.zhihu_document_html",
+    "scripts.zhihu_document_pdf",
+)
+arguments = sys.argv[1:]
+if arguments and arguments[0] == "--":
+    arguments = arguments[1:]
+sources, arguments = arguments[:4], arguments[4:]
+if len(sources) != 4:
+    raise SystemExit("bundled Zhihu renderer sources are incomplete")
+package = types.ModuleType("scripts")
+package.__path__ = []
+sys.modules["scripts"] = package
+for name, source in zip(names, sources, strict=True):
+    module = types.ModuleType(name)
+    module.__package__ = "scripts"
+    module.__file__ = f"<bundled:{name}>"
+    sys.modules[name] = module
+    setattr(package, name.rsplit(".", 1)[1], module)
+    exec(compile(source, module.__file__, "exec"), module.__dict__)
+sys.argv = ["scripts.zhihu_document_pdf", *arguments]
+from scripts.zhihu_document_pdf import main
+
+raise SystemExit(main())
+"#;
 
 static VIDEO_OUTPUT_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static VIDEO_STAGING_CLEANUP_LEASE_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -8670,12 +8705,78 @@ pub(crate) async fn run_pdf_job(
     permits_profile: bool,
     progress: Option<JobProgressSender>,
 ) -> Result<JobReport> {
+    if uses_zhihu_local_pdf(config, url, permits_profile) {
+        return run_zhihu_local_pdf_job(config, url, progress).await;
+    }
     run_simple_job(
         config,
         pdf_command_spec(config, url, permits_profile),
         progress,
     )
     .await
+}
+
+pub(crate) fn uses_zhihu_local_pdf(config: &AppConfig, url: &str, permits_profile: bool) -> bool {
+    permits_profile
+        && uses_bundled_pdf_helper(config)
+        && config.pdf.zhihu_local.is_some()
+        && crate::router::canonical_zhihu_pdf_url(url).is_some()
+}
+
+async fn run_zhihu_local_pdf_job(
+    config: &AppConfig,
+    url: &str,
+    progress: Option<JobProgressSender>,
+) -> Result<JobReport> {
+    let provider = config
+        .pdf
+        .zhihu_local
+        .as_ref()
+        .context("local Zhihu provider configuration is unavailable")?;
+    let canonical_url = crate::router::canonical_zhihu_pdf_url(url)
+        .context("local Zhihu export requires a supported article or answer URL")?;
+    let document = crate::zhihu_local::resolve_document(provider, &canonical_url).await?;
+    let mut input = tempfile::Builder::new()
+        .prefix(".telegram-video-downloader-zhihu-export-")
+        .suffix(".json")
+        .tempfile()
+        .context("could not create a private local Zhihu export snapshot")?;
+    input
+        .write_all(&document)
+        .context("could not save the local Zhihu export snapshot")?;
+    let spec = zhihu_document_pdf_command_spec(config, &canonical_url, input.path());
+    run_simple_job(config, spec, progress).await
+}
+
+fn zhihu_document_pdf_command_spec(config: &AppConfig, url: &str, input: &Path) -> CommandSpec {
+    let args = vec![
+        "run".to_string(),
+        "python".to_string(),
+        "-I".to_string(),
+        "-c".to_string(),
+        EMBEDDED_ZHIHU_PDF_BOOTSTRAP.to_string(),
+        "--".to_string(),
+        EMBEDDED_PDF_HELPER_SOURCE.to_string(),
+        EMBEDDED_ZHIHU_DOCUMENT_IMAGES_SOURCE.to_string(),
+        EMBEDDED_ZHIHU_DOCUMENT_HTML_SOURCE.to_string(),
+        EMBEDDED_ZHIHU_DOCUMENT_PDF_SOURCE.to_string(),
+        "--input".to_string(),
+        input.display().to_string(),
+        "--url".to_string(),
+        url.to_string(),
+        "--output-dir".to_string(),
+        config.downloads.pdf_dir.display().to_string(),
+        "--chrome".to_string(),
+        config.tools.chrome.display().to_string(),
+    ];
+    CommandSpec {
+        program: config.tools.uv.clone(),
+        args,
+        cwd: config.resolve_project_path(Path::new(".")),
+        activity_dir: Some(config.downloads.pdf_dir.clone()),
+        cleanup_paths: Vec::new(),
+        inherited_fd_base: None,
+    }
 }
 
 async fn run_simple_job(
@@ -43742,6 +43843,62 @@ mv video.original video.m4s || exit 46
         assert_eq!(spec.args[5], "--url");
         assert_eq!(spec.args[6], "https://example.com");
         assert!(spec.args.contains(&"--chrome".to_string()));
+        assert_eq!(spec.cwd, config.resolve_project_path(Path::new(".")));
+    }
+
+    #[test]
+    fn local_zhihu_provider_requires_owner_gate_embedded_helper_config_and_supported_url() {
+        let mut config = test_config();
+        config.pdf.zhihu_local = Some(crate::config::ZhihuLocalConfig {
+            port: 18765,
+            token_file: PathBuf::from("/private/token"),
+        });
+        let article = "https://zhuanlan.zhihu.com/p/123?tracking=1";
+        let answer = "https://www.zhihu.com/question/123/answer/456";
+        let question = "https://www.zhihu.com/question/123";
+        let oversized = "https://zhuanlan.zhihu.com/p/9223372036854775808";
+
+        assert!(uses_zhihu_local_pdf(&config, article, true));
+        assert!(uses_zhihu_local_pdf(&config, answer, true));
+        assert!(!uses_zhihu_local_pdf(&config, article, false));
+        assert!(!uses_zhihu_local_pdf(&config, question, true));
+        assert!(!uses_zhihu_local_pdf(&config, oversized, true));
+
+        config.pdf.zhihu_local = None;
+        assert!(!uses_zhihu_local_pdf(&config, article, true));
+        config.pdf.zhihu_local = Some(crate::config::ZhihuLocalConfig {
+            port: 18765,
+            token_file: PathBuf::from("/private/token"),
+        });
+        config.tools.pdf_helper = PathBuf::from("custom/pdf_helper.py");
+        assert!(!uses_zhihu_local_pdf(&config, article, true));
+    }
+
+    #[test]
+    fn bundled_structured_zhihu_command_loads_embedded_modules_and_stays_offline() {
+        let config = test_config();
+        let input = Path::new("/tmp/private-export.json");
+        let spec = zhihu_document_pdf_command_spec(
+            &config,
+            "https://www.zhihu.com/question/123/answer/456",
+            input,
+        );
+
+        assert_eq!(spec.program, config.tools.uv);
+        assert!(spec.args.windows(2).any(|args| args == ["-I", "-c"]));
+        assert!(
+            spec.args
+                .contains(&EMBEDDED_ZHIHU_PDF_BOOTSTRAP.to_string())
+        );
+        assert!(spec.args.contains(&EMBEDDED_PDF_HELPER_SOURCE.to_string()));
+        assert!(
+            spec.args
+                .contains(&EMBEDDED_ZHIHU_DOCUMENT_PDF_SOURCE.to_string())
+        );
+        assert!(spec.args.contains(&"--input".to_string()));
+        assert!(spec.args.contains(&input.display().to_string()));
+        assert!(!spec.args.contains(&"--fetch-public-images".to_string()));
+        assert!(!spec.args.contains(&"--use-zhihu-profile".to_string()));
         assert_eq!(spec.cwd, config.resolve_project_path(Path::new(".")));
     }
 

@@ -77,6 +77,7 @@ pub(crate) mod torrent_miniapp_tests;
 mod torrent_runtime;
 mod torrent_types;
 mod torrent_widget;
+mod zhihu_local;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque, hash_map::RandomState};
 use std::future::Future;
@@ -349,6 +350,15 @@ async fn main() -> Result<()> {
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
     if args
         .first()
+        .is_some_and(|arg| arg == std::ffi::OsStr::new("--zhihu-local-pdf"))
+    {
+        if args.len() != 3 {
+            bail!("usage: --zhihu-local-pdf CONFIG URL");
+        }
+        return run_zhihu_local_pdf_cli(Path::new(&args[1]), &args[2].to_string_lossy()).await;
+    }
+    if args
+        .first()
         .is_some_and(|arg| arg == std::ffi::OsStr::new("--music-recover-local-source"))
     {
         let apply = args
@@ -462,6 +472,19 @@ async fn main() -> Result<()> {
     let (shutdown_sender, shutdown_receiver) = watch::channel(false);
     let worker_result = spawn_bot_runtime_worker(run_bot(config_path, shutdown_receiver))?;
     supervise_bot_runtime(worker_result, shutdown_sender, shutdown_signal()).await
+}
+
+async fn run_zhihu_local_pdf_cli(config_path: &Path, url: &str) -> Result<()> {
+    let config = AppConfig::load(config_path)?;
+    if !downloader::uses_zhihu_local_pdf(&config, url, true) {
+        bail!(
+            "local Zhihu PDF requires an enabled provider, the bundled helper, and a supported article or answer URL"
+        );
+    }
+    config.ensure_runtime_dirs()?;
+    let report = run_pdf_job(&config, url, true, None).await?;
+    println!("{}", report.saved_location);
+    Ok(())
 }
 
 async fn run_bot(config_path: PathBuf, shutdown_receiver: watch::Receiver<bool>) -> Result<()> {

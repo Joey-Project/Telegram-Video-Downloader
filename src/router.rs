@@ -398,6 +398,31 @@ pub(crate) fn normalized_zhihu_pdf_url(url: &str) -> Option<Url> {
     Url::parse(url).ok().filter(is_recognized_zhihu_article_url)
 }
 
+pub(crate) fn canonical_zhihu_pdf_url(url: &str) -> Option<String> {
+    let normalized = normalized_zhihu_pdf_url(url)?;
+    let segments: Vec<_> = normalized
+        .path_segments()?
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    match segments.as_slice() {
+        ["p", post_id] => Some(format!(
+            "https://zhuanlan.zhihu.com/p/{}",
+            canonical_positive_id(post_id)?
+        )),
+        ["question", question_id, "answer", answer_id] => Some(format!(
+            "https://www.zhihu.com/question/{}/answer/{}",
+            canonical_positive_id(question_id)?,
+            canonical_positive_id(answer_id)?
+        )),
+        _ => None,
+    }
+}
+
+fn canonical_positive_id(value: &str) -> Option<String> {
+    let parsed = value.parse::<i64>().ok()?;
+    (parsed > 0).then(|| parsed.to_string())
+}
+
 fn is_recognized_zhihu_article_url(url: &Url) -> bool {
     if url.scheme() != "https"
         || url.port().is_some()
@@ -1007,6 +1032,36 @@ mod tests {
             ),
             RouteResult::UnsupportedLinks,
             "removing zhihu.com from auto_domains disables its automatic PDF route"
+        );
+    }
+
+    #[test]
+    fn canonicalizes_zhihu_local_resolution_urls_without_tracking_parameters() {
+        for (input, expected) in [
+            (
+                "https://zhihu.com/p/000123?utm_source=chat#section",
+                "https://zhuanlan.zhihu.com/p/123",
+            ),
+            (
+                "https://www.zhihu.com/question/00123/answer/000456?share=1",
+                "https://www.zhihu.com/question/123/answer/456",
+            ),
+        ] {
+            assert_eq!(canonical_zhihu_pdf_url(input).as_deref(), Some(expected));
+        }
+        assert_eq!(
+            canonical_zhihu_pdf_url("https://www.zhihu.com/question/123"),
+            None,
+            "question-only URLs remain on the existing capture path"
+        );
+        assert_eq!(
+            canonical_zhihu_pdf_url("https://zhuanlan.zhihu.com/p/9223372036854775808"),
+            None,
+            "bridge identifiers must fit a positive signed 64-bit integer"
+        );
+        assert_eq!(
+            canonical_zhihu_pdf_url("https://www.zhihu.com/signin"),
+            None
         );
     }
 

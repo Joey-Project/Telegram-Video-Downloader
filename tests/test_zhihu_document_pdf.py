@@ -54,6 +54,11 @@ class ZhihuDocumentTests(unittest.TestCase):
         self.export(source_url=ARTICLE_URL)
         self.assertEqual(ZhihuDocument.read(self.path, ARTICLE_URL).source_url, ARTICLE_URL)
 
+    def test_rejects_question_without_an_answer(self) -> None:
+        self.export(source_url="https://www.zhihu.com/question/123")
+        with self.assertRaisesRegex(DocumentError, "individual answer"):
+            ZhihuDocument.read(self.path, "https://www.zhihu.com/question/123")
+
     def test_rejects_question_and_non_zhihu_url(self) -> None:
         self.export()
         for url in (
@@ -95,6 +100,59 @@ class ZhihuDocumentTests(unittest.TestCase):
         self.assertIn('<img src="cover.png" alt="插图"', document.body_html)
         self.assertIn("<p>结尾。</p>", document.body_html)
         self.assertEqual(document.images, {"cover.png": f"data:image/png;base64,{PNG}"})
+
+    def test_renders_optional_author_and_question_links_as_safe_metadata(self) -> None:
+        self.export(
+            author_url="https://www.zhihu.com/people/example",
+            question_url="https://www.zhihu.com/question/1000000000000000001",
+            body_html='<p>正文</p><img src="missing">',
+            images={},
+        )
+        document = ZhihuDocument.read(self.path, ANSWER_URL)
+        html, omitted = document_html(document, None)
+        self.assertEqual(omitted, 1)
+        self.assertIn(
+            '<a href="https://www.zhihu.com/people/example">作者</a>',
+            html,
+        )
+        self.assertIn(
+            '<a href="https://www.zhihu.com/question/1000000000000000001">Open question</a>',
+            html,
+        )
+        self.assertIn("[Image unavailable]", html)
+
+    def test_omits_unsafe_optional_metadata_links(self) -> None:
+        self.export(
+            author_url="javascript:alert(1)",
+            question_url="https://zhihu.com.evil.example/question/123",
+        )
+        html, _ = document_html(ZhihuDocument.read(self.path, ANSWER_URL), None)
+        self.assertIn("Author:</strong> 作者", html)
+        self.assertNotIn("javascript:", html)
+        self.assertNotIn("Open question", html)
+
+    def test_resolves_bounded_original_token_to_the_fixed_canonical_image_key(self) -> None:
+        for token in ("v2-aB09_xY.-4", "v2-" + "a" * 250):
+            with self.subTest(token_length=len(token)):
+                self.export(
+                    body_html=f'<p>正文</p><img data-original-token="{token}">',
+                    images={f"https://pic1.zhimg.com/{token}": PNG},
+                )
+                html, omitted = document_html(ZhihuDocument.read(self.path, ANSWER_URL), None)
+                self.assertEqual(omitted, 0)
+                self.assertIn(f"data:image/png;base64,{PNG}", html)
+                self.assertNotIn("https://pic1.zhimg.com/", html)
+
+    def test_rejects_malformed_or_oversized_original_image_tokens(self) -> None:
+        for token in ("v2-a/b", "v2-" + "a" * 251, "V2-valid"):
+            with self.subTest(token=token):
+                self.export(
+                    body_html=f'<p>正文</p><img data-original-token="{token}">',
+                    images={f"https://pic1.zhimg.com/{token}": PNG},
+                )
+                html, omitted = document_html(ZhihuDocument.read(self.path, ANSWER_URL), None)
+                self.assertEqual(omitted, 1)
+                self.assertNotIn(f"https://pic1.zhimg.com/{token}", html)
 
     def test_rejects_plain_text_and_empty_markdown_exports(self) -> None:
         for text in ("# Missing export header separator\n\nBody", "# No body\n\n---\n"):
