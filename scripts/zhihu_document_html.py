@@ -15,6 +15,11 @@ NO_RENDERABLE_BODY_MESSAGE = "Document body contains no renderable content."
 MAX_EMBEDDED_IMAGE_CHARACTERS = 64 * 1024 * 1024
 MAX_TAG_DEPTH = 256
 
+
+class EmbeddedImageBudgetError(ValueError):
+    """The complete document exceeds its inline image budget."""
+
+
 _ALLOWED_IMAGE_MIMES = frozenset({"jpeg", "png", "webp", "gif", "avif"})
 _IMAGE_DATA_URI = re.compile(
     r"data:image/(jpeg|png|webp|gif|avif);base64,([A-Za-z0-9+/]*={0,2})\Z",
@@ -309,10 +314,13 @@ def _clean_text_attribute(value: str | None) -> str | None:
 class _BodySanitizer(HTMLParser):
     """Allowlist renderer that unwraps unknown tags and discards active subtrees."""
 
-    def __init__(self, *, source_url: str, images: dict[str, str]) -> None:
+    def __init__(
+        self, *, source_url: str, images: dict[str, str], public_images: dict[str, str]
+    ) -> None:
         super().__init__(convert_charrefs=True)
         self.source_url = source_url
         self.images = images
+        self.public_images = public_images
         self.parts: list[str] = []
         self.open_tags: list[str] = []
         self.suppressed_tags: list[str] = []
@@ -436,15 +444,13 @@ class _BodySanitizer(HTMLParser):
         return "".join(output)
 
     def _handle_image(self, attrs: dict[str, str | None]) -> None:
-        resolved: str | None = None
-        for name in IMAGE_SOURCE_ATTRIBUTES:
-            source = attrs.get(name)
-            if source is None:
-                continue
-            mapped = self.images.get(source)
-            if mapped is not None:
-                resolved = mapped
-                break
+        sources = [source for name in IMAGE_SOURCE_ATTRIBUTES if (source := attrs.get(name))]
+        resolved = next((self.images[src] for src in sources if src in self.images), None)
+        public = resolved is None
+        if public:
+            resolved = next(
+                (self.public_images[src] for src in sources if src in self.public_images), None
+            )
 
         if resolved is None:
             self.omitted_image_count += 1
@@ -455,8 +461,10 @@ class _BodySanitizer(HTMLParser):
 
         self.embedded_image_characters += len(resolved)
         if self.embedded_image_characters > MAX_EMBEDDED_IMAGE_CHARACTERS:
-            raise ValueError("Embedded image data exceeds 64 MiB after expansion.")
+            raise EmbeddedImageBudgetError("Embedded image data exceeds 64 MiB after expansion.")
         self.parts.append(f'<img src="{html_lib.escape(resolved, quote=True)}"')
+        if public:
+            self.parts.append(" data-public-image")
         self.parts.append(self._render_attrs("img", attrs))
         self.parts.append(" />")
         self.resolved_image_count += 1
@@ -552,10 +560,15 @@ def render_document_html(
     source_url: str,
     body_html: str,
     images: dict[str, str],
+    public_images: dict[str, str] | None = None,
 ) -> tuple[str, int]:
     """Return a sanitized, offline HTML document and the number of omitted images."""
 
-    sanitizer = _BodySanitizer(source_url=source_url, images=_safe_image_map(images))
+    sanitizer = _BodySanitizer(
+        source_url=source_url,
+        images=_safe_image_map(images),
+        public_images=_safe_image_map(public_images or {}),
+    )
     sanitizer.feed(body_html)
     sanitizer.close()
 
@@ -594,7 +607,8 @@ def render_document_html(
         f'<h1 class="document-title">{escaped_title}</h1>\n'
         f"{''.join(metadata)}\n"
         "</header>\n"
-        f'<main class="document-body">{"".join(sanitizer.parts)}</main>\n'
+        f'<main class="document-body" data-renderable-text="{int(sanitizer.has_renderable_text)}">'
+        f"{''.join(sanitizer.parts)}</main>\n"
         "</body>\n"
         "</html>\n"
     )

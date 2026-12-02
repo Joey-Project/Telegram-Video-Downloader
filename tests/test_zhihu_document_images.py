@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import base64
+import json
+import subprocess
 import unittest
 from unittest.mock import patch
 
 from scripts.zhihu_document_images import (
     fetch_public_images,
+    prepare_public_images,
     raster_format,
 )
 
@@ -140,6 +143,23 @@ class ZhihuDocumentImagesTests(unittest.TestCase):
         )
         self.assertEqual(factory.requests[0]["host"], "pic2.zhimg.com")
 
+    def test_falls_back_to_next_allowlisted_candidate_after_denial(self) -> None:
+        body = (
+            '<img data-original="https://pic1.zhimg.com/denied.png" '
+            'data-actualsrc="https://pic2.zhimg.com/fallback.png" '
+            'src="https://pic3.zhimg.com/placeholder.png">'
+        )
+        factory = FakeConnectionFactory([FakeResponse(403), FakeResponse(200, PNG_BYTES)])
+
+        with patch("scripts.zhihu_document_images.http.client.HTTPSConnection", factory):
+            merged = fetch_public_images(body, {})
+
+        self.assertEqual(merged, {"https://pic2.zhimg.com/fallback.png": PNG_DATA_URI})
+        self.assertEqual(
+            [request["host"] for request in factory.requests],
+            ["pic1.zhimg.com", "pic2.zhimg.com"],
+        )
+
     def test_supplied_mapping_for_any_candidate_prevents_network_fetch(self) -> None:
         body = (
             '<img data-original="https://pic1.zhimg.com/original.png" '
@@ -267,6 +287,27 @@ class ZhihuDocumentImagesTests(unittest.TestCase):
 
         self.assertEqual(merged, {})
         self.assertEqual(factory.connections, [])
+
+    def test_child_timeout_returns_existing_map_and_uses_json_stdin(self) -> None:
+        body = '<img src="https://pic1.zhimg.com/a.png">'
+        existing = {"supplied.png": PNG_DATA_URI}
+        timeout = subprocess.TimeoutExpired(cmd="image-worker", timeout=32.0)
+
+        with patch("scripts.zhihu_document_images.subprocess.run", side_effect=timeout) as run:
+            merged = prepare_public_images(body, existing)
+
+        self.assertEqual(merged, existing)
+        arguments, options = run.call_args
+        self.assertEqual(arguments[0][2], "--worker")
+        self.assertEqual(
+            json.loads(options["input"].decode("utf-8")),
+            {
+                "body_html": body,
+                "existing": existing,
+            },
+        )
+        self.assertEqual(options["timeout"], 32.0)
+        self.assertNotIn("env", options)
 
 
 if __name__ == "__main__":

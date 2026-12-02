@@ -9,7 +9,7 @@ import binascii
 import json
 import re
 import sys
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 
 from markdown_it import MarkdownIt
@@ -17,8 +17,12 @@ from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import async_playwright
 
 from scripts.pdf_helper import _zhihu_route_identity, print_page_pdf
-from scripts.zhihu_document_html import render_document_html
-from scripts.zhihu_document_images import fetch_public_images, raster_format
+from scripts.zhihu_document_html import (
+    NO_RENDERABLE_BODY_MESSAGE,
+    EmbeddedImageBudgetError,
+    render_document_html,
+)
+from scripts.zhihu_document_images import prepare_public_images, raster_format
 
 MAX_DOCUMENT_BYTES = 64 * 1024 * 1024
 MAX_BODY_CHARACTERS = 4 * 1024 * 1024
@@ -147,8 +151,8 @@ class ZhihuDocument:
         return cls(canonical_url, title, author, None, None, body_html, images)
 
 
-async def render_pdf(document: ZhihuDocument, output_dir: Path, chrome: Path) -> tuple[Path, int]:
-    html, omitted = render_document_html(
+def document_html(document: ZhihuDocument, public_images: dict[str, str] | None) -> tuple[str, int]:
+    arguments = dict(
         title=document.title,
         author=document.author,
         published_at=document.published_at,
@@ -157,6 +161,47 @@ async def render_pdf(document: ZhihuDocument, output_dir: Path, chrome: Path) ->
         body_html=document.body_html,
         images=document.images,
     )
+    try:
+        return render_document_html(**arguments, public_images=public_images)
+    except EmbeddedImageBudgetError:
+        if not public_images:
+            raise
+        return render_document_html(**arguments)
+
+
+_IMAGE_DECODING_SCRIPT = """
+() => {
+    const images = Array.from(document.images);
+    const broken = images.filter(img => !img.complete || !img.naturalWidth);
+    if (broken.some(img => !img.hasAttribute('data-public-image'))) {
+        return { requiredImageFailed: true };
+    }
+    const bodyHasText = document.querySelector('.document-body').dataset.renderableText === '1';
+    for (const image of broken) {
+        const placeholder = document.createElement('span');
+        placeholder.className = 'omitted-image';
+        placeholder.textContent = image.alt
+            ? `[Image unavailable: ${image.alt}]`
+            : '[Image unavailable]';
+        image.replaceWith(placeholder);
+    }
+    return {
+        requiredImageFailed: false,
+        noBody: !bodyHasText && images.length === broken.length,
+        omitted: broken.length,
+    };
+}
+"""
+
+
+async def render_pdf(
+    document: ZhihuDocument,
+    output_dir: Path,
+    chrome: Path,
+    *,
+    public_images: dict[str, str] | None = None,
+) -> tuple[Path, int]:
+    html, omitted = document_html(document, public_images)
     output_dir.mkdir(parents=True, exist_ok=True)
     async with async_playwright() as playwright:
         browser = await playwright.chromium.launch(
@@ -177,13 +222,13 @@ async def render_pdf(document: ZhihuDocument, output_dir: Path, chrome: Path) ->
             page = await context.new_page()
             await page.set_content(html, wait_until="load", timeout=30_000)
             # Playwright evaluation is available even when document scripts are disabled.
-            failed_images = await page.evaluate(
-                "() => Array.from(document.images).some(img => !img.complete || !img.naturalWidth)"
-            )
-            if failed_images:
+            decoding = await page.evaluate(_IMAGE_DECODING_SCRIPT)
+            if decoding["requiredImageFailed"]:
                 raise DocumentError("Chromium could not decode a supplied image")
+            if decoding["noBody"]:
+                raise DocumentError(NO_RENDERABLE_BODY_MESSAGE)
             pdf = await print_page_pdf(page, output_dir, document.title, document.source_url)
-            return pdf, omitted
+            return pdf, omitted + decoding["omitted"]
         finally:
             await browser.close()
 
@@ -208,10 +253,15 @@ def main() -> int:
             document = ZhihuDocument.read_markdown(args.markdown, args.url, args.image_assets)
         else:
             document = ZhihuDocument.read(args.input, args.url)
+        public_images = None
         if args.fetch_public_images:
-            images = fetch_public_images(document.body_html, document.images)
-            document = replace(document, images=images)
-        path, omitted = asyncio.run(render_pdf(document, args.output_dir, args.chrome))
+            images = prepare_public_images(document.body_html, document.images)
+            public_images = {
+                key: value for key, value in images.items() if key not in document.images
+            }
+        path, omitted = asyncio.run(
+            render_pdf(document, args.output_dir, args.chrome, public_images=public_images)
+        )
     except ValueError as error:
         print(str(error), file=sys.stderr)
         return 1

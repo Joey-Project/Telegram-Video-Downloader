@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import base64
 import http.client
+import json
 import re
 import ssl
+import subprocess
+import sys
 import time
 from dataclasses import dataclass
 from html.parser import HTMLParser
+from pathlib import Path
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
 MAX_IMAGE_COUNT = 24
@@ -23,6 +27,9 @@ MAX_CONNECTION_TIMEOUT_SECONDS = 5.0
 MAX_URL_LENGTH = 4096
 MAX_BODY_CHARACTERS = 4 * 1024 * 1024
 MAX_SUPPRESSED_TAG_DEPTH = 64
+MAX_WORKER_TIMEOUT_SECONDS = MAX_TOTAL_DURATION_SECONDS + 2.0
+MAX_WORKER_INPUT_BYTES = 80 * 1024 * 1024
+MAX_WORKER_OUTPUT_BYTES = MAX_WORKER_INPUT_BYTES + MAX_TOTAL_ENCODED_BYTES + 1024 * 1024
 _READ_CHUNK_BYTES = 64 * 1024
 
 _ALLOWED_HOST = re.compile(r"pic[a-z0-9]*\.zhimg\.com\Z", re.IGNORECASE)
@@ -205,11 +212,15 @@ class _FetchBudget:
 class _FetchRejected(Exception):
     """Internal bounded failure; callers leave that image unmapped."""
 
+    def __init__(self, message: str, *, stop_fetching: bool = False) -> None:
+        super().__init__(message)
+        self.stop_fetching = stop_fetching
+
 
 def _remaining_seconds(budget: _FetchBudget) -> float:
     remaining = budget.deadline - time.monotonic()
     if remaining <= 0:
-        raise _FetchRejected("time budget exhausted")
+        raise _FetchRejected("time budget exhausted", stop_fetching=True)
     return remaining
 
 
@@ -227,7 +238,7 @@ def _download_public_image(url: str, budget: _FetchBudget) -> bytes:
     for redirect_count in range(MAX_REDIRECTS_PER_IMAGE + 1):
         remaining = _remaining_seconds(budget)
         if budget.requests >= MAX_TOTAL_REQUESTS:
-            raise _FetchRejected("request count budget exhausted")
+            raise _FetchRejected("request count budget exhausted", stop_fetching=True)
         budget.requests += 1
 
         parsed = urlsplit(current_url)
@@ -266,14 +277,18 @@ def _download_public_image(url: str, budget: _FetchBudget) -> bytes:
                     raise _FetchRejected("invalid image length")
                 if int(content_length) > MAX_IMAGE_BYTES:
                     raise _FetchRejected("image exceeds byte limit")
+                if int(content_length) > MAX_TOTAL_IMAGE_BYTES - budget.downloaded_bytes:
+                    raise _FetchRejected("image exceeds remaining total byte budget")
 
             image_bytes = bytearray()
             while True:
                 remaining = _remaining_seconds(budget)
                 image_remaining = MAX_IMAGE_BYTES - len(image_bytes)
                 total_remaining = MAX_TOTAL_IMAGE_BYTES - budget.downloaded_bytes
-                if image_remaining < 0 or total_remaining < 0:
+                if image_remaining < 0:
                     raise _FetchRejected("image byte budget exhausted")
+                if total_remaining < 0:
+                    raise _FetchRejected("total image byte budget exhausted", stop_fetching=True)
                 read_size = min(_READ_CHUNK_BYTES, image_remaining + 1, total_remaining + 1)
                 if connection.sock is not None:
                     connection.sock.settimeout(min(remaining, MAX_CONNECTION_TIMEOUT_SECONDS))
@@ -286,7 +301,7 @@ def _download_public_image(url: str, budget: _FetchBudget) -> bytes:
                 if len(image_bytes) > MAX_IMAGE_BYTES:
                     raise _FetchRejected("image exceeds byte limit")
                 if budget.downloaded_bytes > MAX_TOTAL_IMAGE_BYTES:
-                    raise _FetchRejected("total image byte budget exhausted")
+                    raise _FetchRejected("total image byte budget exhausted", stop_fetching=True)
             _remaining_seconds(budget)
             return bytes(image_bytes)
         finally:
@@ -318,49 +333,122 @@ def fetch_public_images(body_html: str, existing: dict[str, str]) -> dict[str, s
     except Exception:
         return merged
 
-    grouped_sources: dict[str, list[str]] = {}
+    existing_encoded_bytes = sum(len(value) for value in merged.values() if isinstance(value, str))
+    encoded_bytes = existing_encoded_bytes
+    budget = _FetchBudget(deadline=time.monotonic() + MAX_TOTAL_DURATION_SECONDS)
+    attempted_urls: set[str] = set()
+    url_results: dict[str, str | None] = {}
+
     for candidates in parser.image_candidates:
         if any(source in merged for source in candidates):
             continue
+        stop_fetching = False
         for source in candidates:
             request_url = _public_https_url(source)
             if request_url is None:
                 continue
-            sources = grouped_sources.setdefault(request_url, [])
-            if source not in sources:
-                sources.append(source)
-            break
+            if request_url in url_results:
+                data_uri = url_results[request_url]
+                if data_uri is None:
+                    continue
+                if encoded_bytes + len(data_uri) > MAX_TOTAL_ENCODED_BYTES:
+                    continue
+                merged[source] = data_uri
+                encoded_bytes += len(data_uri)
+                break
 
-    existing_encoded_bytes = sum(len(value) for value in merged.values() if isinstance(value, str))
-    encoded_bytes = existing_encoded_bytes
-    budget = _FetchBudget(deadline=time.monotonic() + MAX_TOTAL_DURATION_SECONDS)
+            if (
+                encoded_bytes >= MAX_TOTAL_ENCODED_BYTES
+                or budget.downloaded_bytes >= MAX_TOTAL_IMAGE_BYTES
+                or budget.requests >= MAX_TOTAL_REQUESTS
+                or len(attempted_urls) >= MAX_IMAGE_COUNT
+            ):
+                stop_fetching = True
+                break
 
-    for image_index, (request_url, source_keys) in enumerate(grouped_sources.items()):
-        if image_index >= MAX_IMAGE_COUNT:
-            break
-        if budget.requests >= MAX_TOTAL_REQUESTS:
-            break
-        if budget.downloaded_bytes >= MAX_TOTAL_IMAGE_BYTES:
-            break
-        if encoded_bytes >= MAX_TOTAL_ENCODED_BYTES:
-            break
-        try:
-            image_bytes = _download_public_image(request_url, budget)
-        except (  # Best effort: failures remain unmapped for the renderer warning.
-            _FetchRejected,
-            OSError,
-            http.client.HTTPException,
-            TimeoutError,
-        ):
-            continue
+            attempted_urls.add(request_url)
+            try:
+                image_bytes = _download_public_image(request_url, budget)
+            except _FetchRejected as error:
+                url_results[request_url] = None
+                if error.stop_fetching:
+                    stop_fetching = True
+                    break
+                continue
+            except (OSError, http.client.HTTPException, TimeoutError):
+                url_results[request_url] = None
+                continue
 
-        data_uri = _data_uri(image_bytes)
-        if data_uri is None:
-            continue
-        next_encoded_bytes = encoded_bytes + len(data_uri) * len(source_keys)
-        if next_encoded_bytes > MAX_TOTAL_ENCODED_BYTES:
-            continue
-        encoded_bytes = next_encoded_bytes
-        for source in source_keys:
-            merged.setdefault(source, data_uri)
+            data_uri = _data_uri(image_bytes)
+            url_results[request_url] = data_uri
+            if data_uri is None or encoded_bytes + len(data_uri) > MAX_TOTAL_ENCODED_BYTES:
+                continue
+            merged[source] = data_uri
+            encoded_bytes += len(data_uri)
+            break
+        if stop_fetching:
+            break
     return merged
+
+
+def prepare_public_images(body_html: str, existing: dict[str, str]) -> dict[str, str]:
+    """Run public image preparation in a child that the caller can time out."""
+
+    merged = dict(existing)
+    try:
+        payload = json.dumps(
+            {"body_html": body_html, "existing": existing},
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        if len(payload) > MAX_WORKER_INPUT_BYTES:
+            return merged
+        completed = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve()), "--worker"],
+            input=payload,
+            capture_output=True,
+            timeout=MAX_WORKER_TIMEOUT_SECONDS,
+            check=False,
+        )
+        if completed.returncode != 0 or len(completed.stdout) > MAX_WORKER_OUTPUT_BYTES:
+            return merged
+        result = json.loads(completed.stdout.decode("utf-8"))
+        if not isinstance(result, dict) or not all(
+            isinstance(source, str) and isinstance(uri, str) for source, uri in result.items()
+        ):
+            return merged
+        if any(result.get(source) != uri for source, uri in merged.items()):
+            return merged
+        return result
+    except (OSError, subprocess.SubprocessError, UnicodeError, ValueError, TypeError):
+        return merged
+
+
+def _image_worker_main() -> int:
+    try:
+        payload = sys.stdin.buffer.read(MAX_WORKER_INPUT_BYTES + 1)
+        if len(payload) > MAX_WORKER_INPUT_BYTES:
+            return 1
+        request = json.loads(payload.decode("utf-8"))
+        if not isinstance(request, dict):
+            return 1
+        body_html = request.get("body_html")
+        existing = request.get("existing")
+        if not isinstance(body_html, str) or not isinstance(existing, dict):
+            return 1
+        if not all(
+            isinstance(source, str) and isinstance(uri, str) for source, uri in existing.items()
+        ):
+            return 1
+        result = fetch_public_images(body_html, existing)
+        output = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        if len(output) > MAX_WORKER_OUTPUT_BYTES:
+            return 1
+        sys.stdout.buffer.write(output)
+        return 0
+    except (OSError, UnicodeError, ValueError, TypeError):
+        return 1
+
+
+if __name__ == "__main__" and sys.argv[1:] == ["--worker"]:
+    raise SystemExit(_image_worker_main())

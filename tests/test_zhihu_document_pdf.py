@@ -4,8 +4,9 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-from scripts.zhihu_document_pdf import DocumentError, ZhihuDocument
+from scripts.zhihu_document_pdf import DocumentError, ZhihuDocument, document_html
 
 ANSWER_URL = "https://www.zhihu.com/question/1000000000000000001/answer/1000000000000000002"
 ARTICLE_URL = "https://zhuanlan.zhihu.com/p/123"
@@ -100,3 +101,25 @@ class ZhihuDocumentTests(unittest.TestCase):
             self.path.write_text(text)
             with self.subTest(text=text), self.assertRaisesRegex(DocumentError, "Copy Markdown"):
                 ZhihuDocument.read_markdown(self.path, ANSWER_URL, None)
+
+    def test_provided_image_takes_priority_when_public_url_is_shared(self) -> None:
+        self.export(
+            body_html='<img data-original="shared" src="cover.png"><img src="shared">',
+        )
+        document = ZhihuDocument.read(self.path, ANSWER_URL)
+        html, omitted = document_html(document, {"shared": "data:image/webp;base64,QUJD"})
+        self.assertEqual(omitted, 0)
+        self.assertEqual(html.count("data-public-image"), 1)
+        self.assertLess(html.index(f"data:image/png;base64,{PNG}"), html.index("image/webp"))
+
+    def test_optional_assets_cannot_exhaust_document_image_budget(self) -> None:
+        self.export(body_html='<p>Article</p><img src="cover.png"><img src="remote">')
+        document = ZhihuDocument.read(self.path, ANSWER_URL)
+        with patch(
+            "scripts.zhihu_document_html.MAX_EMBEDDED_IMAGE_CHARACTERS",
+            len(document.images["cover.png"]),
+        ):
+            html, omitted = document_html(document, {"remote": "data:image/webp;base64,QUJD"})
+        self.assertEqual(omitted, 1)
+        self.assertIn(document.images["cover.png"], html)
+        self.assertNotIn("data-public-image", html)
