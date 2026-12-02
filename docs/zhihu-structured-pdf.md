@@ -35,4 +35,8 @@ uv run --locked python -m scripts.zhihu_document_pdf \
 
 `author`、两个时间字段和 `images` 均可省略。`images` 的键是正文中图片的原始 `src` 或 `data-src` 等地址，值是 JPEG、PNG、WebP、GIF 或 AVIF 文件字节的 Base64 编码。每份输入文件最大 64 MiB。
 
+## 补齐公开配图
+
+知乎++ fork 的「导出为 JSON」保留原始图片地址。两种输入都可以加 `--fetch-public-images`，在打印前从知乎公开图片 CDN 补齐缺图。图片请求使用普通 HTTPS，无需登录。已随输入提供的图片优先使用，无法取得的图片仍会标出。Chromium 只接收准备好的图片字节，打印过程离线运行。
+
 工具使用独立的 Chromium 实例，正文仅保留格式化和链接所需的 HTML，页面脚本和外部资源加载均被禁用。自动 URL 捕获仍由 Bot 的 `/pdf` 处理。网页返回访问限制时，可先在有权阅读的客户端导出，再运行本工具。

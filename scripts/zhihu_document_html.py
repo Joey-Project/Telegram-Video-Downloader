@@ -9,6 +9,8 @@ import re
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlsplit
 
+from scripts.zhihu_document_images import IMAGE_SOURCE_ATTRIBUTES
+
 NO_RENDERABLE_BODY_MESSAGE = "Document body contains no renderable content."
 MAX_EMBEDDED_IMAGE_CHARACTERS = 64 * 1024 * 1024
 MAX_TAG_DEPTH = 256
@@ -17,17 +19,6 @@ _ALLOWED_IMAGE_MIMES = frozenset({"jpeg", "png", "webp", "gif", "avif"})
 _IMAGE_DATA_URI = re.compile(
     r"data:image/(jpeg|png|webp|gif|avif);base64,([A-Za-z0-9+/]*={0,2})\Z",
     re.IGNORECASE,
-)
-_LAZY_IMAGE_SOURCE_ATTRIBUTES = (
-    "data-src",
-    "data-original",
-    "data-lazy-src",
-    "data-backsrc",
-    "data-origin-src",
-    "data-croporisrc",
-    "data-actualsrc",
-    "data-actual-src",
-    "src",
 )
 _VOID_TAGS = frozenset({"br", "col", "embed", "frame", "hr", "img", "wbr"})
 _P_CLOSING_TAGS = frozenset(
@@ -446,7 +437,7 @@ class _BodySanitizer(HTMLParser):
 
     def _handle_image(self, attrs: dict[str, str | None]) -> None:
         resolved: str | None = None
-        for name in _LAZY_IMAGE_SOURCE_ATTRIBUTES:
+        for name in IMAGE_SOURCE_ATTRIBUTES:
             source = attrs.get(name)
             if source is None:
                 continue

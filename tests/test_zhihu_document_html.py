@@ -234,14 +234,14 @@ class ZhihuDocumentHtmlTests(unittest.TestCase):
         self.assertNotIn("mailto:", document)
         self.assertIn(">email</a>", document)
 
-    def test_image_only_body_is_renderable_and_lazy_source_priority_is_respected(self) -> None:
+    def test_image_only_body_is_renderable_and_original_source_is_preferred(self) -> None:
         document, omitted = render(
             '<figure><img src="placeholder.gif" data-src="lazy-key" '
             'data-original="original-key" alt="diagram"></figure>',
             images={
                 "placeholder.gif": PNG_DATA_URI,
-                "lazy-key": WEBP_DATA_URI,
-                "original-key": PNG_DATA_URI,
+                "lazy-key": PNG_DATA_URI,
+                "original-key": WEBP_DATA_URI,
             },
         )
         parser = ImageSourceParser()

@@ -9,7 +9,7 @@ import binascii
 import json
 import re
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from markdown_it import MarkdownIt
@@ -18,6 +18,7 @@ from playwright.async_api import async_playwright
 
 from scripts.pdf_helper import _zhihu_route_identity, print_page_pdf
 from scripts.zhihu_document_html import render_document_html
+from scripts.zhihu_document_images import fetch_public_images, raster_format
 
 MAX_DOCUMENT_BYTES = 64 * 1024 * 1024
 MAX_BODY_CHARACTERS = 4 * 1024 * 1024
@@ -46,20 +47,6 @@ def export_text(export: dict, key: str, *, required: bool = False) -> str | None
     if not isinstance(value, str) or not value.strip() or len(value) > 2048:
         raise DocumentError(f"Invalid document field: {key}")
     return re.sub(r"\s+", " ", value).strip()
-
-
-def raster_format(data: bytes) -> str | None:
-    if data.startswith(b"\x89PNG\r\n\x1a\n"):
-        return "png"
-    if data.startswith(b"\xff\xd8\xff"):
-        return "jpeg"
-    if data.startswith((b"GIF87a", b"GIF89a")):
-        return "gif"
-    if data.startswith(b"RIFF") and data[8:12] == b"WEBP":
-        return "webp"
-    if data[4:8] == b"ftyp" and data[8:12] in (b"avif", b"avis"):
-        return "avif"
-    return None
 
 
 def load_images(value: object) -> dict[str, str]:
@@ -207,6 +194,9 @@ def main() -> int:
     input_group.add_argument("--input", type=Path, help="Local version-1 JSON export")
     input_group.add_argument("--markdown", type=Path, help="Local Zhihu++ Copy Markdown export")
     parser.add_argument("--image-assets", type=Path, help="Local image map for Markdown input")
+    parser.add_argument(
+        "--fetch-public-images", action="store_true", help="Fetch public Zhihu CDN images first"
+    )
     parser.add_argument("--url", required=True, help="Source Zhihu article or answer URL")
     parser.add_argument("--output-dir", required=True, type=Path)
     parser.add_argument("--chrome", required=True, type=Path)
@@ -218,6 +208,9 @@ def main() -> int:
             document = ZhihuDocument.read_markdown(args.markdown, args.url, args.image_assets)
         else:
             document = ZhihuDocument.read(args.input, args.url)
+        if args.fetch_public_images:
+            images = fetch_public_images(document.body_html, document.images)
+            document = replace(document, images=images)
         path, omitted = asyncio.run(render_pdf(document, args.output_dir, args.chrome))
     except ValueError as error:
         print(str(error), file=sys.stderr)
