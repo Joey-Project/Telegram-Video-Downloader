@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import unittest
 from html.parser import HTMLParser
+from unittest.mock import patch
 
 from scripts.zhihu_document_html import (
+    MAX_TAG_DEPTH,
     NO_RENDERABLE_BODY_MESSAGE,
     render_document_html,
 )
@@ -96,6 +98,17 @@ class TagBalanceParser(HTMLParser):
 
 
 class ZhihuDocumentHtmlTests(unittest.TestCase):
+    def test_rejects_excessive_html_nesting(self) -> None:
+        with self.assertRaisesRegex(ValueError, "too many HTML tags"):
+            render("<div>" * (MAX_TAG_DEPTH + 1) + "Text")
+
+    def test_limits_repeated_image_data_in_final_html(self) -> None:
+        with (
+            patch("scripts.zhihu_document_html.MAX_EMBEDDED_IMAGE_CHARACTERS", len(PNG_DATA_URI)),
+            self.assertRaisesRegex(ValueError, "after expansion"),
+        ):
+            render('<img src="pic"><img src="pic">', images={"pic": PNG_DATA_URI})
+
     def test_renders_document_and_preserves_semantic_body_structure(self) -> None:
         source = "https://zhuanlan.zhihu.com/p/123"
         body = (

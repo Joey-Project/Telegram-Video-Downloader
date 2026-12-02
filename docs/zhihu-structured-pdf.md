@@ -14,7 +14,7 @@ uv run --locked python -m scripts.zhihu_document_pdf \
   --chrome '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
 ```
 
-该 Markdown 导出没有来源 ID 或时间，工具使用 `--url` 标注来源。导出中的图片只有链接。另有图片文件时，可通过 `--image-assets images.json` 提供图片字节，格式与下方 `images` 对象相同。缺少图片时，PDF 保留占位说明，命令会报告缺图数量。
+该 Markdown 导出没有来源 ID 或时间，工具使用 `--url` 标注来源。导出中的图片只有链接。另有图片文件时，可通过 `--image-assets images.json` 提供图片字节，格式与下方 `images` 对象相同。缺少图片时，PDF 保留占位说明，命令会报告缺图数量。纯图片正文至少需要提供一张图片才能生成 PDF。
 
 ## 结构化 JSON
 

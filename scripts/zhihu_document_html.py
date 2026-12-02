@@ -10,6 +10,8 @@ from html.parser import HTMLParser
 from urllib.parse import urljoin, urlsplit
 
 NO_RENDERABLE_BODY_MESSAGE = "Document body contains no renderable content."
+MAX_EMBEDDED_IMAGE_CHARACTERS = 64 * 1024 * 1024
+MAX_TAG_DEPTH = 256
 
 _ALLOWED_IMAGE_MIMES = frozenset({"jpeg", "png", "webp", "gif", "avif"})
 _IMAGE_DATA_URI = re.compile(
@@ -323,18 +325,25 @@ class _BodySanitizer(HTMLParser):
         self.parts: list[str] = []
         self.open_tags: list[str] = []
         self.suppressed_tags: list[str] = []
-        self.text_parts: list[str] = []
+        self.has_renderable_text = False
+        self.embedded_image_characters = 0
         self.resolved_image_count = 0
         self.omitted_image_count = 0
 
     def _emit_text(self, value: str) -> None:
         self.parts.append(html_lib.escape(value, quote=False))
-        self.text_parts.append(value)
+        self.has_renderable_text = self.has_renderable_text or bool(value.strip())
 
     def _close_through(self, tag: str) -> bool:
-        try:
-            index = len(self.open_tags) - 1 - self.open_tags[::-1].index(tag)
-        except ValueError:
+        index = next(
+            (
+                index
+                for index in range(len(self.open_tags) - 1, -1, -1)
+                if self.open_tags[index] == tag
+            ),
+            None,
+        )
+        if index is None:
             return False
         for open_tag in reversed(self.open_tags[index:]):
             self.parts.append(f"</{open_tag}>")
@@ -453,6 +462,9 @@ class _BodySanitizer(HTMLParser):
             self.parts.append(f'<span class="omitted-image">[{html_lib.escape(label)}]</span>')
             return
 
+        self.embedded_image_characters += len(resolved)
+        if self.embedded_image_characters > MAX_EMBEDDED_IMAGE_CHARACTERS:
+            raise ValueError("Embedded image data exceeds 64 MiB after expansion.")
         self.parts.append(f'<img src="{html_lib.escape(resolved, quote=True)}"')
         self.parts.append(self._render_attrs("img", attrs))
         self.parts.append(" />")
@@ -462,11 +474,11 @@ class _BodySanitizer(HTMLParser):
         tag = tag.lower()
         if self.suppressed_tags:
             if tag in _DROP_CONTENT_TAGS and tag not in _VOID_TAGS:
-                self.suppressed_tags.append(tag)
+                self._push_tag(self.suppressed_tags, tag)
             return
         if tag in _DROP_CONTENT_TAGS:
             if tag not in _VOID_TAGS:
-                self.suppressed_tags.append(tag)
+                self._push_tag(self.suppressed_tags, tag)
             return
 
         attributes = self._attrs_by_name(attrs)
@@ -483,7 +495,13 @@ class _BodySanitizer(HTMLParser):
             self.parts.append(f"<{tag}{rendered_attrs} />")
             return
         self.parts.append(f"<{tag}{rendered_attrs}>")
-        self.open_tags.append(tag)
+        self._push_tag(self.open_tags, tag)
+
+    @staticmethod
+    def _push_tag(stack: list[str], tag: str) -> None:
+        if len(stack) >= MAX_TAG_DEPTH:
+            raise ValueError("Document body nests too many HTML tags.")
+        stack.append(tag)
 
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         tag = tag.lower()
@@ -522,10 +540,6 @@ class _BodySanitizer(HTMLParser):
         super().close()
         while self.open_tags:
             self.parts.append(f"</{self.open_tags.pop()}>")
-
-    @property
-    def has_renderable_text(self) -> bool:
-        return any(part.strip() for part in self.text_parts)
 
 
 def _safe_image_map(images: dict[str, str]) -> dict[str, str]:

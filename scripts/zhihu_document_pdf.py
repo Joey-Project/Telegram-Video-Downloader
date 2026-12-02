@@ -176,13 +176,16 @@ async def render_pdf(document: ZhihuDocument, output_dir: Path, chrome: Path) ->
             executable_path=str(chrome),
             args=["--mute-audio", "--disable-background-networking"],
             headless=True,
+            chromium_sandbox=True,
         )
         try:
             cdp = await browser.new_browser_cdp_session()
             arguments = (await cdp.send("Browser.getBrowserCommandLine"))["arguments"]
             if "--mute-audio" not in arguments:
                 raise DocumentError("Could not verify that Chromium audio is muted")
-            context = await browser.new_context(java_script_enabled=False, service_workers="block")
+            context = await browser.new_context(
+                java_script_enabled=False, offline=True, service_workers="block"
+            )
             await context.route(re.compile(r"^(?!data:)"), lambda route: route.abort())
             page = await context.new_page()
             await page.set_content(html, wait_until="load", timeout=30_000)

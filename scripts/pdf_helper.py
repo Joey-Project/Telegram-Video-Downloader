@@ -593,6 +593,15 @@ def reserve_unique_pdf_path(
 ) -> ReservedPdfPath:
     timestamp = (now or datetime.now()).strftime("%Y%m%d-%H%M%S")
     stem = safe_stem(title, url)
+    name_limit = os.pathconf(output_dir, "PC_NAME_MAX")
+    if name_limit > 0:
+        stem_bytes = name_limit - len(f"{timestamp}--999.pdf.lock")
+        if stem_bytes < 1:
+            raise OSError(errno.ENAMETOOLONG, "PDF output directory has a short name limit")
+        stem = (
+            stem.encode("utf-8")[:stem_bytes].decode("utf-8", "ignore").rstrip(" .-_")
+            or "page"[:stem_bytes]
+        )
 
     for index in range(1, 1000):
         suffix = "" if index == 1 else f"-{index}"
