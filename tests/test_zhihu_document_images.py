@@ -261,7 +261,7 @@ class ZhihuDocumentImagesTests(unittest.TestCase):
 
         self.assertEqual(merged, {})
         self.assertEqual(len(factory.connections), 1)
-        self.assertEqual(sum(response.read_sizes), 11)
+        self.assertEqual(sum(response.read_sizes), 10)
 
     def test_bounds_total_bytes_encoded_size_and_image_count(self) -> None:
         body = '<img src="https://pic1.zhimg.com/a.png"><img src="https://pic2.zhimg.com/b.png">'

@@ -271,13 +271,15 @@ def _download_public_image(url: str, budget: _FetchBudget) -> bytes:
             if response.status != 200:
                 raise _FetchRejected("image request was not successful")
 
-            content_length = response.getheader("Content-Length")
-            if content_length is not None:
-                if not content_length.isdecimal():
+            content_length_header = response.getheader("Content-Length")
+            content_length: int | None = None
+            if content_length_header is not None:
+                if not content_length_header.isdecimal():
                     raise _FetchRejected("invalid image length")
-                if int(content_length) > MAX_IMAGE_BYTES:
+                content_length = int(content_length_header)
+                if content_length > MAX_IMAGE_BYTES:
                     raise _FetchRejected("image exceeds byte limit")
-                if int(content_length) > MAX_TOTAL_IMAGE_BYTES - budget.downloaded_bytes:
+                if content_length > MAX_TOTAL_IMAGE_BYTES - budget.downloaded_bytes:
                     raise _FetchRejected("image exceeds remaining total byte budget")
 
             image_bytes = bytearray()
@@ -287,9 +289,11 @@ def _download_public_image(url: str, budget: _FetchBudget) -> bytes:
                 total_remaining = MAX_TOTAL_IMAGE_BYTES - budget.downloaded_bytes
                 if image_remaining < 0:
                     raise _FetchRejected("image byte budget exhausted")
-                if total_remaining < 0:
+                if total_remaining <= 0:
+                    if content_length is not None and len(image_bytes) >= content_length:
+                        break
                     raise _FetchRejected("total image byte budget exhausted", stop_fetching=True)
-                read_size = min(_READ_CHUNK_BYTES, image_remaining + 1, total_remaining + 1)
+                read_size = min(_READ_CHUNK_BYTES, image_remaining + 1, total_remaining)
                 if connection.sock is not None:
                     connection.sock.settimeout(min(remaining, MAX_CONNECTION_TIMEOUT_SECONDS))
                 read_chunk = getattr(response, "read1", response.read)
@@ -300,8 +304,6 @@ def _download_public_image(url: str, budget: _FetchBudget) -> bytes:
                 image_bytes.extend(chunk)
                 if len(image_bytes) > MAX_IMAGE_BYTES:
                     raise _FetchRejected("image exceeds byte limit")
-                if budget.downloaded_bytes > MAX_TOTAL_IMAGE_BYTES:
-                    raise _FetchRejected("total image byte budget exhausted", stop_fetching=True)
             _remaining_seconds(budget)
             return bytes(image_bytes)
         finally:
