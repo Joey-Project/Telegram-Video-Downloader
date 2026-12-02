@@ -12,7 +12,6 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-from markdown_it import MarkdownIt
 from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import async_playwright
 
@@ -151,6 +150,8 @@ class ZhihuDocument:
         title = export_text({"title": title_match[1]}, "title", required=True)
         author = export_text({"author": author_match[1] if author_match else None}, "author")
         images = load_images(decode_export_json(image_assets)) if image_assets else {}
+        from markdown_it import MarkdownIt
+
         body_html = MarkdownIt("commonmark", {"html": False}).enable("table").render(body)
         return cls(canonical_url, title, author, None, None, body_html, images)
 

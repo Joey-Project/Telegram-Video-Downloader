@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -33,6 +35,17 @@ class ZhihuDocumentTests(unittest.TestCase):
         }
         document.update(changes)
         self.path.write_text(json.dumps(document, ensure_ascii=False), encoding="utf-8")
+
+    def test_structured_module_bootstraps_without_markdown_it_py(self) -> None:
+        command = "import sys; sys.modules['markdown_it'] = None; import scripts.zhihu_document_pdf"
+        completed = subprocess.run(
+            [sys.executable, "-c", command],
+            cwd=Path(__file__).resolve().parents[1],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
 
     def test_normalizes_source_url_and_preserves_exact_answer_id(self) -> None:
         self.export(source_url=f"{ANSWER_URL}/?share=example#ref")
