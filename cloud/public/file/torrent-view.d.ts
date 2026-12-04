@@ -39,6 +39,7 @@ export interface TorrentFileEntry {
   size: number;
   progress: number;
   complete: boolean;
+  is_video?: boolean;
   selected: boolean;
   supported_music: boolean;
   needs_reconfirm: boolean;

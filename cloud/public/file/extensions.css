@@ -278,6 +278,111 @@
   cursor: pointer;
 }
 
+.torrent-file-item {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.torrent-file-item .torrent-file-row {
+  width: 100%;
+}
+
+.torrent-subtitle-open {
+  flex: none;
+}
+
+.torrent-subtitle-panel {
+  display: grid;
+  gap: 10px;
+  margin: 12px 0;
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: rgba(255, 255, 255, .92);
+}
+
+.torrent-subtitle-heading {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.torrent-subtitle-heading h3 {
+  margin: 0;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+}
+
+.torrent-subtitle-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.torrent-subtitle-search {
+  display: grid;
+  grid-template-columns: minmax(130px, .6fr) minmax(160px, 1fr) auto;
+  align-items: end;
+  gap: 8px;
+}
+
+.torrent-subtitle-search label {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.torrent-subtitle-search input,
+.torrent-subtitle-search select {
+  width: 100%;
+  min-width: 0;
+}
+
+.torrent-subtitle-candidates {
+  display: grid;
+  gap: 7px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.torrent-subtitle-candidate {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+  padding: 9px 10px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: #f7f8f6;
+}
+
+.torrent-subtitle-candidate > div {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+}
+
+.torrent-subtitle-candidate strong {
+  overflow-wrap: anywhere;
+  font-size: 11px;
+}
+
+.torrent-subtitle-candidate span,
+.torrent-subtitle-candidate small {
+  color: var(--muted);
+  font-size: 10px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
 .torrent-file-row input,
 .torrent-folder-row > input {
   flex: none;
@@ -423,10 +528,15 @@
 @media (max-width: 600px) {
   .torrent-heading { align-items: stretch; }
   .torrent-heading > .secondary-button { align-self: flex-start; min-height: 36px; }
+  .torrent-file-item { grid-template-columns: minmax(0, 1fr) auto; }
   .torrent-file-row,
   .torrent-folder-row,
   .torrent-task-row { padding: 10px; }
   .torrent-file-status { max-width: 66px; }
+  .torrent-subtitle-search { grid-template-columns: 1fr; }
+  .torrent-subtitle-search > button { justify-self: start; }
+  .torrent-subtitle-candidate { align-items: flex-start; }
+  .torrent-subtitle-candidate > button { flex: none; }
 }
 
 .download-dialog::backdrop {

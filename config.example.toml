@@ -48,6 +48,8 @@ archive_dir = "~/Library/Mobile Documents/com~apple~CloudDocs/Collection/Music"
 [torrent]
 enabled = false
 base_url = "http://127.0.0.1:8080"
+# Optional OpenSubtitles search/download uses OPENSUBTITLES_API_KEY from the process environment.
+# Keep the API key in a private environment or secret store; never put it in this file.
 # Leave credentials unset when the existing service permits localhost clients.
 # Otherwise use the private config file; never publish WebUI credentials.
 # username = ""

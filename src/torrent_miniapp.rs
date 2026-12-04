@@ -482,6 +482,7 @@ fn file_entry(file: &TorrentFileSnapshot) -> Result<Value> {
         "complete": file.complete,
         "selected": file.selected,
         "supported_music": file.supported_music,
+        "is_video": crate::torrent_subtitle_files::is_video(&file.relative_path),
         "needs_reconfirm": file.needs_reconfirm,
         "music_stage": file.music_stage,
     }))

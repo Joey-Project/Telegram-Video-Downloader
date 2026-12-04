@@ -4,6 +4,7 @@ const encoder = new TextEncoder();
 const identifier = /^[A-Za-z0-9_-]{1,128}$/u;
 const torrentHash = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u;
 const controls = /[\u0000-\u001f\u007f-\u009f]/u;
+const subtitleLanguage = /^[a-z]{2,3}(?:-[a-z]{2})?$/u;
 const filters = ["music", "all", "ready", "waiting", "imported"];
 
 function shape(value: Record<string, unknown>, keys: string[]): void {
@@ -37,6 +38,14 @@ function integer(value: unknown, field: string, minimum: number, maximum: number
     throw new HttpError(400, `${field} is invalid`);
   }
   return value;
+}
+
+function subtitleTarget(value: Record<string, unknown>): Record<string, unknown> {
+  return {
+    task_id: id(value.task_id, "task_id"),
+    inventory_revision: integer(value.inventory_revision, "inventory_revision", 1, Number.MAX_SAFE_INTEGER),
+    file_index: integer(value.file_index, "file_index", 0, 4_999),
+  };
 }
 
 /** Validate browser-owned fields only; actor_user_id is injected after owner authentication. */
@@ -79,6 +88,21 @@ export function validateTorrentActionPayload(value: Record<string, unknown>): Re
       shape(value, ["operation", "hash", "control"]);
       if (value.control !== "pause" && value.control !== "resume") throw new HttpError(400, "control is invalid");
       return { operation: "control", hash: hash(value.hash), control: value.control };
+    case "subtitle_upload":
+      shape(value, ["operation", "task_id", "inventory_revision", "file_index"]);
+      return { operation: "subtitle_upload", ...subtitleTarget(value) };
+    case "subtitle_search": {
+      shape(value, ["operation", "task_id", "inventory_revision", "file_index", "language", "query"]);
+      const language = text(value.language, "language", 6);
+      if (!subtitleLanguage.test(language)) throw new HttpError(400, "language is invalid");
+      return { operation: "subtitle_search", ...subtitleTarget(value), language,
+        ...(Object.hasOwn(value, "query") ? { query: text(value.query, "query", 256, true) } : {}) };
+    }
+    case "subtitle_download":
+      shape(value, ["operation", "task_id", "inventory_revision", "file_index", "search_seq", "file_id"]);
+      return { operation: "subtitle_download", ...subtitleTarget(value),
+        search_seq: integer(value.search_seq, "search_seq", 1, Number.MAX_SAFE_INTEGER),
+        file_id: integer(value.file_id, "file_id", 1, Number.MAX_SAFE_INTEGER) };
     default:
       throw new HttpError(400, "Torrent action operation is not supported");
   }

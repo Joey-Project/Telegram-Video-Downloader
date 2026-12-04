@@ -75,6 +75,9 @@ mod torrent_miniapp;
 #[cfg(test)]
 pub(crate) mod torrent_miniapp_tests;
 mod torrent_runtime;
+mod torrent_subtitle_files;
+mod torrent_subtitle_search;
+mod torrent_subtitles;
 mod torrent_types;
 mod torrent_widget;
 
@@ -6790,10 +6793,22 @@ async fn dispatch_cloud_torrent_action(
         });
     }
 
-    let result = match service
-        .handle_miniapp_action(owner_chat, &identity, &service_payload)
+    let result = if operation.starts_with("subtitle_") {
+        torrent_subtitles::cloud_action(
+            &runtime.bot,
+            service,
+            owner_chat,
+            request,
+            service_payload,
+            &runtime.inbox,
+        )
         .await
-    {
+    } else {
+        service
+            .handle_miniapp_action(owner_chat, &identity, &service_payload)
+            .await
+    };
+    let result = match result {
         Ok(result) => result,
         Err(error) => return Ok(cloud_dispatch_failure(format!("{error:#}"))),
     };
@@ -8813,6 +8828,9 @@ async fn handle_telegram_message(
     update_id: i64,
     message: &telegram::Message,
 ) -> Result<()> {
+    if torrent_subtitles::handle_document(&context, message).await {
+        return Ok(());
+    }
     if message.audio.is_some() || message.document.is_some() {
         // Music changes the local system library, so public link-download access
         // never grants it: require an explicitly allowed private sender.
@@ -13571,6 +13589,9 @@ async fn queue_queued_task(
 }
 
 async fn handle_callback_query(context: BotContext, callback_query: CallbackQuery) {
+    if torrent_subtitles::handle_callback(&context, &callback_query).await {
+        return;
+    }
     if torrent_bot::handle_callback(&context, &callback_query).await {
         return;
     }
@@ -21111,6 +21132,7 @@ print(json.dumps({"ok": True}))
                 id: "stale-bilibili-selection".to_string(),
                 data: Some(bilibili_selection_callback_data(token, "latest")),
                 message: Some(crate::telegram::Message {
+                    reply_to_message: None,
                     audio: None,
                     document: None,
                     message_id: 1_001,
@@ -25723,6 +25745,7 @@ print(json.dumps({"ok": True}))
                 id: "next-page".to_string(),
                 data: Some(next_callback_data),
                 message: Some(crate::telegram::Message {
+                    reply_to_message: None,
                     audio: None,
                     document: None,
                     message_id: 700,

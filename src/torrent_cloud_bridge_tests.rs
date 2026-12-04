@@ -118,6 +118,104 @@ async fn dispatch_and_persist_torrent_request(
 }
 
 #[tokio::test]
+async fn torrent_subtitle_upload_binds_telegram_reply_and_applies_the_reviewed_language() {
+    let fixture = crate::torrent_miniapp_tests::subtitle_test_fixture()
+        .await
+        .unwrap();
+    let mut config = AppConfig::for_test();
+    config.telegram.allow_all_chats = false;
+    config.telegram.allowed_chat_ids = vec![fixture.owner_chat];
+    config.downloads.video_dir = fixture.temp.path().join("bot-video");
+    config.downloads.pdf_dir = fixture.temp.path().join("bot-pdf");
+    config.ensure_runtime_dirs().unwrap();
+    let queue = Arc::new(QueueManager::open(&config).unwrap());
+    let inbox = Arc::new(
+        crate::cloud::CloudInbox::open_for_epoch(&config.downloads.video_dir, TEST_DATABASE_EPOCH)
+            .unwrap(),
+    );
+    let (telegram, mut requests, shutdown, server) =
+        crate::cloud_bot_tests::spawn_fake_telegram_api().await;
+    let mut runtime =
+        crate::cloud_bot_tests::make_runtime(telegram, config, queue, Arc::clone(&inbox));
+    runtime.bot.torrent = Some(Arc::clone(&fixture.service));
+    let owner = fixture.owner_chat;
+    let task = fixture
+        .service
+        .miniapp_detail(owner, fixture.task_id.clone())
+        .await
+        .unwrap();
+    let request = torrent_request(
+        1,
+        serde_json::json!({
+            "operation": "subtitle_upload",
+            "actor_user_id": owner.to_string(),
+            "task_id": task.task_id,
+            "inventory_revision": task.inventory_revision,
+            "file_index": 0,
+        }),
+    );
+    let response = dispatch_and_persist_torrent_request(&runtime, &inbox, &request)
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status,
+        InboxStatus::Completed,
+        "{:?}",
+        response.error
+    );
+    let prompt = requests.recv().await.unwrap();
+    assert_eq!(prompt.method, "sendMessage");
+    assert!(prompt.body["text"].as_str().unwrap().contains("first.mkv"));
+
+    let upload: telegram::Message = serde_json::from_value(serde_json::json!({
+        "message_id": 100,
+        "chat": {"id": owner, "type": "private"},
+        "from": {"id": owner},
+        "reply_to_message": {"message_id": 1000},
+        "document": {
+            "file_id": "subtitle-test-document",
+            "file_unique_id": "subtitle-test-unique",
+            "file_name": "unrelated.en.srt",
+        },
+    }))
+    .unwrap();
+    handle_telegram_message(runtime.bot.clone(), 10, &upload)
+        .await
+        .unwrap();
+    let preview = crate::cloud_bot_tests::take_cloud_test_telegram_requests(&mut requests)
+        .into_iter()
+        .find(|request| request.method == "sendMessage")
+        .unwrap();
+    assert!(
+        preview.body["text"]
+            .as_str()
+            .unwrap()
+            .contains("first-en.srt")
+    );
+    let folder = fixture.source_root.join("album");
+    assert!(!folder.join("first-en.srt").exists());
+
+    for action in ["lang:ja", "save:en", "save:ja"] {
+        let callback: CallbackQuery = serde_json::from_value(serde_json::json!({
+            "id": action,
+            "from": {"id": owner},
+            "message": {"message_id": 1001, "chat": {"id": owner, "type": "private"}},
+            "data": format!("tsub:{action}"),
+        }))
+        .unwrap();
+        handle_callback_query(runtime.bot.clone(), callback).await;
+        assert!(!folder.join("first-en.srt").exists());
+    }
+    assert!(
+        std::fs::read_to_string(folder.join("first-ja.srt"))
+            .unwrap()
+            .contains("Hello, world!")
+    );
+    assert_eq!(std::fs::read(folder.join("first.mkv")).unwrap(), b"first");
+    crate::cloud_bot_tests::stop_fake_telegram_api(shutdown, server).await;
+}
+
+#[tokio::test]
 async fn cloud_inbox_review_confirm_and_replay_use_only_the_saved_draft() {
     let fixture = crate::torrent_miniapp_tests::miniapp_test_fixture()
         .await

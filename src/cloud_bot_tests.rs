@@ -530,7 +530,17 @@ async fn parse_fake_http_fragment(fragment: &[u8]) -> Result<Option<FakeTelegram
 }
 
 fn fake_telegram_response(request: &FakeTelegramRequest, next_message_id: &mut i64) -> String {
+    if request.method == "subtitle-test.srt" {
+        let payload = "1\n00:00:00,000 --> 00:00:02,000\nHello, world!\n";
+        return format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/octet-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}",
+            payload.len()
+        );
+    }
     let result = match request.method.as_str() {
+        "getFile" if request.body["file_id"] == "subtitle-test-document" => {
+            serde_json::json!({"file_path": "fixtures/subtitle-test.srt"})
+        }
         "sendMessage" => {
             let message_id = *next_message_id;
             *next_message_id += 1;
