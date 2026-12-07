@@ -2014,6 +2014,7 @@ mod collection_message_tests {
                 id: "all-present-details-page".to_string(),
                 data: Some(collection_details_callback_data(details_token, 1)),
                 message: Some(crate::telegram::Message {
+                    reply_to_message: None,
                     audio: None,
                     document: None,
                     message_id: main_message_id,
@@ -2108,6 +2109,7 @@ mod collection_message_tests {
                 id: "details-running-edit-held".to_string(),
                 data: Some(collection_details_callback_data(details_token, 1)),
                 message: Some(crate::telegram::Message {
+                    reply_to_message: None,
                     audio: None,
                     document: None,
                     message_id: main_message_id,
@@ -2273,6 +2275,7 @@ mod collection_message_tests {
                 id: "details-terminal-page-back".to_string(),
                 data: Some(collection_details_callback_data(details_token, 0)),
                 message: Some(crate::telegram::Message {
+                    reply_to_message: None,
                     audio: None,
                     document: None,
                     message_id: main_message_id,
@@ -2427,6 +2430,7 @@ mod collection_message_tests {
                 id: "late-old-selection-callback".to_string(),
                 data: Some(old_callback_data),
                 message: Some(crate::telegram::Message {
+                    reply_to_message: None,
                     audio: None,
                     document: None,
                     message_id: 1_100,
@@ -2582,6 +2586,7 @@ mod collection_message_tests {
                 id: "old-duplicate-cancel".to_string(),
                 data: Some(first_cancel_callback),
                 message: Some(crate::telegram::Message {
+                    reply_to_message: None,
                     audio: None,
                     document: None,
                     message_id: 2_100,
@@ -2960,6 +2965,7 @@ mod collection_message_tests {
                 id: format!("stale-queue-action-{index}"),
                 data: Some(queue_callback_data(action, id, 0)),
                 message: Some(crate::telegram::Message {
+                    reply_to_message: None,
                     audio: None,
                     document: None,
                     message_id: 6_000 + index as i64,

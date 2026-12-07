@@ -696,7 +696,16 @@ fn is_usable_completed_torrent_action_record(record: &InboxRecord) -> bool {
     let operation = result.get("operation").and_then(Value::as_str);
     matches!(
         operation,
-        Some("catalog" | "detail" | "review" | "confirm" | "control")
+        Some(
+            "catalog"
+                | "detail"
+                | "review"
+                | "confirm"
+                | "control"
+                | "subtitle_upload"
+                | "subtitle_search"
+                | "subtitle_download"
+        )
     ) && json_size_within(result, MAX_TORRENT_ACTION_RESULT_BYTES).is_some()
 }
 

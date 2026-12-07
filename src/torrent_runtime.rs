@@ -34,6 +34,7 @@ pub struct TorrentService {
     settings: TorrentSettings,
     backend: Arc<dyn TorrentBackend>,
     state_operations: Arc<Semaphore>,
+    pub(crate) subtitle_uploads: crate::torrent_subtitles::SubtitleUploads,
     shutdown: watch::Receiver<bool>,
 }
 
@@ -90,6 +91,7 @@ impl TorrentService {
             settings,
             backend,
             state_operations: Arc::new(Semaphore::new(4)),
+            subtitle_uploads: crate::torrent_subtitles::SubtitleUploads::default(),
             shutdown,
         })
     }
@@ -276,6 +278,22 @@ impl TorrentService {
         })
         .await
         .context("Mini App torrent detail worker stopped")?
+    }
+
+    pub(crate) async fn subtitle_target(
+        &self,
+        owner: i64,
+        key: crate::torrent_subtitles::TargetKey,
+    ) -> Result<crate::torrent_subtitles::SubtitleTarget> {
+        let manager = self.manager().await?;
+        let permit = self.reserve_state_operation()?;
+        let runtime = tokio::runtime::Handle::current();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            runtime.block_on(manager.subtitle_target(owner, &key))
+        })
+        .await
+        .context("torrent subtitle worker stopped")?
     }
 
     pub(crate) async fn miniapp_review_context(

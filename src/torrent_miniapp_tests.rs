@@ -164,6 +164,14 @@ impl TorrentBackend for MiniAppTestBackend {
 }
 
 pub(super) async fn miniapp_test_fixture() -> Result<MiniAppTestFixture> {
+    finish_test_fixture(miniapp_test_environment()?).await
+}
+
+pub(super) async fn subtitle_test_fixture() -> Result<MiniAppTestFixture> {
+    finish_test_fixture(miniapp_test_environment_with_first_file("first.mkv")?).await
+}
+
+async fn finish_test_fixture(environment: MiniAppTestEnvironment) -> Result<MiniAppTestFixture> {
     let MiniAppTestEnvironment {
         temp,
         source_root,
@@ -171,7 +179,7 @@ pub(super) async fn miniapp_test_fixture() -> Result<MiniAppTestFixture> {
         service,
         shutdown,
         hash,
-    } = miniapp_test_environment()?;
+    } = environment;
     let mut snapshot = service.miniapp_adopt(17, hash.clone()).await?;
     if snapshot.files.is_empty() || snapshot.inventory_revision == 0 {
         let task_id = snapshot.task_id.clone();
@@ -206,12 +214,16 @@ pub(super) async fn miniapp_test_fixture() -> Result<MiniAppTestFixture> {
 }
 
 fn miniapp_test_environment() -> Result<MiniAppTestEnvironment> {
+    miniapp_test_environment_with_first_file("first.flac")
+}
+
+fn miniapp_test_environment_with_first_file(first_file: &str) -> Result<MiniAppTestEnvironment> {
     let temp = tempfile::tempdir()?;
     let source_root = temp.path().join("qbit-source");
     std::fs::create_dir_all(source_root.join("album"))?;
-    std::fs::write(source_root.join("album/first.flac"), b"first")?;
+    std::fs::write(source_root.join("album").join(first_file), b"first")?;
     std::fs::write(source_root.join("album/second.flac"), b"second")?;
-    let raw_metainfo = metainfo_fixture();
+    let raw_metainfo = metainfo_fixture(first_file);
     let metainfo = crate::torrent_metainfo::parse_metainfo(&raw_metainfo, 1024 * 1024, 5000)?;
     let hash = metainfo.identity.v1.clone().expect("v1 test identity");
     let remote = remote_fixture(&metainfo, &source_root);
@@ -752,8 +764,8 @@ fn remote_fixture(metainfo: &TorrentMetainfo, source_root: &Path) -> TorrentRemo
     }
 }
 
-fn metainfo_fixture() -> Vec<u8> {
-    let files = ["first.flac", "second.flac"]
+fn metainfo_fixture(first_file: &str) -> Vec<u8> {
+    let files = [first_file, "second.flac"]
         .into_iter()
         .map(|name| {
             dict(vec![

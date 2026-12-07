@@ -199,7 +199,31 @@ invalidations; there is no new polling loop. The view displays the latest
 available snapshot, with an explicit pending or unavailable state when the Mac
 cannot answer. Missing or stale review data requires a fresh review.
 
+## Torrent video subtitles
+
+Open a task in the Torrents Mini App, show **All files**, and choose
+**Subtitles** on a completed video. Each action applies to the selected file
+under that task's current qBittorrent save path.
+
+- **Upload via Telegram** sends a prompt to the owner chat. Reply to it with a
+  UTF-8 `.srt` or `.ass` document up to 2 MiB. The bot uses the video's basename and
+  suggests a language from the subtitle filename or content. The confirmation
+  message shows the resulting name and allows changing the language or omitting
+  its suffix. For example, `episode.mkv` can receive `episode-en.srt` or
+  `episode.ass`. If a prompt expires, reopen the video to start again.
+- **Search subtitles** uses OpenSubtitles when the local bot environment
+  supplies `OPENSUBTITLES_API_KEY`. The Mac searches by video fingerprint and
+  language first. An optional search phrase such as a film name and year or
+  series and episode supplies a fallback. Choose one result to download.
+
+The Mac saves the verified subtitle alongside the video. The video, existing
+subtitle files, and qBittorrent payload files are preserved. The Mini App uses
+the existing on-demand request channel. Uploaded bytes are fetched by the Mac
+from Telegram, and the video fingerprint is sent directly from the Mac to the
+subtitle provider.
+
 ## Native Telegram fallback
+
 
 The card uses ordinary Telegram messages and inline keyboard buttons. Four rows per
 page support individual track selection, folder selection, navigation, clearing,

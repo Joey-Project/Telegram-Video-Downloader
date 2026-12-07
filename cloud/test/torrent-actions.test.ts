@@ -11,6 +11,7 @@ const ownerId = 123456789;
 const hash = "a".repeat(40);
 const review = { operation: "review", task_id: "task_1", inventory_revision: 1,
   selection_revision: 2, selected_indexes: [3, 1] };
+const subtitleTarget = { task_id: "task_1", inventory_revision: 7, file_index: 42 };
 const encoder = new TextEncoder();
 
 async function initData(userId = ownerId, chatType = "private"): Promise<string> {
@@ -50,6 +51,18 @@ describe("torrent Mini App payload boundary", () => {
     expect(validateTorrentActionPayload({ operation: "confirm", review_seq: 1, review_id: "review_1" }))
       .toEqual({ operation: "confirm", review_seq: 1, review_id: "review_1" });
     expect(validateTorrentActionPayload({ operation: "control", hash, control: "pause" }).control).toBe("pause");
+    expect(validateTorrentActionPayload({ operation: "subtitle_upload", ...subtitleTarget }))
+      .toEqual({ operation: "subtitle_upload", ...subtitleTarget });
+    expect(validateTorrentActionPayload({ operation: "subtitle_search", ...subtitleTarget, language: "zh-cn" }))
+      .toEqual({ operation: "subtitle_search", ...subtitleTarget, language: "zh-cn" });
+    expect(validateTorrentActionPayload({ operation: "subtitle_search", ...subtitleTarget, language: "fil-ph" }))
+      .toEqual({ operation: "subtitle_search", ...subtitleTarget, language: "fil-ph" });
+    expect(validateTorrentActionPayload({ operation: "subtitle_search", ...subtitleTarget,
+      language: "ja", query: "Episode 03" }))
+      .toEqual({ operation: "subtitle_search", ...subtitleTarget, language: "ja", query: "Episode 03" });
+    expect(validateTorrentActionPayload({ operation: "subtitle_download", ...subtitleTarget,
+      search_seq: 31, file_id: 9 }))
+      .toEqual({ operation: "subtitle_download", ...subtitleTarget, search_seq: 31, file_id: 9 });
   });
 
   it("supports a complete 5000-file selection and multilingual searches", () => {
@@ -84,6 +97,16 @@ describe("torrent Mini App payload boundary", () => {
     { operation: "confirm", review_seq: 1, review_id: "review_1", selected_indexes: [1] },
     { operation: "control", hash, control: "delete" },
     { operation: "control", hash, control: "resume", password: 1 },
+    { operation: "subtitle_upload", ...subtitleTarget, path: "/private/video.mkv" },
+    { operation: "subtitle_upload", ...subtitleTarget, upload_bytes: "not allowed" },
+    { operation: "subtitle_upload", ...subtitleTarget, file_index: 5_000 },
+    { operation: "subtitle_search", ...subtitleTarget, language: "EN" },
+    { operation: "subtitle_search", ...subtitleTarget, language: "en-US" },
+    { operation: "subtitle_search", ...subtitleTarget, language: "zh-hant" },
+    { operation: "subtitle_search", ...subtitleTarget, language: "ja", query: "音".repeat(86) },
+    { operation: "subtitle_download", ...subtitleTarget, search_seq: 0, file_id: 9 },
+    { operation: "subtitle_download", ...subtitleTarget, search_seq: 31, file_id: 0 },
+    { operation: "subtitle_download", ...subtitleTarget, search_seq: Number.MAX_SAFE_INTEGER + 1, file_id: 9 },
   ])("rejects malformed or client-owned authority before local execution: %j", (payload) => {
     expect(() => validateTorrentActionPayload(payload)).toThrow();
   });
@@ -120,6 +143,24 @@ describe("torrent Mini App Worker ingress", () => {
     expect((await submit(action({ operation: "catalog" }), initData(ownerId + 1))).status).toBe(403);
     expect((await submit(action({ operation: "catalog" }), initData(ownerId, "group"))).status).toBe(403);
     expect(await testEnv.DB.prepare("SELECT COUNT(*) AS count FROM inbox").first()).toEqual({ count: 0 });
+  });
+
+  it("queues subtitle actions for the authenticated owner without accepting local paths or upload bytes", async () => {
+    const payloads = [
+      { operation: "subtitle_upload", ...subtitleTarget },
+      { operation: "subtitle_search", ...subtitleTarget, language: "en", query: "Example episode" },
+      { operation: "subtitle_download", ...subtitleTarget, search_seq: 4, file_id: 18 },
+    ];
+    for (const payload of payloads) expect((await submit(action(payload))).status).toBe(202);
+
+    const headers = { authorization: `Bearer ${syntheticCredentials.localSharedSecret.value}`,
+      "X-Cloud-Database-Epoch": "0123456789abcdef0123456789abcdef" };
+    const page = await SELF.fetch("https://worker.test/api/local/requests", { headers });
+    expect(page.status).toBe(200);
+    const pending = await page.json() as { requests: Array<{ payload: Record<string, unknown> }> };
+    expect(pending.requests.map((request) => request.payload)).toEqual(payloads.map((payload) => ({
+      ...payload, actor_user_id: String(ownerId),
+    })));
   });
 
   it("rejects request ID reuse for a different selection", async () => {

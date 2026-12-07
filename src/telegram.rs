@@ -52,6 +52,12 @@ pub struct Message {
     pub from: Option<User>,
     pub audio: Option<Audio>,
     pub document: Option<Document>,
+    pub reply_to_message: Option<ReplyToMessage>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ReplyToMessage {
+    pub message_id: i64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -133,7 +139,14 @@ struct SendMessageRequest {
     text: String,
     disable_web_page_preview: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    reply_markup: Option<InlineKeyboardMarkup>,
+    reply_markup: Option<SendMessageMarkup>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+enum SendMessageMarkup {
+    Keyboard(InlineKeyboardMarkup),
+    ForceReply { force_reply: bool },
 }
 
 #[derive(Debug, Serialize)]
@@ -303,7 +316,17 @@ impl TelegramClient {
         self.send_message_payload(
             chat_id,
             text,
-            Some(reply_markup),
+            Some(SendMessageMarkup::Keyboard(reply_markup)),
+            OutboundTextPolicy::RedactCredentials,
+        )
+        .await
+    }
+
+    pub(crate) async fn send_reply_prompt(&self, chat_id: i64, text: String) -> Result<i64> {
+        self.send_message_payload(
+            chat_id,
+            text,
+            Some(SendMessageMarkup::ForceReply { force_reply: true }),
             OutboundTextPolicy::RedactCredentials,
         )
         .await
@@ -534,7 +557,7 @@ impl TelegramClient {
         &self,
         chat_id: i64,
         text: String,
-        reply_markup: Option<InlineKeyboardMarkup>,
+        reply_markup: Option<SendMessageMarkup>,
         policy: OutboundTextPolicy,
     ) -> Result<i64> {
         let text = prepare_outbound_text(text, policy);

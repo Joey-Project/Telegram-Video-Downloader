@@ -823,6 +823,53 @@ impl TorrentManager {
         self.miniapp_task_snapshot(chat_id, user_id, task_id)
     }
 
+    pub(crate) async fn subtitle_target(
+        &self,
+        owner: i64,
+        key: &crate::torrent_subtitles::TargetKey,
+    ) -> Result<crate::torrent_subtitles::SubtitleTarget> {
+        self.miniapp_refresh_task(owner, owner, &key.task_id)
+            .await?;
+        let task = self
+            .store
+            .task(&key.task_id)?
+            .context("torrent task is no longer available")?;
+        validate_owner(&task, owner, owner)?;
+        ensure!(
+            task.inventory_revision == key.inventory_revision
+                && task.phase != TorrentPhase::Invalid,
+            "Torrent files changed. Reopen the task and select the video again."
+        );
+        let remote = task.remote.context("torrent file list is not available")?;
+        let file = remote
+            .files
+            .iter()
+            .find(|file| file.index == key.file_index)
+            .context("the selected torrent video was not found")?;
+        ensure!(
+            file.progress.is_finite()
+                && file.progress >= 1.0
+                && crate::torrent_subtitle_files::is_video(&file.relative_path),
+            "Subtitles require a completed torrent video."
+        );
+        let relative_path = validate_remote_relative_path(&file.relative_path)?;
+        let declared_siblings = remote
+            .files
+            .iter()
+            .filter(|entry| entry.relative_path.parent() == relative_path.parent())
+            .filter_map(|entry| entry.relative_path.file_name()?.to_str().map(str::to_owned))
+            .collect();
+        Ok(crate::torrent_subtitles::SubtitleTarget {
+            source: CompletedTorrentFile {
+                source_key: key.task_id.clone(),
+                source_root: remote.save_path,
+                relative_path,
+                expected_size: file.size,
+            },
+            declared_siblings,
+        })
+    }
+
     /// Read a consistent review snapshot plus the safely removable deselected request count.
     pub fn miniapp_review_context(
         &self,
