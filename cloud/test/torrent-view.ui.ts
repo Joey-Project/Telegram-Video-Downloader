@@ -628,6 +628,55 @@ describe("torrent selection Mini App", () => {
     ui.view.dispose();
   });
 
+  it("preserves unsubmitted subtitle search fields across background snapshot renders", async () => {
+    const ui = mount();
+    ui.view.open(TASK_ID);
+    await ui.settle();
+    const musicDetail = sentAt(ui.sent());
+    ui.publish(musicDetail.requestId, 60, detailResult());
+    ui.root.querySelector<HTMLButtonElement>("[data-torrent-show-all-files]")!.click();
+    await ui.settle();
+    const allFiles = ui.sent().at(-1)!;
+    ui.publish(allFiles.requestId, 61, detailResult({ filter: "all", entries: [
+      { kind: "file", index: 14, path: "Series/Show S01E02.mkv", size: 8192, progress: 1,
+        complete: true, is_video: true, selected: false, supported_music: false,
+        needs_reconfirm: false, music_stage: null },
+    ] }));
+    ui.root.querySelector<HTMLButtonElement>('[data-torrent-subtitles="14"]')!.click();
+
+    const language = ui.root.querySelector('[data-torrent-subtitle-search] select[name="language"]')!;
+    for (const option of language.querySelectorAll("option")) {
+      Reflect.set(option, "selected", Reflect.get(option, "value") === "ja");
+    }
+    expect(Reflect.get(language, "value")).toBe("ja");
+    language.dispatchEvent(new Event("change", { bubbles: true }));
+    const query = ui.root.querySelector<HTMLInputElement>('[data-torrent-subtitle-search] input[name="query"]')!;
+    query.value = "Show S01E02";
+    query.focus();
+    query.setSelectionRange(5, 5);
+    query.dispatchEvent(new Event("input", { bubbles: true }));
+
+    ui.publish("background-refresh", 62, {
+      operation: "catalog", page: 0, page_size: 50, total: 0, has_more: false, query: "", rows: [],
+    });
+
+    const restoredLanguage = ui.root.querySelector('[data-torrent-subtitle-search] select[name="language"]')!;
+    const restoredQuery = ui.root.querySelector<HTMLInputElement>('[data-torrent-subtitle-search] input[name="query"]')!;
+    expect(Reflect.get(restoredLanguage, "value")).toBe("ja");
+    expect(restoredQuery.value).toBe("Show S01E02");
+    expect(document.activeElement).toBe(restoredQuery);
+    expect(restoredQuery.selectionStart).toBe(5);
+    expect(restoredQuery.selectionEnd).toBe(5);
+    expect(ui.sent().filter(({ payload }) => payload.operation === "subtitle_search")).toHaveLength(0);
+
+    ui.root.querySelector<HTMLFormElement>("[data-torrent-subtitle-search]")!
+      .dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    await ui.settle();
+    expect(ui.sent().at(-1)?.payload).toEqual({ operation: "subtitle_search", task_id: TASK_ID,
+      inventory_revision: 1, file_index: 14, language: "ja", query: "Show S01E02" });
+    ui.view.dispose();
+  });
+
   it("hides subtitle candidates when a completed search response is bound to a different video", async () => {
     const ui = mount();
     ui.view.open(TASK_ID);

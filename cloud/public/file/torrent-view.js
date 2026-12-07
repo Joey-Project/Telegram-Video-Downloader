@@ -711,7 +711,7 @@ export function createTorrentView({ root, submit, onMessage = () => {}, onTaskBa
   function setSnapshot(snapshot) {
     state.snapshot = snapshot;
     reconcile();
-    render();
+    render(true);
   }
 
   function recordReceipt(requestId, receipt) {
@@ -719,7 +719,7 @@ export function createTorrentView({ root, submit, onMessage = () => {}, onTaskBa
     state.receipts.set(requestId, receipt.seq);
     while (state.receipts.size > 64) state.receipts.delete(state.receipts.keys().next().value);
     reconcile();
-    render();
+    render(true);
   }
 
   function fileRow(entry, draft, disabledForResult = false) {
@@ -884,7 +884,7 @@ export function createTorrentView({ root, submit, onMessage = () => {}, onTaskBa
       <div class="torrent-subtitle-actions"><button class="secondary-button" type="button" data-torrent-subtitle-upload ${blocked || panel.uploadReady ? "disabled" : ""}>${panel.uploadReady ? "Telegram upload started" : "Upload via Telegram"}</button></div>
       <p class="field-hint">The bot handles the .srt or .ass reply, language detection, and confirmation in Telegram.</p>
       <form class="torrent-subtitle-search" data-torrent-subtitle-search>
-        <label>Language<select name="language" class="select-control" ${blocked ? "disabled" : ""}>${options.map(([code, name]) => `<option value="${code}" ${panel.language === code ? "selected" : ""}>${name}</option>`).join("")}</select></label>
+        <label>Language<select name="language" class="select-control" ${blocked ? "disabled" : ""}>${options.map(([code, name]) => `<option value="${code}">${name}</option>`).join("")}</select></label>
         <label>Title or episode fallback <input type="text" name="query" maxlength="256" value="${escapeHtml(panel.query)}" placeholder="Optional; no file path needed" ${blocked ? "disabled" : ""}></label>
         <button class="primary-button" type="submit" ${blocked ? "disabled" : ""}>Search subtitles</button>
       </form>
@@ -975,10 +975,32 @@ export function createTorrentView({ root, submit, onMessage = () => {}, onTaskBa
       <aside class="torrent-selection-bar" role="region" aria-label="Music selection" aria-live="polite"><span><strong>${selectedCount.toLocaleString()}</strong> selected</span><button class="primary-button" type="button" data-torrent-review ${task && !selectionDisabled && !state.commandBusy ? "" : "disabled"}>Review selection</button></aside>`;
   }
 
-  function render() {
+  function render(preserveSubtitleFocus = false) {
     if (state.disposed) return;
+    const activeElement = preserveSubtitleFocus ? document.activeElement : null;
+    const subtitleSearchField = activeElement && root.contains(activeElement)
+      && activeElement.matches('[data-torrent-subtitle-search] input[name="query"], [data-torrent-subtitle-search] select[name="language"]')
+      ? activeElement : null;
+    const subtitleFieldName = subtitleSearchField?.getAttribute("name");
+    const selectionStart = subtitleSearchField instanceof HTMLInputElement ? subtitleSearchField.selectionStart : null;
+    const selectionEnd = subtitleSearchField instanceof HTMLInputElement ? subtitleSearchField.selectionEnd : null;
+    const selectionDirection = subtitleSearchField instanceof HTMLInputElement ? subtitleSearchField.selectionDirection : null;
     root.innerHTML = state.mode === "detail" ? renderDetail() : renderCatalog();
     root.dataset.torrentMode = state.mode;
+    const subtitleLanguage = root.querySelector('[data-torrent-subtitle-search] select[name="language"]');
+    if (subtitleLanguage && state.subtitle) subtitleLanguage.value = state.subtitle.language;
+    if (subtitleFieldName) {
+      const form = root.querySelector("[data-torrent-subtitle-search]");
+      const nextField = subtitleFieldName === "query"
+        ? form?.querySelector('input[name="query"]')
+        : form?.querySelector('select[name="language"]');
+      if (nextField) {
+        nextField.focus({ preventScroll: true });
+        if (nextField instanceof HTMLInputElement && selectionStart !== null && selectionEnd !== null) {
+          nextField.setSelectionRange(selectionStart, selectionEnd, selectionDirection ?? undefined);
+        }
+      }
+    }
   }
 
   function selectionForIndexes(indexes, selected) {
@@ -1146,6 +1168,10 @@ export function createTorrentView({ root, submit, onMessage = () => {}, onTaskBa
 
   root.addEventListener("change", (event) => {
     const target = event.target;
+    if (target instanceof Element && target.matches('[data-torrent-subtitle-search] select[name="language"]')) {
+      if (state.subtitle) state.subtitle.language = target.value;
+      return;
+    }
     if (!(target instanceof HTMLInputElement)) return;
     if (target.matches("[data-torrent-file]")) {
       selectionForIndexes([Number(target.dataset.torrentFile)], target.checked);
@@ -1155,6 +1181,15 @@ export function createTorrentView({ root, submit, onMessage = () => {}, onTaskBa
       const folderId = Number(target.dataset.torrentFolderSelect);
       const folder = state.detailResult?.entries?.find((entry) => entry.kind === "folder" && entry.id === folderId);
       selectionForIndexes(folder?.indexes ?? [], target.checked);
+    }
+  });
+
+  root.addEventListener("input", (event) => {
+    const target = event.target;
+    if (target instanceof HTMLInputElement
+        && target.matches('[data-torrent-subtitle-search] input[name="query"]')
+        && state.subtitle) {
+      state.subtitle.query = target.value;
     }
   });
 
