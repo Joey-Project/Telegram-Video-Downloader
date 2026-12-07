@@ -244,7 +244,7 @@ pub(crate) async fn cloud_action(
             query,
         } => {
             ensure!(
-                valid_language(&language),
+                files::valid_language_code(&language),
                 "Choose a valid subtitle language."
             );
             let query = query
@@ -335,7 +335,7 @@ pub(crate) async fn cloud_action(
             let language = candidate
                 .get("language")
                 .and_then(Value::as_str)
-                .filter(|s| valid_language(s));
+                .filter(|s| files::valid_language_code(s));
             let name = candidate
                 .get("name")
                 .and_then(Value::as_str)
@@ -401,17 +401,6 @@ async fn save_subtitle(
         .await
         .context("Subtitle save worker stopped.")?
         .map_err(|error| anyhow::anyhow!("{error}"))
-}
-
-fn valid_language(value: &str) -> bool {
-    let (base, region) = value
-        .split_once('-')
-        .map_or((value, None), |(base, region)| (base, Some(region)));
-    (2..=3).contains(&base.len())
-        && base.bytes().all(|byte| byte.is_ascii_lowercase())
-        && region.is_none_or(|part| {
-            part.len() == 2 && part.bytes().all(|byte| byte.is_ascii_lowercase())
-        })
 }
 
 pub(crate) async fn handle_document(bot: &BotContext, message: &Message) -> bool {
@@ -613,7 +602,7 @@ async fn apply_callback(bot: &BotContext, owner: i64, id: i64, action: &str) -> 
     let index = (owner, id);
     if let Some(language) = action.strip_prefix("lang:") {
         ensure!(
-            language == "_" || valid_language(language),
+            language == "_" || files::valid_language_code(language),
             "Invalid subtitle language."
         );
         let (text, keyboard) = {

@@ -793,16 +793,26 @@ fn visible_subtitle_text(text: &str, format: SubtitleFormat) -> String {
     visible
 }
 
+pub(crate) fn valid_language_code(value: &str) -> bool {
+    let (base, region) = value
+        .split_once('-')
+        .map_or((value, None), |(base, region)| (base, Some(region)));
+    (2..=3).contains(&base.len())
+        && base.bytes().all(|byte| byte.is_ascii_lowercase())
+        && region.is_none_or(|part| {
+            part.len() == 2 && part.bytes().all(|byte| byte.is_ascii_lowercase())
+        })
+}
+
 fn normalize_language_code(value: &str) -> Result<String> {
     let normalized = value.trim().to_ascii_lowercase().replace('_', "-");
     let code = match normalized.as_str() {
-        "zh" | "zh-cn" | "zh-tw" | "en" | "ja" | "ko" | "es" | "fr" | "de" | "it" | "pt" | "ru"
-        | "uk" | "ar" | "hi" | "th" | "vi" | "id" | "ms" | "tr" | "nl" | "pl" | "cs" | "sv"
-        | "no" | "da" | "fi" | "el" | "he" | "ro" | "hu" | "bg" | "hr" | "sr" | "sk" | "sl"
-        | "et" | "lv" | "lt" => normalized,
         "zh-hans" | "zh-sg" => "zh-cn".to_owned(),
         "zh-hant" | "zh-hk" => "zh-tw".to_owned(),
-        _ => bail!("language must be a supported ISO language code"),
+        _ if valid_language_code(&normalized) => normalized,
+        _ => bail!(
+            "language must use a two- or three-letter code with an optional two-letter region"
+        ),
     };
     Ok(code)
 }
@@ -941,6 +951,19 @@ mod tests {
                 .destination_name(Path::new("Movie.mp4"), Some("../en"))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn save_preserves_regional_languages_accepted_by_search() {
+        let root = tempfile::tempdir().unwrap();
+        let video = completed(root.path(), "Movie.mkv", b"video");
+        let stamp = target_stamp(&video).unwrap();
+        let subtitle = PreparedSubtitle::parse("upload.srt", SRT_ENGLISH.to_vec()).unwrap();
+        for code in ["en-gb", "pt-br", "fil-ph"] {
+            let name = subtitle.save_checked(&video, Some(code), &stamp).unwrap();
+            assert_eq!(name, format!("Movie-{code}.srt"));
+            assert_eq!(fs::read(root.path().join(name)).unwrap(), SRT_ENGLISH);
+        }
     }
 
     #[test]
