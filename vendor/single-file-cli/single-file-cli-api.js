@@ -393,7 +393,10 @@ async function saveTasks() {
 function rewriteURL(url, crawlRemoveURLFragment, crawlRewriteRules = []) {
 	url = url.trim();
 	if (crawlRemoveURLFragment) {
-		url = url.replace(/^(.*?)#.*$/, "$1");
+		const fragmentIndex = url.indexOf("#");
+		if (fragmentIndex !== -1) {
+			url = url.slice(0, fragmentIndex);
+		}
 	}
 	crawlRewriteRules.forEach(rewriteRule => {
 		const parts = rewriteRule.trim().split(/ +/);

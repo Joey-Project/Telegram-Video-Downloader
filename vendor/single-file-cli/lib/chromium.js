@@ -65,7 +65,6 @@ const MAX_LAUNCH_ATTEMPTS = 8;
 const NO_SANDBOX_ARG = "--no-sandbox";
 const NO_SANDBOX_WARNING = "Warning: the browser did not start with its sandbox and was launched with --no-sandbox, pass --browser-arg=--no-sandbox to skip the failed attempt";
 const WINDOWS_QUOTED_VALUE_REGEXP = /[ \t\\"]/;
-const WINDOWS_ESCAPED_CHARS_REGEXP = /(\\*)("|$)/g;
 const SINGLE_PROCESS_EXECUTABLE_PATH_REGEXP = /[\\/]Google[\\/]Chrome[\\/]Application[\\/]chrome\.exe$/i;
 const PROFILE_INCOMPATIBLE_ARGS = [
 	"--no-startup-window",
@@ -224,10 +223,32 @@ function getArgValue(args, prefix) {
 // Returns a switch as the browser reports it in its command line.
 function getReportedSwitch(prefix, value, os = build.os) {
 	if (os == "windows" && WINDOWS_QUOTED_VALUE_REGEXP.test(value)) {
-		// backslashes are doubled only before a quote and at the end, where the closing quote follows them
-		value = "\"" + value.replace(WINDOWS_ESCAPED_CHARS_REGEXP, (_, backslashes, quote) => backslashes + backslashes + (quote ? "\\\"" : "")) + "\"";
+		value = quoteWindowsSwitchValue(value);
 	}
 	return prefix + value;
+}
+
+function quoteWindowsSwitchValue(value) {
+	const parts = ['"'];
+	let backslashCount = 0;
+	for (let index = 0; index < value.length; index++) {
+		const character = value[index];
+		if (character == "\\") {
+			backslashCount++;
+			continue;
+		}
+		const escapedBackslashCount = character == '"' ? backslashCount * 2 + 1 : backslashCount;
+		if (escapedBackslashCount) {
+			parts.push("\\".repeat(escapedBackslashCount));
+		}
+		parts.push(character);
+		backslashCount = 0;
+	}
+	if (backslashCount) {
+		parts.push("\\".repeat(backslashCount * 2));
+	}
+	parts.push('"');
+	return parts.join("");
 }
 
 // Returns the URL the launched browser answers on, or nothing when the port belongs to the browser

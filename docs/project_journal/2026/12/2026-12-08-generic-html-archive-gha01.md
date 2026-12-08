@@ -21,6 +21,8 @@ superseded_by: ""
   vendored files.
 - Capture through a fresh, muted Chrome with public-only network forwarding.
   Keep the saved HTML readable with scripts and network resources disabled.
+- Refuse non-HTTP(S) resource fallback under the capture proxy. Report failed
+  webpage responses without publishing the returned HTML.
 
 ## Validation
 

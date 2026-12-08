@@ -9158,6 +9158,10 @@ fn default_bot_commands() -> Vec<BotCommand> {
             description: "Save a webpage as PDF, including WeChat articles.".to_string(),
         },
         BotCommand {
+            command: "html".to_string(),
+            description: "Save a public webpage as offline HTML.".to_string(),
+        },
+        BotCommand {
             command: "story".to_string(),
             description: "Download all currently visible Instagram Stories from a profile."
                 .to_string(),
@@ -20382,8 +20386,8 @@ print(json.dumps({"ok": True}))
                 .map(|command| command.command.as_str())
                 .collect::<Vec<_>>(),
             vec![
-                "help", "pdf", "story", "queue", "file", "settings", "music", "torrents", "magnet",
-                "bbdown"
+                "help", "pdf", "html", "story", "queue", "file", "settings", "music", "torrents",
+                "magnet", "bbdown"
             ]
         );
         assert_eq!(

@@ -157,6 +157,12 @@ function isSameDocument(documentUrl, url) {
 }
 
 async function fetchWithFileSupport(url, fetchOptions = {}) {
+	if (fetchOptions.client) {
+		const protocol = new URL(url).protocol;
+		if (protocol != "http:" && protocol != "https:") {
+			throw new Error("Proxied fetch URLs must use HTTP or HTTPS");
+		}
+	}
 	const isFileUrl = url.startsWith("file://");
 	if (!isFileUrl) {
 		return await fetch(url, fetchOptions);

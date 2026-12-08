@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import ipaddress
+import json
 import os
 import re
 import select
@@ -22,6 +23,7 @@ from urllib.parse import urlsplit
 
 MAX_ARCHIVE_BYTES = 40 * 1024 * 1024
 MAX_NETWORK_BYTES = 120 * 1024 * 1024
+MAX_METADATA_BYTES = 256 * 1024
 OFFLINE_HEAD = (
     '<meta charset="utf-8">'
     '<meta http-equiv="Content-Security-Policy" '
@@ -79,8 +81,11 @@ def public_endpoints(host: str, port: int) -> list[tuple[int, tuple]]:
         if family not in {socket.AF_INET, socket.AF_INET6}:
             continue
         ip = ipaddress.ip_address(address[0])
-        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
-            ip = ip.ipv4_mapped
+        if isinstance(ip, ipaddress.IPv6Address):
+            if ip.is_site_local:
+                continue
+            if ip.ipv4_mapped:
+                ip = ip.ipv4_mapped
         if ip.is_global and not (ip.is_multicast or ip.is_reserved):
             endpoints.append((family, address))
     return endpoints
@@ -313,6 +318,19 @@ def write_archive(output_dir: Path, title: str, content: str) -> Path:
     raise ArchiveError("Could not allocate an available HTML archive filename.")
 
 
+def check_capture_response(metadata: bytes) -> None:
+    try:
+        if len(metadata) <= MAX_METADATA_BYTES:
+            status = json.loads(metadata)["response"]["status"]
+            if type(status) is int and 100 <= status <= 599:
+                if 200 <= status < 300:
+                    return
+                raise ArchiveError(f"The webpage returned HTTP {status}.")
+    except (KeyError, TypeError, UnicodeError, json.JSONDecodeError):
+        pass
+    raise ArchiveError("SingleFile did not report the webpage response status.")
+
+
 def capture(url: str, output_dir: Path, chrome: Path, single_file: Path) -> Path:
     url = checked_capture_url(url)
     if not single_file.is_file() or not os.access(single_file, os.X_OK):
@@ -322,6 +340,7 @@ def capture(url: str, output_dir: Path, chrome: Path, single_file: Path) -> Path
     with tempfile.TemporaryDirectory(prefix="telegram-html-archive-") as directory:
         scratch = Path(directory)
         output = scratch / "snapshot.html"
+        metadata_path = scratch / "capture.json"
         launcher = scratch / "chrome"
         launcher.write_text(CHROME_LAUNCHER, encoding="utf-8")
         launcher.chmod(0o700)
@@ -330,8 +349,9 @@ def capture(url: str, output_dir: Path, chrome: Path, single_file: Path) -> Path
             "HOME": str(scratch),
             "TMPDIR": str(scratch),
             "HTML_ARCHIVE_CHROME": str(chrome),
+            "DENO_NO_UPDATE_CHECK": "1",
         }
-        with capture_proxy() as proxy:
+        with capture_proxy() as proxy, metadata_path.open("wb") as metadata:
             host, port = proxy.server_address
             proxy_url = f"http://{host}:{port}"
             env["HTML_ARCHIVE_PROXY"] = proxy_url
@@ -352,13 +372,14 @@ def capture(url: str, output_dir: Path, chrome: Path, single_file: Path) -> Path
                     "--block-videos=true",
                     "--compress-content=false",
                     "--compress-html=false",
+                    "--dump-json=true",
                     "--max-resource-size-enabled=true",
                     "--max-resource-size=10",
                     f"--http-proxy-server={proxy_url}",
                 ],
                 env=env,
                 cwd=scratch,
-                stdout=subprocess.DEVNULL,
+                stdout=metadata,
                 stderr=subprocess.DEVNULL,
                 timeout=120,
                 check=False,
@@ -367,6 +388,8 @@ def capture(url: str, output_dir: Path, chrome: Path, single_file: Path) -> Path
                 raise ArchiveError("The webpage exceeded the HTML capture download limit.")
         if result.returncode != 0 or not output.is_file():
             raise ArchiveError("SingleFile could not capture the webpage.")
+        with metadata_path.open("rb") as metadata:
+            check_capture_response(metadata.read(MAX_METADATA_BYTES + 1))
         with output.open("rb") as snapshot:
             data = snapshot.read(MAX_ARCHIVE_BYTES + 1)
         if len(data) > MAX_ARCHIVE_BYTES:

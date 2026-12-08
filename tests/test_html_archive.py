@@ -13,6 +13,23 @@ from scripts.html_archive import (
 )
 
 
+class CaptureResponseTests(unittest.TestCase):
+    def test_accepts_successful_final_response(self) -> None:
+        html_archive.check_capture_response(b'{"response":{"status":200}}')
+
+    def test_reports_http_error_instead_of_publishing_error_page(self) -> None:
+        with self.assertRaisesRegex(ArchiveError, r"HTTP 403"):
+            html_archive.check_capture_response(b'{"response":{"status":403}}')
+
+    def test_requires_bounded_metadata_with_actual_status(self) -> None:
+        for metadata in (b"{}", b"invalid", b" " * (html_archive.MAX_METADATA_BYTES + 1)):
+            with (
+                self.subTest(length=len(metadata)),
+                self.assertRaisesRegex(ArchiveError, r"did not report"),
+            ):
+                html_archive.check_capture_response(metadata)
+
+
 class HtmlArchiveTests(unittest.TestCase):
     source_url = "https://openorigin.link/msg?id=829"
 
@@ -68,6 +85,7 @@ class HtmlArchiveTests(unittest.TestCase):
             (socket.AF_INET, ("10.0.0.8", 80)),
             (socket.AF_INET6, ("::1", 80, 0, 0)),
             (socket.AF_INET6, ("fd00::8", 80, 0, 0)),
+            (socket.AF_INET6, ("fec0::8", 80, 0, 0)),
         )
         for family, address in local_addresses:
             with (
