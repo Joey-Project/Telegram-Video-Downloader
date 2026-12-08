@@ -8744,7 +8744,7 @@ async fn run_wechat_html_job(
 
     Ok(JobReport {
         saved_location,
-        details: tail_lines(&stderr, 6),
+        details: String::new(),
         primary_media_paths: vec![output_path],
         existing_bilibili_evidence: None,
     })

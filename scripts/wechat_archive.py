@@ -12,7 +12,9 @@ import tempfile
 import urllib.request
 from collections import Counter
 from datetime import datetime
+from http.client import HTTPException
 from pathlib import Path
+from time import monotonic
 from urllib.parse import unquote_to_bytes, urlsplit, urlunsplit
 
 ARTICLE_HOST = "mp.weixin.qq.com"
@@ -25,6 +27,8 @@ MAX_PAGE_BYTES = 8 * 1024 * 1024
 MAX_IMAGE_BYTES = 8 * 1024 * 1024
 MAX_TOTAL_IMAGE_BYTES = 30 * 1024 * 1024
 MAX_IMAGES = 100
+READ_CHUNK_BYTES = 64 * 1024
+DOWNLOAD_PROGRESS_SECONDS = 5
 
 
 class ArchiveError(ValueError):
@@ -82,14 +86,25 @@ def fetch_resource(url: str, maximum: int, validate_url, accept: str) -> bytes:
         },
     )
     opener = urllib.request.build_opener(CheckedRedirect(validate_url))
+    data = bytearray()
     try:
         with opener.open(request, timeout=20) as response:
-            data = response.read(maximum + 1)
-    except OSError:
+            next_progress = monotonic() + DOWNLOAD_PROGRESS_SECONDS
+            while len(data) <= maximum:
+                chunk = response.read1(min(READ_CHUNK_BYTES, maximum + 1 - len(data)))
+                if not chunk:
+                    break
+                data.extend(chunk)
+                now = monotonic()
+                if now >= next_progress:
+                    print("Reading a WeChat archive resource.", file=sys.stderr, flush=True)
+                    next_progress = now + DOWNLOAD_PROGRESS_SECONDS
+    except (HTTPException, OSError):
         raise ArchiveError("Could not download a required WeChat archive resource.") from None
     if len(data) > maximum:
         raise ArchiveError("The WeChat archive exceeded its download size limit.")
-    return data
+    print("Fetched a WeChat archive resource.", file=sys.stderr, flush=True)
+    return bytes(data)
 
 
 def fetch_page(url: str) -> str:

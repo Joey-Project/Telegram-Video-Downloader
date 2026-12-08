@@ -94,6 +94,32 @@ class WechatArchiveTests(unittest.TestCase):
         fetch_image.assert_called_once_with(image_url, 6)
         self.assertEqual(images, {image_url: "data:image/png;base64,aW1hZ2U="})
 
+    def test_resource_reader_flushes_progress_before_download_finishes(self) -> None:
+        chunks = iter([b"abc", b"def", b""])
+        stderr = mock.Mock()
+
+        def read_chunk(size: int) -> bytes:
+            chunk = next(chunks)
+            self.assertLessEqual(len(chunk), size)
+            if chunk == b"def":
+                stderr.write.assert_any_call("Reading a WeChat archive resource.")
+                stderr.flush.assert_called_once()
+            return chunk
+
+        with (
+            mock.patch.object(wechat_archive.urllib.request, "build_opener") as build_opener,
+            mock.patch.object(wechat_archive, "monotonic", side_effect=[100, 106, 107]),
+            mock.patch.object(wechat_archive.sys, "stderr", stderr),
+        ):
+            response = build_opener.return_value.open.return_value.__enter__.return_value
+            response.read1.side_effect = read_chunk
+            data = wechat_archive.fetch_resource(
+                self.source_url, 6, wechat_archive.checked_article_url, "text/html"
+            )
+
+        self.assertEqual(data, b"abcdef")
+        self.assertEqual(stderr.flush.call_count, 2)
+
     def test_archive_uses_a_new_filename_and_preserves_existing_bytes(self) -> None:
         with (
             tempfile.TemporaryDirectory() as directory,

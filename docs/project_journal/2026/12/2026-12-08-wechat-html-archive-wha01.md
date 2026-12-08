@@ -24,6 +24,8 @@ superseded_by: ""
 
 - Cover URL routing, stored job format, archive output, and HTML attachment MIME
   type with regression tests.
+- Verify a slow resource emits progress while bytes are still arriving so the
+  Bot's idle timeout can distinguish active downloads from stalled ones.
 - Generate an archive from a public WeChat article and open it offline in
   Chromium at 390 px with scripting disabled. Verify the single header link,
   eight decoded images, four scrollable cards, and image zoom.
