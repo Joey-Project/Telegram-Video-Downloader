@@ -111,6 +111,8 @@ pub struct ToolsConfig {
     pub uv: PathBuf,
     #[serde(default = "default_pdf_helper")]
     pub pdf_helper: PathBuf,
+    #[serde(default = "default_single_file")]
+    pub single_file: PathBuf,
     #[serde(default = "default_chrome")]
     pub chrome: PathBuf,
     #[serde(default = "default_ffmpeg")]
@@ -323,6 +325,7 @@ impl AppConfig {
         self.tools.yt_dlp = expand_home_path(&self.tools.yt_dlp);
         self.tools.uv = expand_home_path(&self.tools.uv);
         self.tools.pdf_helper = expand_home_path(&self.tools.pdf_helper);
+        self.tools.single_file = expand_home_path(&self.tools.single_file);
         self.tools.chrome = expand_home_path(&self.tools.chrome);
         self.tools.ffmpeg = expand_home_path(&self.tools.ffmpeg);
         self.tools.gallery_dl = expand_home_path(&self.tools.gallery_dl);
@@ -806,6 +809,7 @@ impl Default for ToolsConfig {
             yt_dlp: default_yt_dlp(),
             uv: default_uv(),
             pdf_helper: default_pdf_helper(),
+            single_file: default_single_file(),
             chrome: default_chrome(),
             ffmpeg: default_ffmpeg(),
             gallery_dl: default_gallery_dl(),
@@ -926,6 +930,19 @@ fn default_uv() -> PathBuf {
 
 fn default_pdf_helper() -> PathBuf {
     PathBuf::from("scripts/pdf_helper.py")
+}
+
+fn default_single_file() -> PathBuf {
+    home_path(
+        &[
+            ".local",
+            "lib",
+            "telegram-video-downloader",
+            "libexec",
+            "single-file-2.31.0",
+        ],
+        "single-file-2.31.0",
+    )
 }
 
 fn default_chrome() -> PathBuf {
@@ -1243,6 +1260,14 @@ mod tests {
         assert_eq!(
             config.tools.pdf_helper,
             PathBuf::from("scripts/pdf_helper.py")
+        );
+        assert_eq!(
+            config.tools.single_file,
+            home.join(".local")
+                .join("lib")
+                .join("telegram-video-downloader")
+                .join("libexec")
+                .join("single-file-2.31.0")
         );
         assert_eq!(config.tools.ffmpeg, PathBuf::from("ffmpeg"));
         assert_eq!(config.tools.gallery_dl, PathBuf::from("gallery-dl"));

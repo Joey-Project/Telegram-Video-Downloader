@@ -18,6 +18,9 @@ pub enum JobRequest {
     Pdf {
         url: String,
     },
+    Html {
+        url: String,
+    },
     WeChatHtml {
         url: String,
     },
@@ -39,6 +42,7 @@ pub enum RouteResult {
     Jobs(Vec<JobRequest>),
     Help,
     PdfUsage,
+    HtmlUsage,
     StoryUsage,
     BilibiliAuth(BilibiliAuthCommand),
     BilibiliAuthUsage,
@@ -67,12 +71,16 @@ impl JobRequest {
             Self::Youtube { .. } => "YouTube download",
             Self::Social { .. } => "Social media download",
             Self::Pdf { .. } => "PDF capture",
+            Self::Html { .. } => "HTML archive",
             Self::WeChatHtml { .. } => "WeChat HTML archive",
         }
     }
 
     pub fn is_document(&self) -> bool {
-        matches!(self, Self::Pdf { .. } | Self::WeChatHtml { .. })
+        matches!(
+            self,
+            Self::Pdf { .. } | Self::Html { .. } | Self::WeChatHtml { .. }
+        )
     }
 
     pub fn is_pdf(&self) -> bool {
@@ -83,6 +91,10 @@ impl JobRequest {
         matches!(self, Self::WeChatHtml { .. })
     }
 
+    pub fn is_html_document(&self) -> bool {
+        matches!(self, Self::Html { .. } | Self::WeChatHtml { .. })
+    }
+
     pub fn requires_bilibili_selection(&self) -> bool {
         match self {
             Self::Bilibili { url, selection } => {
@@ -91,6 +103,7 @@ impl JobRequest {
             Self::Youtube { .. }
             | Self::Social { .. }
             | Self::Pdf { .. }
+            | Self::Html { .. }
             | Self::WeChatHtml { .. } => false,
         }
     }
@@ -131,6 +144,12 @@ pub fn route_message(text: &str, auto_pdf_domains: &[String]) -> RouteResult {
         };
     }
 
+    if let Some(html_args) = html_command_args(trimmed) {
+        return parse_single_http_url(html_args)
+            .map(|url| RouteResult::Jobs(vec![JobRequest::Html { url }]))
+            .unwrap_or(RouteResult::HtmlUsage);
+    }
+
     if let Some(pdf_args) = pdf_command_args(trimmed) {
         let jobs: Vec<_> = extract_http_urls(pdf_args)
             .into_iter()
@@ -156,6 +175,25 @@ pub fn route_message(text: &str, auto_pdf_domains: &[String]) -> RouteResult {
     } else {
         RouteResult::UnsupportedLinks
     }
+}
+
+fn parse_single_http_url(raw_url: &str) -> Option<String> {
+    let raw_url = raw_url.trim();
+    if raw_url
+        .chars()
+        .any(|character| character.is_whitespace() || character.is_control() || character == '\\')
+    {
+        return None;
+    }
+    let url = Url::parse(raw_url).ok()?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return None;
+    }
+    Some(url.to_string())
 }
 
 pub fn extract_http_urls(text: &str) -> Vec<String> {
@@ -483,6 +521,15 @@ fn is_help_command(text: &str) -> bool {
 fn pdf_command_args(text: &str) -> Option<&str> {
     let first = text.split_whitespace().next()?;
     if first == "/pdf" || first.starts_with("/pdf@") {
+        Some(text[first.len()..].trim())
+    } else {
+        None
+    }
+}
+
+fn html_command_args(text: &str) -> Option<&str> {
+    let first = text.split_whitespace().next()?;
+    if first == "/html" || first.starts_with("/html@") {
         Some(text[first.len()..].trim())
     } else {
         None
@@ -1019,6 +1066,46 @@ mod tests {
                 url: "https://mp.weixin.qq.com/s?__biz=abc&mid=1&idx=1#rd".to_string()
             }])
         );
+    }
+
+    #[test]
+    fn routes_explicit_html_command_to_one_http_url() {
+        for command in ["/html", "/html@DownloaderBot"] {
+            assert_eq!(
+                route_message(
+                    &format!("{command} https://example.com/article?ref=chat"),
+                    &auto_pdf_domains()
+                ),
+                RouteResult::Jobs(vec![JobRequest::Html {
+                    url: "https://example.com/article?ref=chat".to_string(),
+                }])
+            );
+        }
+
+        assert_eq!(
+            route_message("/html http://example.com/article", &auto_pdf_domains()),
+            RouteResult::Jobs(vec![JobRequest::Html {
+                url: "http://example.com/article".to_string(),
+            }])
+        );
+    }
+
+    #[test]
+    fn explicit_html_command_requires_one_http_url_without_credentials() {
+        for input in [
+            "/html",
+            "/html example.com/article",
+            "/html ftp://example.com/article",
+            "/html https://example.com/article https://example.org/other",
+            "/html https://example.test/a https://another.test/b",
+            "/html https://user:secret@example.com/article",
+        ] {
+            assert_eq!(
+                route_message(input, &auto_pdf_domains()),
+                RouteResult::HtmlUsage,
+                "{input}"
+            );
+        }
     }
 
     #[test]

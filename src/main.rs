@@ -4266,7 +4266,7 @@ fn cloud_task_summaries_from_records(records: &[TaskRecord]) -> Result<Vec<serde
         };
         let summary = serde_json::json!({
             "id": &record.id,
-            "kind": if record.job.is_pdf() { "pdf" } else if record.job.is_wechat_html() { "wechat_html" } else { "video" },
+            "kind": if record.job.is_pdf() { "pdf" } else if record.job.is_wechat_html() { "wechat_html" } else if record.job.is_html_document() { "html" } else { "video" },
             "library_id": if record.job.is_document() {
                 serde_json::Value::Null
             } else {
@@ -8083,7 +8083,10 @@ fn queue_source_hints(bot: &BotContext) -> Result<Vec<SourceHint>> {
                     });
                 }
             }
-            JobRequest::Pdf { .. } | JobRequest::WeChatHtml { .. } | JobRequest::Social { .. } => {
+            JobRequest::Pdf { .. }
+            | JobRequest::Html { .. }
+            | JobRequest::WeChatHtml { .. }
+            | JobRequest::Social { .. } => {
                 continue;
             }
         }
@@ -8681,6 +8684,7 @@ async fn replay_message(config_path: PathBuf, text: String) -> Result<()> {
                         run_video_job_staged_keep_both(&config, &job, Some(progress_tx)).await
                     }
                     JobRequest::Pdf { .. }
+                    | JobRequest::Html { .. }
                     | JobRequest::WeChatHtml { .. }
                     | JobRequest::Social { .. } => run_job(&config, &job, Some(progress_tx)).await,
                 };
@@ -8717,6 +8721,7 @@ async fn replay_message(config_path: PathBuf, text: String) -> Result<()> {
             }
         }
         RouteResult::PdfUsage => bail!("usage: /pdf https://example.com"),
+        RouteResult::HtmlUsage => bail!("usage: /html https://example.com"),
         RouteResult::StoryUsage => bail!("usage: /story https://www.instagram.com/USERNAME/"),
         RouteResult::Help => {
             println!("{}", help_message());
@@ -9112,6 +9117,14 @@ async fn handle_message(
             )
             .await;
         }
+        RouteResult::HtmlUsage => {
+            send_or_log(
+                &telegram,
+                chat_id,
+                "Usage: /html https://example.com".to_string(),
+            )
+            .await;
+        }
         RouteResult::StoryUsage => {
             send_or_log(
                 &telegram,
@@ -9124,7 +9137,7 @@ async fn handle_message(
             send_or_log(
                 &telegram,
                 chat_id,
-                "No supported links found. Send a Bilibili, YouTube, Instagram, X or WeChat article link, use /pdf URL, or configure a PDF auto-domain."
+                "No supported links found. Send a Bilibili, YouTube, Instagram, X or WeChat article link, use /html URL or /pdf URL, or configure a PDF auto-domain."
                     .to_string(),
             )
             .await;
@@ -9302,7 +9315,7 @@ fn help_message() -> String {
         "",
         "Send Bilibili or YouTube links directly to download videos.",
         "Send an Instagram or X link in the configured owner's private chat to download and reply with the originals.",
-        "WeChat article links are saved as self-contained HTML; Bilibili opus and configured PDF domains are saved as PDF.",
+        "WeChat article links are saved as self-contained HTML; use /html URL for another public webpage. Bilibili opus and configured PDF domains are saved as PDF.",
         "Send .m4a, .mp3, .aac, .flac or .wav files in the allowed private chat to import music automatically.",
         "Send .torrent files to download all contents in local qBittorrent, then choose music to import in the task card.",
         "Paste one magnet link directly, or use /magnet LINK, to create the same kind of download task.",
@@ -9310,6 +9323,7 @@ fn help_message() -> String {
         "Commands:",
         "/help - Show this help.",
         "/pdf URL - Save a webpage as PDF, including WeChat articles.",
+        "/html URL - Save one public webpage as self-contained HTML.",
         "/story INSTAGRAM_PROFILE_URL - Download all currently visible Stories from an Instagram profile.",
         "/file - Open the private file manager in a private chat.",
         "/settings - Manage media libraries and download defaults in a private chat.",
@@ -14075,9 +14089,10 @@ async fn handle_bilibili_selection_callback(
 fn default_run_mode(job: &JobRequest) -> JobRunMode {
     match job {
         JobRequest::Bilibili { .. } | JobRequest::Youtube { .. } => JobRunMode::StagedKeepBoth,
-        JobRequest::Pdf { .. } | JobRequest::WeChatHtml { .. } | JobRequest::Social { .. } => {
-            JobRunMode::Direct
-        }
+        JobRequest::Pdf { .. }
+        | JobRequest::Html { .. }
+        | JobRequest::WeChatHtml { .. }
+        | JobRequest::Social { .. } => JobRunMode::Direct,
     }
 }
 
@@ -15527,7 +15542,7 @@ async fn run_queued_job(
                 Ok(Some(completed_record)) => {
                     final_outcome = CollectionFinalOutcome::Verified;
                     if job.is_document() && updated_task.pdf_reply_bot_id.is_some() {
-                        let reply_format = if job.is_wechat_html() {
+                        let reply_format = if job.is_html_document() {
                             "HTML archive"
                         } else {
                             "PDF"
@@ -19927,6 +19942,7 @@ print(json.dumps({"ok": True}))
         for expected in [
             "/help",
             "/pdf URL",
+            "/html URL",
             "/story INSTAGRAM_PROFILE_URL",
             "/bbdown login [web|tv|access-key]",
             "/bbdown status",

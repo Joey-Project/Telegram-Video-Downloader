@@ -5,7 +5,7 @@ async fn completed_document_reply_preserves_artifact_when_attachment_fails_e2e()
     use std::os::unix::fs::PermissionsExt;
 
     const PDF_BYTES: &[u8] = b"%PDF-1.7\nsynthetic PDF fixture\n";
-    const HTML_BYTES: &[u8] = b"<!doctype html>\n<p>Synthetic WeChat archive</p>\n";
+    const HTML_BYTES: &[u8] = b"<!doctype html>\n<p>Synthetic offline archive</p>\n";
 
     for (case_index, (case, text, sender_succeeds, final_suffix)) in [
         (
@@ -32,11 +32,26 @@ async fn completed_document_reply_preserves_artifact_when_attachment_fails_e2e()
             true,
             "Replied with the saved HTML archive.",
         ),
+        (
+            "explicit-html",
+            "/html https://example.test/article",
+            true,
+            "Replied with the saved HTML archive.",
+        ),
+        (
+            "html-attachment-failure",
+            "/html https://example.test/report",
+            false,
+            "Telegram did not confirm delivery of the HTML archive attachment.",
+        ),
     ]
     .into_iter()
     .enumerate()
     {
-        let is_html = case == "automatic-wechat";
+        let is_html = matches!(
+            case,
+            "automatic-wechat" | "explicit-html" | "html-attachment-failure"
+        );
         let bytes = if is_html { HTML_BYTES } else { PDF_BYTES };
         let file_name = if is_html { "report.html" } else { "report.pdf" };
         let expected_sha256 = format!("{:x}", sha2::Sha256::digest(bytes));
@@ -45,6 +60,8 @@ async fn completed_document_reply_preserves_artifact_when_attachment_fails_e2e()
         let mut config = AppConfig::for_test();
         config.downloads.video_dir = root.join("video");
         config.downloads.pdf_dir = root.join("pdf");
+        config.tools.single_file = root.join("fake-single-file");
+        let single_file_cli = config.tools.single_file.clone();
         config
             .ensure_runtime_dirs()
             .expect("test roots should create");
@@ -65,19 +82,27 @@ set -eu
 output_dir=
 profile=anonymous
 format=pdf
+generic_html=false
+single_file=
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --output-dir) output_dir=$2; shift 2 ;;
+    --single-file) single_file=$2; shift 2 ;;
     --use-zhihu-profile) profile=owner; shift ;;
     *"Build a self-contained WeChat article"*) format=html; shift ;;
+    *"Build an offline HTML archive using the vendored SingleFile CLI."*) format=html; generic_html=true; shift ;;
     *) shift ;;
   esac
 done
 test -n "$output_dir"
 mkdir -p "$output_dir"
 printf '%s\n' "$profile" > "$(dirname "$0")/profile-mode"
+printf '%s\n' "$single_file" > "$(dirname "$0")/single-file-arg"
+if [ "$generic_html" = true ]; then
+  case "$single_file" in /*) ;; *) exit 1 ;; esac
+fi
 if [ "$format" = html ]; then
-  printf '%s\n' '<!doctype html>' '<p>Synthetic WeChat archive</p>' > "$output_dir/report.html"
+  printf '%s\n' '<!doctype html>' '<p>Synthetic offline archive</p>' > "$output_dir/report.html"
 else
   printf '%s\n' '%PDF-1.7' 'synthetic PDF fixture' > "$output_dir/report.pdf"
 fi
@@ -217,11 +242,15 @@ else:
             .expect("completed task should load")
             .expect("completed task should remain in the queue");
         assert_eq!(completed.status, TaskStatus::Completed);
-        let url = text.strip_prefix("/pdf ").unwrap_or(text).to_owned();
-        let expected_job = if is_html {
-            JobRequest::WeChatHtml { url }
-        } else {
-            JobRequest::Pdf { url }
+        let url = text
+            .strip_prefix("/pdf ")
+            .or_else(|| text.strip_prefix("/html "))
+            .unwrap_or(text)
+            .to_owned();
+        let expected_job = match case {
+            "automatic-wechat" => JobRequest::WeChatHtml { url },
+            "explicit-html" | "html-attachment-failure" => JobRequest::Html { url },
+            _ => JobRequest::Pdf { url },
         };
         assert_eq!(completed.job, expected_job);
         assert_eq!(completed.message_id, original_message_id);
@@ -234,6 +263,16 @@ else:
                 "owner"
             } else {
                 "anonymous"
+            }
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("single-file-arg"))
+                .expect("fake helper should record the CLI argument")
+                .trim(),
+            if matches!(case, "explicit-html" | "html-attachment-failure") {
+                single_file_cli.to_str().unwrap()
+            } else {
+                ""
             }
         );
         if case == "automatic-zhihu" {

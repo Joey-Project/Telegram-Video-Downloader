@@ -1,0 +1,12 @@
+{
+  "name": "@single-file/single-file-cli",
+  "version": "2.31.0",
+  "description": "SingleFile CLI",
+  "exports": {
+    ".": "./single-file-cli-api.js"
+  },
+  "imports": {
+    "simple-cdp": "jsr:@simple-cdp/simple-cdp@^1.10.2",
+    "path": "jsr:@std/path@^1.1.6"
+  }
+}
