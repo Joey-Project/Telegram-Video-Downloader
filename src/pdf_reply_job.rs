@@ -1,8 +1,7 @@
-//! Reply once with the exact verified PDF after its queue record is durable.
+//! Reply once with an exact verified document after its queue record is durable.
 
 use crate::config::AppConfig;
 use crate::queue::{TaskRecord, TaskStatus};
-use crate::router::JobRequest;
 use crate::safe_fs::{BoundEntry, EntryIdentity, RootedFs};
 use crate::{media_libraries, social_media_job};
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -44,7 +43,7 @@ pub(crate) fn permits_zhihu_profile(config: &AppConfig, task: &TaskRecord) -> bo
             )
 }
 
-pub(crate) async fn send_completed_pdf_reply(
+pub(crate) async fn send_completed_document_reply(
     config: &AppConfig,
     admitted_task: &TaskRecord,
     completed_task: &TaskRecord,
@@ -56,7 +55,7 @@ pub(crate) async fn send_completed_pdf_reply(
     ensure!(
         admitted_task.pdf_reply_bot_id == Some(bot_id)
             && completed_task.pdf_reply_bot_id == Some(bot_id),
-        "PDF reply is not bound to the admitting Telegram bot"
+        "Document reply is not bound to the admitting Telegram bot"
     );
     ensure!(
         social_media_job::owner_matches(
@@ -65,7 +64,7 @@ pub(crate) async fn send_completed_pdf_reply(
             admitted_task.submitter_user_id,
             admitted_task.message_id,
         ),
-        "PDF replies require the configured private owner and original Telegram message"
+        "Document replies require the configured private owner and original Telegram message"
     );
     ensure!(
         admitted_task.id == completed_task.id
@@ -73,40 +72,46 @@ pub(crate) async fn send_completed_pdf_reply(
             && admitted_task.chat_id == completed_task.chat_id
             && admitted_task.message_id == completed_task.message_id
             && completed_task.status == TaskStatus::Completed
-            && matches!(&admitted_task.job, JobRequest::Pdf { .. })
-            && matches!(&completed_task.job, JobRequest::Pdf { .. }),
-        "PDF reply does not match the durably completed task"
+            && admitted_task.job.is_document()
+            && completed_task.job.is_document()
+            && admitted_task.job.is_pdf() == completed_task.job.is_pdf(),
+        "Document reply does not match the durably completed task"
     );
     ensure!(
         completed_task.saved_location.as_deref() == Some(saved_location),
-        "completed PDF path does not match the saved job report"
+        "completed document path does not match the saved job report"
     );
     ensure!(
         primary_media_paths.len() == 1,
-        "completed PDF job must contain exactly one saved document"
+        "completed document job must contain exactly one saved file"
     );
 
     let source_path = &primary_media_paths[0];
     ensure!(
         source_path.display().to_string() == saved_location,
-        "completed PDF path does not match the saved job report"
+        "completed document path does not match the saved job report"
     );
     let file_name = source_path
         .file_name()
         .and_then(|name| name.to_str())
-        .context("completed PDF has an invalid filename")?;
+        .context("completed document has an invalid filename")?;
+    let expected_extension = if completed_task.job.is_wechat_html() {
+        ".html"
+    } else {
+        ".pdf"
+    };
     ensure!(
-        file_name.to_ascii_lowercase().ends_with(".pdf"),
-        "completed document is not named as a PDF"
+        file_name.to_ascii_lowercase().ends_with(expected_extension),
+        "completed document filename does not match its saved format"
     );
     let hash_key = source_path.display().to_string();
     let expected_sha256 = completed_task
         .primary_media_hashes
         .get(&hash_key)
-        .context("completed PDF has no persisted per-file digest")?;
+        .context("completed document has no persisted per-file digest")?;
     ensure!(
         expected_sha256.len() == 64 && expected_sha256.bytes().all(|byte| byte.is_ascii_hexdigit()),
-        "completed PDF digest is invalid"
+        "completed document digest is invalid"
     );
 
     let pdf_root_path = config.downloads.pdf_dir.clone();
@@ -124,7 +129,7 @@ pub(crate) async fn send_completed_pdf_reply(
         )
     })
     .await
-    .context("PDF reply copy worker failed to join")??;
+    .context("document reply copy worker failed to join")??;
     let random_id = reply_random_id(admitted_task, &expected_sha256);
     let result = social_media_job::send_verified_file_reply(
         config,

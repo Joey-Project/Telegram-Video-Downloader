@@ -226,6 +226,21 @@ class SocialMediaReplyTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(send.media.force_file, True)
         self.assertEqual(send.media.attributes[0].file_name, "report.PDF")
 
+    async def test_html_filename_uses_html_mime_case_insensitively(self):
+        request, _ = self._request(file_name="article.HTML")
+
+        await reply.send_reply(
+            request,
+            {"api_id": 123, "api_hash": "test"},
+            self.bindings.as_bindings(),
+        )
+
+        send = FakeClient.instances[-1].calls[-1]
+        self.assertIs(type(send), self.bindings.send_media_request_type)
+        self.assertEqual(send.media.mime_type, "text/html")
+        self.assertIs(send.media.force_file, True)
+        self.assertEqual(send.media.attributes[0].file_name, "article.HTML")
+
     async def test_large_file_uses_big_parts_and_big_input_file(self):
         request, _ = self._request(b"this is over the patched test threshold")
 

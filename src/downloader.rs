@@ -69,6 +69,7 @@ use crate::safe_fs::{
 const NFO_ATTACHMENT_DECLARATION_LIMIT: usize = 128;
 const DEFAULT_PDF_HELPER_PATH: &str = "scripts/pdf_helper.py";
 const EMBEDDED_PDF_HELPER_SOURCE: &str = include_str!("../scripts/pdf_helper.py");
+const EMBEDDED_WECHAT_ARCHIVE_SOURCE: &str = include_str!("../scripts/wechat_archive.py");
 
 static VIDEO_OUTPUT_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static VIDEO_STAGING_CLEANUP_LEASE_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -1861,6 +1862,7 @@ pub async fn run_job(
         JobRequest::Pdf { .. } => {
             run_simple_job(config, command_spec(config, job)?, progress).await
         }
+        JobRequest::WeChatHtml { url } => run_wechat_html_job(config, url, progress).await,
         JobRequest::Social { .. } => {
             bail!("Social media downloads require a saved Telegram reply target")
         }
@@ -5868,6 +5870,17 @@ async fn inspect_job_plan_inner(
                 ..PlanValidationSnapshot::default()
             })
         }
+        JobRequest::WeChatHtml { .. } => {
+            let (safe_job, _) = sanitize_job_for_storage(job.clone());
+            let JobRequest::WeChatHtml { url: safe_url } = safe_job else {
+                unreachable!("WeChat HTML job sanitization preserves the job type")
+            };
+            Ok(PlanValidationSnapshot {
+                stable_media_ids: vec![format!("wechat_html:{safe_url}")],
+                title: Some("WeChat article".to_string()),
+                ..PlanValidationSnapshot::default()
+            })
+        }
         JobRequest::Youtube { url } => {
             send_progress(
                 progress.as_ref(),
@@ -8676,6 +8689,83 @@ pub(crate) async fn run_pdf_job(
         progress,
     )
     .await
+}
+
+async fn run_wechat_html_job(
+    config: &AppConfig,
+    url: &str,
+    progress: Option<JobProgressSender>,
+) -> Result<JobReport> {
+    let spec = wechat_archive_command_spec(config, url);
+    let output = run_command(config, &spec, progress).await?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() {
+        bail!(
+            "{} exited with status {}\n{}",
+            spec.program.display(),
+            output.status,
+            summarize_output(&stdout, &stderr)
+        );
+    }
+
+    let output_lines = stdout.lines().collect::<Vec<_>>();
+    if output_lines.len() != 1 || output_lines[0].is_empty() {
+        bail!("WeChat HTML helper must print exactly one output path");
+    }
+    let saved_location = output_lines[0].to_string();
+    let output_path = PathBuf::from(&saved_location);
+    if !output_path.is_absolute()
+        || !output_path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("html"))
+    {
+        bail!("WeChat HTML helper returned an invalid output path");
+    }
+
+    let root = RootedFs::new(&config.downloads.pdf_dir)?;
+    let relative_path = path_bound_under_root(&root, &output_path)?;
+    let entry = root.bind_entry(&relative_path, false)?;
+    let file = root
+        .open_bound_file(&relative_path)?
+        .context("WeChat HTML helper output is missing")?;
+    let identity = file.identity();
+    if !identity.is_file()
+        || file.byte_len()? == 0
+        || root.bound_entry_identity(&entry)? != Some(identity)
+    {
+        bail!("WeChat HTML helper output is empty or changed while opening");
+    }
+    root.validate_configured_root()?;
+    if root.bound_entry_identity(&entry)? != Some(identity) {
+        bail!("WeChat HTML helper output changed after verification");
+    }
+
+    Ok(JobReport {
+        saved_location,
+        details: tail_lines(&stderr, 6),
+        primary_media_paths: vec![output_path],
+        existing_bilibili_evidence: None,
+    })
+}
+
+fn path_bound_under_root(root: &RootedFs, path: &Path) -> Result<PathBuf> {
+    let logical_root =
+        crate::media_libraries::normalize_trusted_macos_alias(root.logical_root_path())?;
+    let canonical_root = crate::media_libraries::normalize_trusted_macos_alias(root.root_path())?;
+    let normalized_path = crate::media_libraries::normalize_trusted_macos_alias(path)?;
+    let relative = normalized_path
+        .strip_prefix(&logical_root)
+        .or_else(|_| normalized_path.strip_prefix(&canonical_root))
+        .map_err(|_| anyhow!("WeChat HTML output is outside the configured document directory"))?;
+    if relative
+        .components()
+        .any(|component| !matches!(component, std::path::Component::Normal(_)))
+    {
+        bail!("WeChat HTML output path is not beneath the configured document directory");
+    }
+    Ok(root.logical_root_path().join(relative))
 }
 
 async fn run_simple_job(
@@ -15125,6 +15215,7 @@ async fn run_staged_video_job(
         JobRequest::Pdf { .. } => {
             run_simple_job(config, command_spec(config, job)?, progress.clone()).await
         }
+        JobRequest::WeChatHtml { url } => run_wechat_html_job(config, url, progress.clone()).await,
         JobRequest::Social { .. } => {
             bail!("Social media downloads require a saved Telegram reply target")
         }
@@ -15920,6 +16011,7 @@ pub fn command_spec(config: &AppConfig, job: &JobRequest) -> Result<CommandSpec>
             &SubtitlePlan::none(),
         )),
         JobRequest::Pdf { url } => Ok(pdf_command_spec(config, url, false)),
+        JobRequest::WeChatHtml { url } => Ok(wechat_archive_command_spec(config, url)),
         JobRequest::Social { .. } => {
             bail!("Social media downloads use a provider-specific original-media worker")
         }
@@ -15936,7 +16028,7 @@ fn fallback_video_identity(job: &JobRequest) -> Option<VideoIdentity> {
             provider: VideoProvider::Youtube,
             id: "unknown".to_string(),
         }),
-        JobRequest::Pdf { .. } | JobRequest::Social { .. } => None,
+        JobRequest::Pdf { .. } | JobRequest::WeChatHtml { .. } | JobRequest::Social { .. } => None,
     })
 }
 
@@ -16385,6 +16477,29 @@ pub fn pdf_command_spec(config: &AppConfig, url: &str, permits_profile: bool) ->
     CommandSpec {
         program: config.tools.uv.clone(),
         args,
+        cwd: config.resolve_project_path(Path::new(".")),
+        activity_dir: Some(config.downloads.pdf_dir.clone()),
+        cleanup_paths: Vec::new(),
+        inherited_fd_base: None,
+    }
+}
+
+pub fn wechat_archive_command_spec(config: &AppConfig, url: &str) -> CommandSpec {
+    CommandSpec {
+        program: config.tools.uv.clone(),
+        args: vec![
+            "run".to_string(),
+            "python".to_string(),
+            "-I".to_string(),
+            "-c".to_string(),
+            EMBEDDED_WECHAT_ARCHIVE_SOURCE.to_string(),
+            "--url".to_string(),
+            url.to_string(),
+            "--output-dir".to_string(),
+            config.downloads.pdf_dir.display().to_string(),
+            "--chrome".to_string(),
+            config.tools.chrome.display().to_string(),
+        ],
         cwd: config.resolve_project_path(Path::new(".")),
         activity_dir: Some(config.downloads.pdf_dir.clone()),
         cleanup_paths: Vec::new(),
@@ -21158,7 +21273,7 @@ fn video_identity(job: &JobRequest) -> Option<VideoIdentity> {
             provider: VideoProvider::Youtube,
             id,
         }),
-        JobRequest::Pdf { .. } | JobRequest::Social { .. } => None,
+        JobRequest::Pdf { .. } | JobRequest::WeChatHtml { .. } | JobRequest::Social { .. } => None,
     }
 }
 
@@ -43768,6 +43883,35 @@ mv video.original video.m4s || exit 46
             assert!(!spec.args.iter().any(|arg| arg == "--use-zhihu-profile"));
             assert_eq!(spec.cwd, config.resolve_project_path(Path::new(".")));
         }
+    }
+
+    #[test]
+    fn builds_wechat_archive_command_with_embedded_helper() {
+        let config = test_config();
+        let spec = command_spec(
+            &config,
+            &JobRequest::WeChatHtml {
+                url: "https://mp.weixin.qq.com/s/article-id?__biz=abc".to_string(),
+            },
+        )
+        .expect("WeChat HTML command should build");
+
+        assert_eq!(spec.program, config.tools.uv.clone());
+        assert_eq!(spec.args[..4], ["run", "python", "-I", "-c"]);
+        assert_eq!(spec.args[4], EMBEDDED_WECHAT_ARCHIVE_SOURCE);
+        assert_eq!(
+            spec.args[5..],
+            [
+                "--url",
+                "https://mp.weixin.qq.com/s/article-id?__biz=abc",
+                "--output-dir",
+                config.downloads.pdf_dir.to_str().unwrap(),
+                "--chrome",
+                config.tools.chrome.to_str().unwrap(),
+            ]
+        );
+        assert_eq!(spec.cwd, config.resolve_project_path(Path::new(".")));
+        assert_eq!(spec.activity_dir, Some(config.downloads.pdf_dir));
     }
 
     #[test]

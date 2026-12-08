@@ -18,6 +18,9 @@ pub enum JobRequest {
     Pdf {
         url: String,
     },
+    WeChatHtml {
+        url: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -64,7 +67,20 @@ impl JobRequest {
             Self::Youtube { .. } => "YouTube download",
             Self::Social { .. } => "Social media download",
             Self::Pdf { .. } => "PDF capture",
+            Self::WeChatHtml { .. } => "WeChat HTML archive",
         }
+    }
+
+    pub fn is_document(&self) -> bool {
+        matches!(self, Self::Pdf { .. } | Self::WeChatHtml { .. })
+    }
+
+    pub fn is_pdf(&self) -> bool {
+        matches!(self, Self::Pdf { .. })
+    }
+
+    pub fn is_wechat_html(&self) -> bool {
+        matches!(self, Self::WeChatHtml { .. })
     }
 
     pub fn requires_bilibili_selection(&self) -> bool {
@@ -72,7 +88,10 @@ impl JobRequest {
             Self::Bilibili { url, selection } => {
                 selection.is_none() && bilibili_url_requires_selection(url)
             }
-            Self::Youtube { .. } | Self::Social { .. } | Self::Pdf { .. } => false,
+            Self::Youtube { .. }
+            | Self::Social { .. }
+            | Self::Pdf { .. }
+            | Self::WeChatHtml { .. } => false,
         }
     }
 }
@@ -166,7 +185,29 @@ fn classify_url(raw_url: &str, auto_pdf_domains: &[String]) -> Option<JobRequest
         .or_else(|| {
             crate::social_media::canonicalize_url(raw_url).map(|url| JobRequest::Social { url })
         })
+        .or_else(|| classify_wechat_html_url(raw_url))
         .or_else(|| classify_auto_pdf_url(raw_url, auto_pdf_domains))
+}
+
+fn classify_wechat_html_url(raw_url: &str) -> Option<JobRequest> {
+    let url = Url::parse(raw_url).ok()?;
+    if url.scheme() != "https"
+        || url.host_str() != Some("mp.weixin.qq.com")
+        || url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || !(url.path() == "/s"
+            || url
+                .path()
+                .strip_prefix("/s/")
+                .is_some_and(|article_id| !article_id.is_empty()))
+    {
+        return None;
+    }
+
+    Some(JobRequest::WeChatHtml {
+        url: url.to_string(),
+    })
 }
 
 fn parse_bilibili_auth_login_mode(mode: Option<&str>) -> Option<BilibiliAuthLoginMode> {
@@ -974,10 +1015,55 @@ mod tests {
                 "https://mp.weixin.qq.com/s?__biz=abc&mid=1&idx=1#rd",
                 &auto_pdf_domains()
             ),
-            RouteResult::Jobs(vec![JobRequest::Pdf {
+            RouteResult::Jobs(vec![JobRequest::WeChatHtml {
                 url: "https://mp.weixin.qq.com/s?__biz=abc&mid=1&idx=1#rd".to_string()
             }])
         );
+    }
+
+    #[test]
+    fn routes_only_https_wechat_articles_to_html_and_keeps_pdf_override() {
+        for input in [
+            "https://mp.weixin.qq.com/s?__biz=abc&mid=1&idx=1#rd",
+            "https://mp.weixin.qq.com/s/article-id?__biz=abc&mid=1",
+        ] {
+            assert_eq!(
+                route_message(input, &auto_pdf_domains()),
+                RouteResult::Jobs(vec![JobRequest::WeChatHtml {
+                    url: Url::parse(input).unwrap().to_string(),
+                }]),
+                "{input}"
+            );
+        }
+
+        assert_eq!(
+            route_message(
+                "/pdf https://mp.weixin.qq.com/s?__biz=abc&mid=1&idx=1#rd",
+                &auto_pdf_domains()
+            ),
+            RouteResult::Jobs(vec![JobRequest::Pdf {
+                url: "https://mp.weixin.qq.com/s?__biz=abc&mid=1&idx=1#rd".to_string(),
+            }])
+        );
+
+        for input in [
+            "https://mp.weixin.qq.com/profile",
+            "https://mp.weixin.qq.com/s2/article-id",
+            "https://mp.weixin.qq.com/s/",
+            "https://mp.weixin.qq.com.evil.example/s/article-id",
+            "https://sub.mp.weixin.qq.com/s/article-id",
+            "http://mp.weixin.qq.com/s/article-id",
+            "https://user@mp.weixin.qq.com/s/article-id",
+            "https://mp.weixin.qq.com:444/s/article-id",
+        ] {
+            assert!(
+                !matches!(
+                    route_message(input, &[]),
+                    RouteResult::Jobs(jobs) if jobs.iter().any(JobRequest::is_wechat_html)
+                ),
+                "{input}"
+            );
+        }
     }
 
     #[test]

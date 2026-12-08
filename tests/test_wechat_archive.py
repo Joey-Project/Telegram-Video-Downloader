@@ -1,0 +1,114 @@
+from __future__ import annotations
+
+import tempfile
+import unittest
+from html.parser import HTMLParser
+from pathlib import Path
+from unittest import mock
+
+from scripts import wechat_archive
+from scripts.wechat_archive import render_document
+
+
+class HeaderLinksParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.in_header = False
+        self.header_link_hrefs: list[str | None] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "header":
+            self.in_header = True
+        elif tag == "a" and self.in_header:
+            self.header_link_hrefs.append(dict(attrs).get("href"))
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "header":
+            self.in_header = False
+
+
+class WechatArchiveTests(unittest.TestCase):
+    source_url = "https://mp.weixin.qq.com/s?__biz=example&mid=123"
+
+    def make_article(self, **overrides: str | list[str]) -> dict[str, str | list[str]]:
+        article: dict[str, str | list[str]] = {
+            "title": "A captured article",
+            "byline": ["Author", "2026-12-08"],
+            "body": "<article><p>Captured <strong>article</strong> body.</p></article>",
+        }
+        article.update(overrides)
+        return article
+
+    def test_header_contains_only_original_source_link(self) -> None:
+        rendered = render_document(self.make_article(), self.source_url)
+        parser = HeaderLinksParser()
+        parser.feed(rendered)
+
+        self.assertEqual(parser.header_link_hrefs, [self.source_url])
+
+    def test_accepts_supported_wechat_source_paths(self) -> None:
+        for url in (
+            "https://mp.weixin.qq.com/s?__biz=example",
+            "https://mp.weixin.qq.com/s/article-id?from=share",
+        ):
+            with self.subTest(url=url):
+                rendered = render_document(self.make_article(), url)
+                self.assertIn(url, rendered)
+
+    def test_rejects_unsupported_source_urls(self) -> None:
+        rejected_urls = (
+            "http://mp.weixin.qq.com/s?__biz=example",
+            "https://mp.weixin.qq.com.evil.example/s?__biz=example",
+            "https://user@mp.weixin.qq.com/s?__biz=example",
+            "https://mp.weixin.qq.com/other/article-id",
+        )
+        for url in rejected_urls:
+            with self.subTest(url=url), self.assertRaises(ValueError):
+                render_document(self.make_article(), url)
+
+    def test_title_is_html_escaped(self) -> None:
+        rendered = render_document(
+            self.make_article(title='<script>alert("x")</script>'),
+            self.source_url,
+        )
+
+        self.assertIn("&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;", rendered)
+        self.assertNotIn('<script>alert("x")</script>', rendered)
+
+    def test_captured_article_body_is_preserved(self) -> None:
+        body = '<article><p>Body &amp; detail.</p><img src="data:image/png;base64,AA=="></article>'
+        rendered = render_document(self.make_article(body=body), self.source_url)
+
+        self.assertIn(body, rendered)
+
+    def test_repeated_images_count_toward_total_embedded_size(self) -> None:
+        image_url = "https://mmbiz.qpic.cn/example"
+        with (
+            mock.patch.object(wechat_archive, "MAX_TOTAL_IMAGE_BYTES", 18),
+            mock.patch.object(
+                wechat_archive, "fetch_image", return_value=(b"image", "image/png")
+            ) as fetch_image,
+        ):
+            images = wechat_archive.fetch_images([image_url, image_url, image_url])
+
+        fetch_image.assert_called_once_with(image_url, 6)
+        self.assertEqual(images, {image_url: "data:image/png;base64,aW1hZ2U="})
+
+    def test_archive_uses_a_new_filename_and_preserves_existing_bytes(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            mock.patch.object(wechat_archive, "datetime") as clock,
+        ):
+            clock.now.return_value.strftime.return_value = "20261208-120000"
+            first = wechat_archive.write_archive(Path(directory), "文章", "first")
+            second = wechat_archive.write_archive(Path(directory), "文章", "second")
+
+            self.assertEqual(first.name, "20261208-120000-文章.html")
+            self.assertEqual(second.name, "20261208-120000-文章-2.html")
+            self.assertEqual(first.read_text(), "first")
+            self.assertEqual(second.read_text(), "second")
+            self.assertEqual(set(Path(directory).resolve().iterdir()), {first, second})
+
+
+if __name__ == "__main__":
+    unittest.main()

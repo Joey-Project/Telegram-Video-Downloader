@@ -918,9 +918,9 @@ fn staging_cleanup_task_reason(
             "This task is registered to a different media library.".to_string(),
         ));
     }
-    if matches!(&record.job, JobRequest::Pdf { .. }) {
+    if record.job.is_document() {
         return Ok(Some(
-            "PDF task staging is outside video cleanup.".to_string(),
+            "Document task staging is outside video cleanup.".to_string(),
         ));
     }
     if record.saved_location.is_some() {

@@ -4229,7 +4229,7 @@ fn cloud_task_summaries(
         .active_records_for_chats(&config.telegram.allowed_chat_ids, CLOUD_TASK_SUMMARY_LIMIT)?;
     let mut summaries = cloud_task_summaries_from_records(&records)?;
     for (record, summary) in records.iter().zip(&mut summaries) {
-        if !matches!(&record.job, JobRequest::Pdf { .. }) && summary["library_id"].is_null() {
+        if !record.job.is_document() && summary["library_id"].is_null() {
             match queue.task_destination(&record.id) {
                 Ok(Some(destination)) => {
                     summary["library_id"] = serde_json::json!(destination.library_id)
@@ -4266,8 +4266,8 @@ fn cloud_task_summaries_from_records(records: &[TaskRecord]) -> Result<Vec<serde
         };
         let summary = serde_json::json!({
             "id": &record.id,
-            "kind": if matches!(&record.job, JobRequest::Pdf { .. }) { "pdf" } else { "video" },
-            "library_id": if matches!(&record.job, JobRequest::Pdf { .. }) {
+            "kind": if record.job.is_pdf() { "pdf" } else if record.job.is_wechat_html() { "wechat_html" } else { "video" },
+            "library_id": if record.job.is_document() {
                 serde_json::Value::Null
             } else {
                 record.destination.as_ref().map(|destination| serde_json::json!(destination.library_id.as_str())).unwrap_or(serde_json::Value::Null)
@@ -8083,7 +8083,9 @@ fn queue_source_hints(bot: &BotContext) -> Result<Vec<SourceHint>> {
                     });
                 }
             }
-            JobRequest::Pdf { .. } | JobRequest::Social { .. } => continue,
+            JobRequest::Pdf { .. } | JobRequest::WeChatHtml { .. } | JobRequest::Social { .. } => {
+                continue;
+            }
         }
     }
     Ok(hints)
@@ -8678,9 +8680,9 @@ async fn replay_message(config_path: PathBuf, text: String) -> Result<()> {
                     JobRequest::Bilibili { .. } | JobRequest::Youtube { .. } => {
                         run_video_job_staged_keep_both(&config, &job, Some(progress_tx)).await
                     }
-                    JobRequest::Pdf { .. } | JobRequest::Social { .. } => {
-                        run_job(&config, &job, Some(progress_tx)).await
-                    }
+                    JobRequest::Pdf { .. }
+                    | JobRequest::WeChatHtml { .. }
+                    | JobRequest::Social { .. } => run_job(&config, &job, Some(progress_tx)).await,
                 };
                 let _ = progress_handle.await;
                 match result {
@@ -9048,7 +9050,7 @@ async fn handle_message(
                 } else {
                     None
                 };
-                let pdf_reply_bot_id = if matches!(job, JobRequest::Pdf { .. }) {
+                let pdf_reply_bot_id = if job.is_document() {
                     pdf_reply_job::admission_bot_id(
                         &config,
                         is_private_chat,
@@ -9122,7 +9124,7 @@ async fn handle_message(
             send_or_log(
                 &telegram,
                 chat_id,
-                "No supported links found. Send a Bilibili, YouTube, Instagram or X link, use /pdf URL, or configure a PDF auto-domain."
+                "No supported links found. Send a Bilibili, YouTube, Instagram, X or WeChat article link, use /pdf URL, or configure a PDF auto-domain."
                     .to_string(),
             )
             .await;
@@ -9140,7 +9142,7 @@ fn default_bot_commands() -> Vec<BotCommand> {
         },
         BotCommand {
             command: "pdf".to_string(),
-            description: "Save a webpage as PDF.".to_string(),
+            description: "Save a webpage as PDF, including WeChat articles.".to_string(),
         },
         BotCommand {
             command: "story".to_string(),
@@ -9300,14 +9302,14 @@ fn help_message() -> String {
         "",
         "Send Bilibili or YouTube links directly to download videos.",
         "Send an Instagram or X link in the configured owner's private chat to download and reply with the originals.",
-        "Bilibili opus links and configured PDF domains are saved as PDF automatically.",
+        "WeChat article links are saved as self-contained HTML; Bilibili opus and configured PDF domains are saved as PDF.",
         "Send .m4a, .mp3, .aac, .flac or .wav files in the allowed private chat to import music automatically.",
         "Send .torrent files to download all contents in local qBittorrent, then choose music to import in the task card.",
         "Paste one magnet link directly, or use /magnet LINK, to create the same kind of download task.",
         "",
         "Commands:",
         "/help - Show this help.",
-        "/pdf URL - Save a webpage as PDF.",
+        "/pdf URL - Save a webpage as PDF, including WeChat articles.",
         "/story INSTAGRAM_PROFILE_URL - Download all currently visible Stories from an Instagram profile.",
         "/file - Open the private file manager in a private chat.",
         "/settings - Manage media libraries and download defaults in a private chat.",
@@ -10334,7 +10336,7 @@ fn queue_task_detail_notice(record: &TaskRecord) -> Option<String> {
             .as_ref()
             .is_none_or(|metadata| metadata.selected_format_ids.is_empty())
     {
-        return Some(if matches!(record.job, JobRequest::Pdf { .. }) {
+        return Some(if record.job.is_document() {
             "Document information is not available yet.".to_string()
         } else if record.display_metadata.is_some() {
             "Stream information is not available yet.".to_string()
@@ -10514,7 +10516,7 @@ fn truncate_queue_count(count: usize) -> String {
 }
 
 fn queue_unknown_quality(job: &JobRequest) -> String {
-    if matches!(job, JobRequest::Pdf { .. }) {
+    if job.is_document() {
         "n/a".to_string()
     } else {
         "unknown".to_string()
@@ -12847,7 +12849,7 @@ async fn process_job_after_duplicate_check(
     let telegram = context.telegram.clone();
     let config = Arc::clone(&context.config);
     let queue = Arc::clone(&context.queue);
-    if matches!(job, JobRequest::Pdf { .. } | JobRequest::Social { .. }) {
+    if job.is_document() || matches!(job, JobRequest::Social { .. }) {
         queue_job(
             context,
             chat_id,
@@ -13514,7 +13516,7 @@ async fn queue_queued_task(
             )
         })
         .unwrap_or_else(|| match &job {
-            JobRequest::Pdf { .. } => context.config.downloads.pdf_dir.clone(),
+            job if job.is_document() => context.config.downloads.pdf_dir.clone(),
             _ => context.config.downloads.video_dir.clone(),
         });
     let queued_text = format!(
@@ -14073,7 +14075,9 @@ async fn handle_bilibili_selection_callback(
 fn default_run_mode(job: &JobRequest) -> JobRunMode {
     match job {
         JobRequest::Bilibili { .. } | JobRequest::Youtube { .. } => JobRunMode::StagedKeepBoth,
-        JobRequest::Pdf { .. } | JobRequest::Social { .. } => JobRunMode::Direct,
+        JobRequest::Pdf { .. } | JobRequest::WeChatHtml { .. } | JobRequest::Social { .. } => {
+            JobRunMode::Direct
+        }
     }
 }
 
@@ -15481,7 +15485,7 @@ async fn run_queued_job(
                     )
                     .await;
                 }
-                let media_root = if matches!(job, JobRequest::Pdf { .. }) {
+                let media_root = if job.is_document() {
                     config.downloads.pdf_dir.clone()
                 } else {
                     config.downloads.video_dir.clone()
@@ -15522,10 +15526,13 @@ async fn run_queued_job(
             match finalize {
                 Ok(Some(completed_record)) => {
                     final_outcome = CollectionFinalOutcome::Verified;
-                    if matches!(job, JobRequest::Pdf { .. })
-                        && updated_task.pdf_reply_bot_id.is_some()
-                    {
-                        let reply_result = pdf_reply_job::send_completed_pdf_reply(
+                    if job.is_document() && updated_task.pdf_reply_bot_id.is_some() {
+                        let reply_format = if job.is_wechat_html() {
+                            "HTML archive"
+                        } else {
+                            "PDF"
+                        };
+                        let reply_result = pdf_reply_job::send_completed_document_reply(
                             &config,
                             &updated_task,
                             &completed_record,
@@ -15534,16 +15541,18 @@ async fn run_queued_job(
                         )
                         .await;
                         match reply_result {
-                            Ok(()) => format!("{success_message}\nReplied with the saved PDF."),
+                            Ok(()) => {
+                                format!("{success_message}\nReplied with the saved {reply_format}.")
+                            }
                             Err(err) => {
                                 warn!(
                                     task_id,
                                     generation,
                                     error = %redact_sensitive_text(&format!("{err:#}")),
-                                    "completed PDF was saved but its Telegram reply could not be sent"
+                                    "completed document was saved but its Telegram reply could not be sent"
                                 );
                                 format!(
-                                    "{success_message}\nTelegram did not confirm delivery of the PDF attachment."
+                                    "{success_message}\nTelegram did not confirm delivery of the {reply_format} attachment."
                                 )
                             }
                         }

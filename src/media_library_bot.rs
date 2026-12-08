@@ -1531,7 +1531,7 @@ async fn submit_download(
             "send Instagram or X links directly in your private Telegram chat to receive the original files",
         ));
     }
-    if jobs.len() != 1 || matches!(jobs[0], JobRequest::Pdf { .. }) {
+    if jobs.len() != 1 || jobs[0].is_document() {
         return Ok(cloud_dispatch_failure("enter one video or collection link"));
     }
     let job = jobs.remove(0);

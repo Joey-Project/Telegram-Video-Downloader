@@ -1,6 +1,6 @@
 # Telegram Local Downloader Bot
 
-这是一个个人本机使用的 Telegram bot。把支持的视频链接发给 bot 后，它会保存到本机下载目录；Bilibili 使用内嵌 `bbdown-core` crate，YouTube/PDF 仍调用本机工具。对图文网页，可以使用 `/pdf URL`，也可以配置自动 PDF 域名让 bot 直接保存 PDF。
+这是一个个人本机使用的 Telegram bot。把支持的视频链接发给 bot 后，它会保存到本机下载目录。Bilibili 使用内嵌 `bbdown-core` crate，YouTube 和网页保存调用本机工具。微信公众号文章默认保存为离线 HTML。发送 `/pdf URL` 可保存为 PDF。
 
 ## 功能
 
@@ -68,7 +68,8 @@ A partial batch can be resumed with the same preview rather than starting again.
 - 普通消息中的 YouTube 链接调用 `yt-dlp`，保存到视频下载目录，并尽量写入 metadata、封面、字幕和媒体库 sidecar。
 - 普通消息会从整段文本里扫描 HTTP(S) URL；标题、说明和 URL 外层标点会被忽略。
 - 视频下载会先写入隐藏 staging 目录，成功后再移动到最终目录；如果可从 URL 识别到本地已有相同 YouTube 或 Bilibili 视频，bot 会先提供两者并存或取消，只有能唯一定位现有文件时才同时提供覆盖按钮。
-- `/pdf URL` 调用 uv 管理的 Python Playwright helper，使用系统 Chrome 打印 PDF。`pdf.auto_domains` 里的域名也会自动保存为 PDF。在配置的所有者私聊中，新提交的任务保存并校验完成后，Bot 会用原 PDF 回复提交链接的那条消息。Telegram 未确认附件送达时，完成消息会说明情况，PDF 仍保存在本机。
+- 普通 HTTPS 微信公众号文章链接会保存为单个离线 HTML。图片内嵌，支持点击查看原尺寸和横向浏览文中的滚动卡片，页首保留微信公众号原文入口。
+- `/pdf URL` 调用 uv 管理的 Python Playwright helper，使用系统 Chrome 打印 PDF，也可以用于微信公众号文章。已入队的 PDF 任务恢复时仍保存为 PDF。在配置的所有者私聊中，新提交的文档任务保存并校验完成后，Bot 会用 HTML 或 PDF 文件回复提交链接的那条消息。Telegram 未确认附件送达时，完成消息会说明情况，文件仍保存在本机。
 - 全局并发由配置控制，超出的任务会排队。
 - 外部命令会流式采集 stdout/stderr，并监控输出目录文件大小；长时间无输出且无文件增长会自动失败，避免任务一直停在 `Started`。
 - 任务开始后会发送一条状态消息，后续下载/混流进度会尽量通过 Telegram edit message 在同一条消息中刷新；视频 plan/metadata 解析完成后，同一条消息会持续显示已选媒体的预估大小、分辨率、帧率、视频/音频编码和全集条目数。上游未提供大小时会明确显示 `unknown`，混合已知与未知流时显示 `at least`，不会用码率伪造精确文件大小。
@@ -113,13 +114,13 @@ cp config.example.toml config.toml
 `config.toml` 包含本机路径和 token，已经被 `.gitignore` 忽略。示例配置使用 `~` 表示当前用户 home；程序也支持在路径开头使用 `~`、`$HOME` 或 `${HOME}`。默认下载目录是：
 
 - 视频：`~/Movies/Downloads`
-- PDF：`~/Documents/Downloads`
+- 网页文档（PDF 和离线 HTML）：`~/Documents/Downloads`（`downloads.pdf_dir`）
 
 `telegram.allowed_chat_ids` 必须配置为允许使用这个 bot 的 chat id。个人私聊通常是你的用户 chat id；群组使用群组 chat id。确实需要临时放开时，可以显式设置 `allow_all_chats = true`。
 
 云端文件管理仅支持单一用户私聊。示例配置中的 `[cloud]` 默认保持注释，未配置时继续使用现有长轮询。云端资源、私有密钥和 webhook 切换步骤见 [Cloud ingress and file management](docs/CLOUD_FILE_MANAGEMENT.md) 和 [Cloud Worker](cloud/README.md)。本地测试和构建不会切换 webhook 或重启已安装的 bot。设置和迁移说明见 [媒体库管理](docs/MEDIA_LIBRARIES.md)。
 
-`pdf.auto_domains` 默认包含 `mp.weixin.qq.com` 和 `zhihu.com`。知乎专栏文章、问题及单条回答链接可直接发给 Bot 自动保存。已有显式 `auto_domains` 配置继续使用原列表，可在列表中加入 `zhihu.com` 启用。Bilibili 视频和 YouTube 链接优先走视频流程。Bilibili `opus` 文章链接会自动保存为 PDF，并丢弃分享 query 参数。它的打印样式会隐藏页面导航、目录、分享和反馈控件，保留作者、标题、正文、图片和版权信息。
+`pdf.auto_domains` 默认包含 `mp.weixin.qq.com` 和 `zhihu.com`。微信公众号文章优先使用 HTML 归档，独立于该列表。知乎专栏文章、问题及单条回答链接可直接发给 Bot 自动保存。已有显式 `auto_domains` 配置继续使用原列表，可在列表中加入 `zhihu.com` 启用。Bilibili 视频和 YouTube 链接优先走视频流程。Bilibili `opus` 文章链接会自动保存为 PDF，并丢弃分享 query 参数。它的打印样式会隐藏页面导航、目录、分享和反馈控件，保留作者、标题、正文、图片和版权信息。
 
 在配置的唯一所有者私聊中，知乎正文捕获可复用 Mac 上 `~/.config/telegram-video-downloader/zhihu-chrome` 的专用 Chrome profile。其它任务使用匿名会话。登录完成后请退出这个 Chrome 实例，以便 Bot 使用该 profile。知乎任务按顺序捕获，等待时不占用其它下载的并发额度。登录页、限流页和没有正文的页面会报告失败。默认 PDF helper 随 Bot 构建，`tools.pdf_helper` 仍可指定自定义脚本。
 

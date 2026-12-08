@@ -1,16 +1,16 @@
 use super::*;
 
 #[tokio::test]
-async fn completed_pdf_reply_preserves_artifact_when_attachment_fails_e2e() {
+async fn completed_document_reply_preserves_artifact_when_attachment_fails_e2e() {
     use std::os::unix::fs::PermissionsExt;
 
     const PDF_BYTES: &[u8] = b"%PDF-1.7\nsynthetic PDF fixture\n";
-    let expected_sha256 = format!("{:x}", sha2::Sha256::digest(PDF_BYTES));
+    const HTML_BYTES: &[u8] = b"<!doctype html>\n<p>Synthetic WeChat archive</p>\n";
 
     for (case_index, (case, text, sender_succeeds, final_suffix)) in [
         (
             "success",
-            "/pdf https://example.test/report.pdf",
+            "/pdf https://mp.weixin.qq.com/s/article-id",
             true,
             "Replied with the saved PDF.",
         ),
@@ -26,10 +26,20 @@ async fn completed_pdf_reply_preserves_artifact_when_attachment_fails_e2e() {
             true,
             "Replied with the saved PDF.",
         ),
+        (
+            "automatic-wechat",
+            "https://mp.weixin.qq.com/s/article-id",
+            true,
+            "Replied with the saved HTML archive.",
+        ),
     ]
     .into_iter()
     .enumerate()
     {
+        let is_html = case == "automatic-wechat";
+        let bytes = if is_html { HTML_BYTES } else { PDF_BYTES };
+        let file_name = if is_html { "report.html" } else { "report.pdf" };
+        let expected_sha256 = format!("{:x}", sha2::Sha256::digest(bytes));
         let temp = tempfile::tempdir().expect("test directory");
         let root = temp.path();
         let mut config = AppConfig::for_test();
@@ -54,18 +64,24 @@ async fn completed_pdf_reply_preserves_artifact_when_attachment_fails_e2e() {
 set -eu
 output_dir=
 profile=anonymous
+format=pdf
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --output-dir) output_dir=$2; shift 2 ;;
     --use-zhihu-profile) profile=owner; shift ;;
+    *"Build a self-contained WeChat article"*) format=html; shift ;;
     *) shift ;;
   esac
 done
 test -n "$output_dir"
 mkdir -p "$output_dir"
 printf '%s\n' "$profile" > "$(dirname "$0")/profile-mode"
-printf '%s\n' '%PDF-1.7' 'synthetic PDF fixture' > "$output_dir/report.pdf"
-printf '%s\n' "$output_dir/report.pdf"
+if [ "$format" = html ]; then
+  printf '%s\n' '<!doctype html>' '<p>Synthetic WeChat archive</p>' > "$output_dir/report.html"
+else
+  printf '%s\n' '%PDF-1.7' 'synthetic PDF fixture' > "$output_dir/report.pdf"
+fi
+printf '%s\n' "$output_dir/report.$format"
 "#,
         )
         .expect("mock PDF worker should write");
@@ -73,7 +89,7 @@ printf '%s\n' "$output_dir/report.pdf"
             .expect("mock PDF worker should be executable");
         config.tools.uv = fake_uv;
 
-        let saved_pdf = config.downloads.pdf_dir.join("report.pdf");
+        let saved_document = config.downloads.pdf_dir.join(file_name);
         let sender = root.join("fake-mtproto-python");
         fs::write(
             &sender,
@@ -93,7 +109,7 @@ parent_info = file.parent.stat()
 assert request["bot_token"] == expected["bot_token"]
 assert request["chat_id"] == expected["chat_id"]
 assert request["reply_to_message_id"] == expected["reply_to_message_id"]
-assert request["file_name"] == "report.pdf"
+assert request["file_name"] == expected["file_name"]
 assert request["expected_sha256"] == expected["sha256"]
 assert hashlib.sha256(file.read_bytes()).hexdigest() == expected["sha256"]
 assert file.resolve() != Path(expected["source_path"]).resolve()
@@ -122,8 +138,9 @@ else:
                 "bot_token": config.telegram.token,
                 "chat_id": chat_id,
                 "reply_to_message_id": original_message_id,
+                "file_name": file_name,
                 "sha256": expected_sha256,
-                "source_path": saved_pdf.display().to_string(),
+                "source_path": saved_document.display().to_string(),
                 "request_log": request_log.display().to_string(),
                 "sender_succeeds": sender_succeeds,
             }))
@@ -156,15 +173,15 @@ else:
                     "text": text
                 }
             })])
-            .expect("fake Telegram should accept the PDF request");
+            .expect("fake Telegram should accept the document request");
         let updates = telegram
             .get_updates(None, 0)
             .await
-            .expect("fake Telegram should return the PDF request");
+            .expect("fake Telegram should return the document request");
         let mut offset = None;
         process_telegram_updates_with_context(&context, updates, &mut offset)
             .await
-            .expect("PDF request should enter the queue");
+            .expect("document request should enter the queue");
         assert_eq!(offset, Some(update_id + 1));
 
         let mut observed_messages = Vec::new();
@@ -185,14 +202,14 @@ else:
         .await
         .unwrap_or_else(|error| {
             panic!(
-                "{case} PDF job did not report completion: {error}; messages: {observed_messages:?}"
+                "{case} document job did not report completion: {error}; messages: {observed_messages:?}"
             )
         });
         assert!(
             final_text.ends_with(final_suffix),
-            "{case} PDF reply status was unexpected: {final_text}"
+            "{case} document reply status was unexpected: {final_text}"
         );
-        assert!(final_text.contains(&format!("Saved: {}", saved_pdf.display())));
+        assert!(final_text.contains(&format!("Saved: {}", saved_document.display())));
 
         let task_id = format!("u{update_id}-0");
         let completed = queue
@@ -200,12 +217,13 @@ else:
             .expect("completed task should load")
             .expect("completed task should remain in the queue");
         assert_eq!(completed.status, TaskStatus::Completed);
-        assert_eq!(
-            completed.job,
-            JobRequest::Pdf {
-                url: text.strip_prefix("/pdf ").unwrap_or(text).to_owned(),
-            }
-        );
+        let url = text.strip_prefix("/pdf ").unwrap_or(text).to_owned();
+        let expected_job = if is_html {
+            JobRequest::WeChatHtml { url }
+        } else {
+            JobRequest::Pdf { url }
+        };
+        assert_eq!(completed.job, expected_job);
         assert_eq!(completed.message_id, original_message_id);
         assert_eq!(completed.pdf_reply_bot_id, Some(bot_id));
         assert_eq!(
@@ -250,18 +268,18 @@ else:
         }
         assert_eq!(
             completed.saved_location.as_deref(),
-            Some(saved_pdf.to_str().unwrap())
+            Some(saved_document.to_str().unwrap())
         );
         assert_eq!(
-            fs::read(&saved_pdf).expect("local PDF should remain"),
-            PDF_BYTES
+            fs::read(&saved_document).expect("local document should remain"),
+            bytes
         );
 
-        let saved_key = saved_pdf.display().to_string();
+        let saved_key = saved_document.display().to_string();
         assert_eq!(
             completed.primary_media_hashes.get(&saved_key),
             Some(&expected_sha256),
-            "the completed queue record should retain the exact PDF digest"
+            "the completed queue record should retain the exact document digest"
         );
         let request: serde_json::Value = serde_json::from_slice(
             &fs::read(&request_log).expect("fake sender should record its verified request"),
