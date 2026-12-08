@@ -1,6 +1,6 @@
 # Telegram Local Downloader Bot
 
-这是一个个人本机使用的 Telegram bot。把支持的视频链接发给 bot 后，它会保存到本机下载目录。Bilibili 使用内嵌 `bbdown-core` crate，YouTube 和网页保存调用本机工具。微信公众号文章默认保存为离线 HTML。发送 `/pdf URL` 可保存为 PDF。
+这是一个个人本机使用的 Telegram bot。把支持的视频链接发给 bot 后，它会保存到本机下载目录。Bilibili 使用内嵌 `bbdown-core` crate，YouTube 和网页保存调用本机工具。用 `/html URL` 保存网页的离线 HTML，或用 `/pdf URL` 保存 PDF。微信公众号文章默认保存为离线 HTML。
 
 ## 功能
 
@@ -69,6 +69,7 @@ A partial batch can be resumed with the same preview rather than starting again.
 - 普通消息会从整段文本里扫描 HTTP(S) URL；标题、说明和 URL 外层标点会被忽略。
 - 视频下载会先写入隐藏 staging 目录，成功后再移动到最终目录；如果可从 URL 识别到本地已有相同 YouTube 或 Bilibili 视频，bot 会先提供两者并存或取消，只有能唯一定位现有文件时才同时提供覆盖按钮。
 - 普通 HTTPS 微信公众号文章链接会保存为单个离线 HTML。图片内嵌，支持点击查看原尺寸和横向浏览文中的滚动卡片，页首保留微信公众号原文入口。
+- `/html URL` 用本机 Chrome 和固定版本的 SingleFile 保存单页快照，将可取得的图片、样式和字体放进一个 HTML 文件。网页脚本只在抓取时执行。保存后的文件可以滚动和缩放，依赖原站脚本的交互可能失效。
 - `/pdf URL` 调用 uv 管理的 Python Playwright helper，使用系统 Chrome 打印 PDF，也可以用于微信公众号文章。已入队的 PDF 任务恢复时仍保存为 PDF。在配置的所有者私聊中，新提交的文档任务保存并校验完成后，Bot 会用 HTML 或 PDF 文件回复提交链接的那条消息。Telegram 未确认附件送达时，完成消息会说明情况，文件仍保存在本机。
 - 全局并发由配置控制，超出的任务会排队。
 - 外部命令会流式采集 stdout/stderr，并监控输出目录文件大小；长时间无输出且无文件增长会自动失败，避免任务一直停在 `Started`。
@@ -115,6 +116,8 @@ cp config.example.toml config.toml
 
 - 视频：`~/Movies/Downloads`
 - 网页文档（PDF 和离线 HTML）：`~/Documents/Downloads`（`downloads.pdf_dir`）
+
+通用 HTML 归档使用单独安装的 SingleFile CLI。按 [固定版本构建说明](vendor/single-file-cli/VENDORING.md) 构建后，将可执行文件放在 `tools.single_file` 指定的路径。默认路径是 `~/.local/lib/telegram-video-downloader/libexec/single-file-2.31.0`。
 
 `telegram.allowed_chat_ids` 必须配置为允许使用这个 bot 的 chat id。个人私聊通常是你的用户 chat id；群组使用群组 chat id。确实需要临时放开时，可以显式设置 `allow_all_chats = true`。
 

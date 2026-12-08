@@ -74,7 +74,7 @@ pub(crate) async fn send_completed_document_reply(
             && completed_task.status == TaskStatus::Completed
             && admitted_task.job.is_document()
             && completed_task.job.is_document()
-            && admitted_task.job.is_pdf() == completed_task.job.is_pdf(),
+            && admitted_task.job == completed_task.job,
         "Document reply does not match the durably completed task"
     );
     ensure!(
@@ -95,7 +95,7 @@ pub(crate) async fn send_completed_document_reply(
         .file_name()
         .and_then(|name| name.to_str())
         .context("completed document has an invalid filename")?;
-    let expected_extension = if completed_task.job.is_wechat_html() {
+    let expected_extension = if completed_task.job.is_html_document() {
         ".html"
     } else {
         ".pdf"

@@ -69,6 +69,7 @@ use crate::safe_fs::{
 const NFO_ATTACHMENT_DECLARATION_LIMIT: usize = 128;
 const DEFAULT_PDF_HELPER_PATH: &str = "scripts/pdf_helper.py";
 const EMBEDDED_PDF_HELPER_SOURCE: &str = include_str!("../scripts/pdf_helper.py");
+const EMBEDDED_HTML_ARCHIVE_SOURCE: &str = include_str!("../scripts/html_archive.py");
 const EMBEDDED_WECHAT_ARCHIVE_SOURCE: &str = include_str!("../scripts/wechat_archive.py");
 
 static VIDEO_OUTPUT_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -1862,6 +1863,7 @@ pub async fn run_job(
         JobRequest::Pdf { .. } => {
             run_simple_job(config, command_spec(config, job)?, progress).await
         }
+        JobRequest::Html { url } => run_html_archive_job(config, url, progress).await,
         JobRequest::WeChatHtml { url } => run_wechat_html_job(config, url, progress).await,
         JobRequest::Social { .. } => {
             bail!("Social media downloads require a saved Telegram reply target")
@@ -5881,6 +5883,22 @@ async fn inspect_job_plan_inner(
                 ..PlanValidationSnapshot::default()
             })
         }
+        JobRequest::Html { url } => {
+            let (safe_job, _) = sanitize_job_for_storage(job.clone());
+            let JobRequest::Html { url: safe_url } = safe_job else {
+                unreachable!("HTML archive job sanitization preserves the job type")
+            };
+            Ok(PlanValidationSnapshot {
+                stable_media_ids: vec![format!("html:{safe_url}")],
+                title: Some(
+                    url::Url::parse(url)
+                        .ok()
+                        .and_then(|url| url.host_str().map(str::to_string))
+                        .unwrap_or_else(|| "Webpage".to_string()),
+                ),
+                ..PlanValidationSnapshot::default()
+            })
+        }
         JobRequest::Youtube { url } => {
             send_progress(
                 progress.as_ref(),
@@ -8696,7 +8714,35 @@ async fn run_wechat_html_job(
     url: &str,
     progress: Option<JobProgressSender>,
 ) -> Result<JobReport> {
-    let spec = wechat_archive_command_spec(config, url);
+    run_html_document_job(
+        config,
+        wechat_archive_command_spec(config, url),
+        "WeChat HTML",
+        progress,
+    )
+    .await
+}
+
+async fn run_html_archive_job(
+    config: &AppConfig,
+    url: &str,
+    progress: Option<JobProgressSender>,
+) -> Result<JobReport> {
+    run_html_document_job(
+        config,
+        html_archive_command_spec(config, url),
+        "HTML archive",
+        progress,
+    )
+    .await
+}
+
+async fn run_html_document_job(
+    config: &AppConfig,
+    spec: CommandSpec,
+    output_label: &str,
+    progress: Option<JobProgressSender>,
+) -> Result<JobReport> {
     let output = run_command(config, &spec, progress).await?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -8711,7 +8757,7 @@ async fn run_wechat_html_job(
 
     let output_lines = stdout.lines().collect::<Vec<_>>();
     if output_lines.len() != 1 || output_lines[0].is_empty() {
-        bail!("WeChat HTML helper must print exactly one output path");
+        bail!("{output_label} helper must print exactly one output path");
     }
     let saved_location = output_lines[0].to_string();
     let output_path = PathBuf::from(&saved_location);
@@ -8721,25 +8767,25 @@ async fn run_wechat_html_job(
             .and_then(|extension| extension.to_str())
             .is_some_and(|extension| extension.eq_ignore_ascii_case("html"))
     {
-        bail!("WeChat HTML helper returned an invalid output path");
+        bail!("{output_label} helper returned an invalid output path");
     }
 
     let root = RootedFs::new(&config.downloads.pdf_dir)?;
-    let relative_path = path_bound_under_root(&root, &output_path)?;
+    let relative_path = path_bound_under_root(&root, &output_path, output_label)?;
     let entry = root.bind_entry(&relative_path, false)?;
     let file = root
         .open_bound_file(&relative_path)?
-        .context("WeChat HTML helper output is missing")?;
+        .with_context(|| format!("{output_label} helper output is missing"))?;
     let identity = file.identity();
     if !identity.is_file()
         || file.byte_len()? == 0
         || root.bound_entry_identity(&entry)? != Some(identity)
     {
-        bail!("WeChat HTML helper output is empty or changed while opening");
+        bail!("{output_label} helper output is empty or changed while opening");
     }
     root.validate_configured_root()?;
     if root.bound_entry_identity(&entry)? != Some(identity) {
-        bail!("WeChat HTML helper output changed after verification");
+        bail!("{output_label} helper output changed after verification");
     }
 
     Ok(JobReport {
@@ -8750,7 +8796,7 @@ async fn run_wechat_html_job(
     })
 }
 
-fn path_bound_under_root(root: &RootedFs, path: &Path) -> Result<PathBuf> {
+fn path_bound_under_root(root: &RootedFs, path: &Path, output_label: &str) -> Result<PathBuf> {
     let logical_root =
         crate::media_libraries::normalize_trusted_macos_alias(root.logical_root_path())?;
     let canonical_root = crate::media_libraries::normalize_trusted_macos_alias(root.root_path())?;
@@ -8758,12 +8804,14 @@ fn path_bound_under_root(root: &RootedFs, path: &Path) -> Result<PathBuf> {
     let relative = normalized_path
         .strip_prefix(&logical_root)
         .or_else(|_| normalized_path.strip_prefix(&canonical_root))
-        .map_err(|_| anyhow!("WeChat HTML output is outside the configured document directory"))?;
+        .map_err(|_| {
+            anyhow!("{output_label} output is outside the configured document directory")
+        })?;
     if relative
         .components()
         .any(|component| !matches!(component, std::path::Component::Normal(_)))
     {
-        bail!("WeChat HTML output path is not beneath the configured document directory");
+        bail!("{output_label} output path is not beneath the configured document directory");
     }
     Ok(root.logical_root_path().join(relative))
 }
@@ -15215,6 +15263,7 @@ async fn run_staged_video_job(
         JobRequest::Pdf { .. } => {
             run_simple_job(config, command_spec(config, job)?, progress.clone()).await
         }
+        JobRequest::Html { url } => run_html_archive_job(config, url, progress.clone()).await,
         JobRequest::WeChatHtml { url } => run_wechat_html_job(config, url, progress.clone()).await,
         JobRequest::Social { .. } => {
             bail!("Social media downloads require a saved Telegram reply target")
@@ -16011,6 +16060,7 @@ pub fn command_spec(config: &AppConfig, job: &JobRequest) -> Result<CommandSpec>
             &SubtitlePlan::none(),
         )),
         JobRequest::Pdf { url } => Ok(pdf_command_spec(config, url, false)),
+        JobRequest::Html { url } => Ok(html_archive_command_spec(config, url)),
         JobRequest::WeChatHtml { url } => Ok(wechat_archive_command_spec(config, url)),
         JobRequest::Social { .. } => {
             bail!("Social media downloads use a provider-specific original-media worker")
@@ -16028,7 +16078,10 @@ fn fallback_video_identity(job: &JobRequest) -> Option<VideoIdentity> {
             provider: VideoProvider::Youtube,
             id: "unknown".to_string(),
         }),
-        JobRequest::Pdf { .. } | JobRequest::WeChatHtml { .. } | JobRequest::Social { .. } => None,
+        JobRequest::Pdf { .. }
+        | JobRequest::Html { .. }
+        | JobRequest::WeChatHtml { .. }
+        | JobRequest::Social { .. } => None,
     })
 }
 
@@ -16499,6 +16552,34 @@ pub fn wechat_archive_command_spec(config: &AppConfig, url: &str) -> CommandSpec
             config.downloads.pdf_dir.display().to_string(),
             "--chrome".to_string(),
             config.tools.chrome.display().to_string(),
+        ],
+        cwd: config.resolve_project_path(Path::new(".")),
+        activity_dir: Some(config.downloads.pdf_dir.clone()),
+        cleanup_paths: Vec::new(),
+        inherited_fd_base: None,
+    }
+}
+
+pub fn html_archive_command_spec(config: &AppConfig, url: &str) -> CommandSpec {
+    CommandSpec {
+        program: config.tools.uv.clone(),
+        args: vec![
+            "run".to_string(),
+            "python".to_string(),
+            "-I".to_string(),
+            "-c".to_string(),
+            EMBEDDED_HTML_ARCHIVE_SOURCE.to_string(),
+            "--url".to_string(),
+            url.to_string(),
+            "--output-dir".to_string(),
+            config.downloads.pdf_dir.display().to_string(),
+            "--chrome".to_string(),
+            config.tools.chrome.display().to_string(),
+            "--single-file".to_string(),
+            config
+                .resolve_project_path(&config.tools.single_file)
+                .display()
+                .to_string(),
         ],
         cwd: config.resolve_project_path(Path::new(".")),
         activity_dir: Some(config.downloads.pdf_dir.clone()),
@@ -21273,7 +21354,10 @@ fn video_identity(job: &JobRequest) -> Option<VideoIdentity> {
             provider: VideoProvider::Youtube,
             id,
         }),
-        JobRequest::Pdf { .. } | JobRequest::WeChatHtml { .. } | JobRequest::Social { .. } => None,
+        JobRequest::Pdf { .. }
+        | JobRequest::Html { .. }
+        | JobRequest::WeChatHtml { .. }
+        | JobRequest::Social { .. } => None,
     }
 }
 
@@ -43908,6 +43992,41 @@ mv video.original video.m4s || exit 46
                 config.downloads.pdf_dir.to_str().unwrap(),
                 "--chrome",
                 config.tools.chrome.to_str().unwrap(),
+            ]
+        );
+        assert_eq!(spec.cwd, config.resolve_project_path(Path::new(".")));
+        assert_eq!(spec.activity_dir, Some(config.downloads.pdf_dir));
+    }
+
+    #[test]
+    fn builds_html_archive_command_with_embedded_helper_and_absolute_cli_path() {
+        let mut config = test_config();
+        config.tools.single_file = PathBuf::from("tools/single-file");
+        let spec = command_spec(
+            &config,
+            &JobRequest::Html {
+                url: "https://example.com/article".to_string(),
+            },
+        )
+        .expect("HTML archive command should build");
+
+        assert_eq!(spec.program, config.tools.uv.clone());
+        assert_eq!(spec.args[..4], ["run", "python", "-I", "-c"]);
+        assert_eq!(spec.args[4], EMBEDDED_HTML_ARCHIVE_SOURCE);
+        assert_eq!(
+            spec.args[5..],
+            [
+                "--url",
+                "https://example.com/article",
+                "--output-dir",
+                config.downloads.pdf_dir.to_str().unwrap(),
+                "--chrome",
+                config.tools.chrome.to_str().unwrap(),
+                "--single-file",
+                config
+                    .resolve_project_path(Path::new("tools/single-file"))
+                    .to_str()
+                    .unwrap(),
             ]
         );
         assert_eq!(spec.cwd, config.resolve_project_path(Path::new(".")));

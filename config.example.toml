@@ -17,6 +17,8 @@ gallery_dl = "gallery-dl" # Used for Instagram posts, stories and profile photos
 uv = "uv"
 pdf_helper = "scripts/pdf_helper.py"
 chrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+# Build the pinned standalone CLI from vendor/single-file-cli before using /html.
+single_file = "~/.local/lib/telegram-video-downloader/libexec/single-file-2.31.0"
 ffmpeg = "ffmpeg"
 
 [pdf]
