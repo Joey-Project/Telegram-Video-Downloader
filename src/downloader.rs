@@ -21639,7 +21639,7 @@ fn provider_from_url(raw_url: &str) -> Option<VideoProvider> {
     let host = url.host_str()?.to_ascii_lowercase();
     if domain_or_subdomain(&host, "bilibili.com")
         || domain_or_subdomain(&host, "bilibili.tv")
-        || host == "b23.tv"
+        || crate::router::is_bilibili_short_link_url(&url)
     {
         Some(VideoProvider::Bilibili)
     } else if domain_or_subdomain(&host, "youtube.com")

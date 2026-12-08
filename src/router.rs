@@ -285,7 +285,7 @@ fn classify_video_url(raw_url: &str) -> Option<JobRequest> {
     let url = Url::parse(raw_url).ok()?;
     let host = url.host_str()?.to_ascii_lowercase();
 
-    if is_b23_short_link_url(raw_url)
+    if is_bilibili_short_link_url(&url)
         || is_bilibili_video_url(&host, &url)
         || is_bilibili_ugc_collection_url(raw_url)
     {
@@ -376,13 +376,13 @@ fn is_bilibili_intl_video_url(url: &Url) -> bool {
 pub(crate) fn bilibili_selection_from_url(raw_url: &str) -> Option<BilibiliSelection> {
     let url = Url::parse(raw_url).ok()?;
     let host = url.host_str()?.to_ascii_lowercase();
-    let is_b23_short_link = is_b23_short_link_url(raw_url);
-    if !is_b23_short_link
+    let is_short_link = is_bilibili_short_link_url(&url);
+    if !is_short_link
         && (!domain_or_subdomain(&host, "bilibili.com") || !is_bilibili_standard_video_url(&url))
     {
         return None;
     }
-    if !is_b23_short_link && has_positive_episode_id(&url) {
+    if !is_short_link && has_positive_episode_id(&url) {
         return None;
     }
 
@@ -393,15 +393,15 @@ pub(crate) fn bilibili_selection_from_url(raw_url: &str) -> Option<BilibiliSelec
         .map(BilibiliSelection::Page)
 }
 
-pub(crate) fn is_b23_short_link_url(raw_url: &str) -> bool {
-    Url::parse(raw_url).ok().is_some_and(|url| {
-        matches!(url.scheme(), "http" | "https")
-            && url
-                .host_str()
-                .is_some_and(|host| host.eq_ignore_ascii_case("b23.tv"))
-            && url.username().is_empty()
-            && url.password().is_none()
-    })
+pub(crate) fn is_bilibili_short_link(raw_url: &str) -> bool {
+    Url::parse(raw_url).is_ok_and(|url| is_bilibili_short_link_url(&url))
+}
+
+pub(crate) fn is_bilibili_short_link_url(url: &Url) -> bool {
+    matches!(url.scheme(), "http" | "https")
+        && matches!(url.host_str(), Some("b23.tv" | "bili2233.cn"))
+        && url.username().is_empty()
+        && url.password().is_none()
 }
 
 fn has_positive_episode_id(url: &Url) -> bool {
@@ -816,7 +816,31 @@ mod tests {
         assert!(!bilibili_url_ep_id_selects_episode(
             "https://b23.tv/abc?ep_id=456"
         ));
-        assert!(!is_b23_short_link_url("https://user:pass@b23.tv/abc"));
+        assert!(!is_bilibili_short_link("https://user:pass@b23.tv/abc"));
+    }
+
+    #[test]
+    fn routes_bilibili_alternate_short_domain_with_page_selection() {
+        let link = "https://bili2233.cn/abc?p=3";
+        assert_eq!(
+            route_message(link, &auto_pdf_domains()),
+            RouteResult::Jobs(vec![JobRequest::Bilibili {
+                url: link.to_string(),
+                selection: Some(BilibiliSelection::Page(3)),
+            }])
+        );
+
+        for link in [
+            "https://bili2233.cn.example.com/abc",
+            "https://sub.bili2233.cn/abc",
+            "https://user:pass@bili2233.cn/abc",
+            "https://bili2233.cn@example.com/abc",
+        ] {
+            assert_eq!(
+                route_message(link, &auto_pdf_domains()),
+                RouteResult::UnsupportedLinks
+            );
+        }
     }
 
     #[test]

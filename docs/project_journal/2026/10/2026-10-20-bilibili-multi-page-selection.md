@@ -32,6 +32,11 @@ superseded_by:
 - The same missing-entry selection continues to support season entries. Unsupported media-only modes do not offer skip.
 - Follow-up branch and PR/merge/deployment evidence will be recorded after the exact PR head passes review and CI.
 
+## Bilibili Share Domain
+
+- Recognize `bili2233.cn` alongside `b23.tv` for pasted download links. Both use the same redirect allowlist and retain explicit page selections.
+- Verified that a live `bili2233.cn` share URL redirects to an official `/bangumi/play/ep…` URL with matching Bilibili episode metadata.
+
 ## Evidence
 - `cargo fmt --check` passed.
 - `cargo test builds_bilibili_selection_keyboard_and_applies_selection` passed.

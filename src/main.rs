@@ -153,7 +153,7 @@ use crate::redaction::redact_sensitive_text;
 use crate::router::{
     BilibiliAuthCommand, BilibiliAuthLoginMode, BilibiliSelection, JobRequest, RouteResult,
     bilibili_bvid_from_url, bilibili_selection_from_url, bilibili_url_ep_id_selects_episode,
-    is_b23_short_link_url, is_bilibili_ugc_collection_url, route_message,
+    is_bilibili_short_link, is_bilibili_ugc_collection_url, route_message,
 };
 use crate::telegram::{
     BotCommand, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, TelegramClient, Update,
@@ -12156,7 +12156,7 @@ fn queue_or_prompt_job(
     tokio::spawn(async move {
         let needs_short_link_normalization = matches!(
             &job,
-            JobRequest::Bilibili { url, .. } if is_b23_short_link_url(url)
+            JobRequest::Bilibili { url, .. } if is_bilibili_short_link(url)
         );
         let suppress_extra_file_provider_notice =
             should_suppress_extra_setup_file_provider_notice(&job);
@@ -12665,11 +12665,11 @@ async fn normalize_bilibili_short_link_job(
     let JobRequest::Bilibili { url, selection } = job else {
         return Ok(job);
     };
-    if !is_b23_short_link_url(&url) {
+    if !is_bilibili_short_link(&url) {
         return Ok(JobRequest::Bilibili { url, selection });
     }
 
-    let resolved_url = bilibili_core::resolve_b23_short_link(config, &url)
+    let resolved_url = bilibili_core::resolve_bilibili_short_link(config, &url)
         .await
         .context("failed to normalize Bilibili short link")?;
     Ok(apply_bilibili_short_link_resolution(
@@ -13071,7 +13071,7 @@ fn should_suppress_extra_setup_file_provider_notice(job: &JobRequest) -> bool {
     is_bilibili_ugc_collection_job(job)
         || matches!(
             job,
-            JobRequest::Bilibili { url, .. } if is_b23_short_link_url(url)
+            JobRequest::Bilibili { url, .. } if is_bilibili_short_link(url)
         )
 }
 

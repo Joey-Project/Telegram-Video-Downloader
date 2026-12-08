@@ -13,13 +13,13 @@ use bbdown_core::{
 };
 
 use crate::config::AppConfig;
-use crate::router::{BilibiliSelection, bilibili_bvid_from_url};
+use crate::router::{BilibiliSelection, bilibili_bvid_from_url, is_bilibili_short_link_url};
 use reqwest::redirect::Policy;
 use url::Url;
 
 const DEFAULT_REQUEST_TIMEOUT_SECONDS: u64 = 30;
 const BILIBILI_BROWSER_USER_AGENT: &str = "Mozilla/5.0";
-const B23_SHORT_LINK_MAX_REDIRECTS: usize = 5;
+const BILIBILI_SHORT_LINK_MAX_REDIRECTS: usize = 5;
 const DEFAULT_ACCESS_KEY_AUTH_BASE: &str = "https://www.biliplus.com";
 const DEFAULT_ACCESS_KEY_CALLBACK_ORIGIN: &str = "https://www.bilibili.com";
 const BALH_LOGIN_CREDENTIALS_PREFIX: &str = "balh-login-credentials:";
@@ -118,11 +118,11 @@ pub fn anonymous_client(config: &AppConfig) -> Result<BiliClient> {
     )?))
 }
 
-pub async fn resolve_b23_short_link(config: &AppConfig, raw_url: &str) -> Result<String> {
+pub async fn resolve_bilibili_short_link(config: &AppConfig, raw_url: &str) -> Result<String> {
     let mut current = Url::parse(raw_url).context("invalid Bilibili short link URL")?;
     ensure!(
-        is_b23_short_link_url(&current),
-        "Bilibili short link must be an anonymous http(s) b23.tv URL"
+        is_bilibili_short_link_url(&current),
+        "Bilibili short link must be an anonymous HTTP(S) b23.tv or bili2233.cn URL"
     );
 
     let client = reqwest::Client::builder()
@@ -132,17 +132,17 @@ pub async fn resolve_b23_short_link(config: &AppConfig, raw_url: &str) -> Result
         .build()
         .context("failed to construct Bilibili short-link client")?;
 
-    for redirect_count in 0..=B23_SHORT_LINK_MAX_REDIRECTS {
+    for redirect_count in 0..=BILIBILI_SHORT_LINK_MAX_REDIRECTS {
         let response = client
             .get(current.clone())
             .send()
             .await
             .map_err(|_| anyhow::anyhow!("Bilibili short-link request failed"))?;
-        if let Some(target) = terminal_b23_short_link_target(&current, response.status())? {
+        if let Some(target) = terminal_bilibili_short_link_target(&current, response.status())? {
             return Ok(target);
         }
         ensure!(
-            redirect_count < B23_SHORT_LINK_MAX_REDIRECTS,
+            redirect_count < BILIBILI_SHORT_LINK_MAX_REDIRECTS,
             "Bilibili short link exceeded redirect limit"
         );
         let location = response
@@ -154,7 +154,7 @@ pub async fn resolve_b23_short_link(config: &AppConfig, raw_url: &str) -> Result
             .join(location)
             .context("Bilibili short link redirect location was invalid")?;
         ensure!(
-            is_allowed_b23_redirect_hop(&next),
+            is_allowed_bilibili_short_link_hop(&next),
             "Bilibili short link redirected to an unsupported host"
         );
         current = next;
@@ -306,7 +306,7 @@ pub fn ugc_collection_url(reference: &UgcCollectionReference) -> String {
     )
 }
 
-fn terminal_b23_short_link_target(
+fn terminal_bilibili_short_link_target(
     current: &Url,
     status: reqwest::StatusCode,
 ) -> Result<Option<String>> {
@@ -317,15 +317,6 @@ fn terminal_b23_short_link_target(
         return Ok(Some(current.to_string()));
     }
     bail!("Bilibili short link returned status {status}")
-}
-
-fn is_b23_short_link_url(url: &Url) -> bool {
-    matches!(url.scheme(), "http" | "https")
-        && url
-            .host_str()
-            .is_some_and(|host| host.eq_ignore_ascii_case("b23.tv"))
-        && url.username().is_empty()
-        && url.password().is_none()
 }
 
 fn is_bilibili_short_link_target(url: &Url) -> bool {
@@ -341,8 +332,8 @@ fn is_bilibili_short_link_target(url: &Url) -> bool {
         })
 }
 
-fn is_allowed_b23_redirect_hop(url: &Url) -> bool {
-    is_b23_short_link_url(url) || is_bilibili_short_link_target(url)
+fn is_allowed_bilibili_short_link_hop(url: &Url) -> bool {
+    is_bilibili_short_link_url(url) || is_bilibili_short_link_target(url)
 }
 
 pub async fn credential_health(config: &AppConfig) -> Result<CredentialHealthReport> {
@@ -1602,40 +1593,45 @@ mod tests {
     }
 
     #[test]
-    fn restricts_b23_short_link_redirect_hops() {
+    fn restricts_bilibili_short_link_redirect_hops() {
         let b23 = Url::parse("https://b23.tv/abc").unwrap();
+        let bili2233 = Url::parse("https://bili2233.cn/abc").unwrap();
         let b23_with_userinfo = Url::parse("https://user:pass@b23.tv/abc").unwrap();
         let bilibili = Url::parse("https://www.bilibili.com/video/BV123?p=2").unwrap();
         let bilibili_intl = Url::parse("https://www.bilibili.tv/en/play/123/456").unwrap();
         let unexpected = Url::parse("https://example.test/redirect").unwrap();
 
-        assert!(is_b23_short_link_url(&b23));
-        assert!(!is_b23_short_link_url(&b23_with_userinfo));
-        assert!(is_allowed_b23_redirect_hop(&b23));
-        assert!(is_allowed_b23_redirect_hop(&bilibili));
-        assert!(is_allowed_b23_redirect_hop(&bilibili_intl));
-        assert!(!is_allowed_b23_redirect_hop(&unexpected));
+        assert!(is_bilibili_short_link_url(&b23));
+        assert!(is_bilibili_short_link_url(&bili2233));
+        assert!(!is_bilibili_short_link_url(&b23_with_userinfo));
+        assert!(is_allowed_bilibili_short_link_hop(&b23));
+        assert!(is_allowed_bilibili_short_link_hop(&bili2233));
+        assert!(is_allowed_bilibili_short_link_hop(&bilibili));
+        assert!(is_allowed_bilibili_short_link_hop(&bilibili_intl));
+        assert!(!is_allowed_bilibili_short_link_hop(&unexpected));
     }
 
     #[test]
     fn preserves_bilibili_short_link_target_after_terminal_page_errors() {
         let target = Url::parse("https://www.bilibili.com/video/BV123?p=2").unwrap();
         assert_eq!(
-            terminal_b23_short_link_target(&target, reqwest::StatusCode::FORBIDDEN).unwrap(),
+            terminal_bilibili_short_link_target(&target, reqwest::StatusCode::FORBIDDEN).unwrap(),
             Some(target.to_string())
         );
         assert_eq!(
-            terminal_b23_short_link_target(&target, reqwest::StatusCode::PRECONDITION_FAILED,)
+            terminal_bilibili_short_link_target(&target, reqwest::StatusCode::PRECONDITION_FAILED,)
                 .unwrap(),
             Some(target.to_string())
         );
         assert_eq!(
-            terminal_b23_short_link_target(&target, reqwest::StatusCode::FOUND).unwrap(),
+            terminal_bilibili_short_link_target(&target, reqwest::StatusCode::FOUND).unwrap(),
             None
         );
 
-        let b23 = Url::parse("https://b23.tv/abc").unwrap();
-        assert!(terminal_b23_short_link_target(&b23, reqwest::StatusCode::OK).is_err());
+        for link in ["https://b23.tv/abc", "https://bili2233.cn/abc"] {
+            let url = Url::parse(link).unwrap();
+            assert!(terminal_bilibili_short_link_target(&url, reqwest::StatusCode::OK).is_err());
+        }
     }
 
     #[test]
