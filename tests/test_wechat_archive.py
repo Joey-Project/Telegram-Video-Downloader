@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import tempfile
 import unittest
 from html.parser import HTMLParser
@@ -119,6 +120,43 @@ class WechatArchiveTests(unittest.TestCase):
 
         self.assertEqual(data, b"abcdef")
         self.assertEqual(stderr.flush.call_count, 2)
+
+    @unittest.skipUnless(
+        os.environ.get("WECHAT_ARCHIVE_TEST_CHROME"),
+        "Set WECHAT_ARCHIVE_TEST_CHROME to run the offline Chromium regression.",
+    )
+    def test_merged_table_cells_survive_offline_reconstruction(self) -> None:
+        source = """
+        <h1 id="activity-name">Merged cells</h1>
+        <div id="js_content">
+        <table>
+          <thead>
+            <tr><th rowspan="2">Category</th><th colspan="2">Value</th></tr>
+            <tr><th>Min</th><th>Max</th></tr>
+          </thead>
+          <tbody>
+            <tr><td rowspan="0">A</td><td>0</td><td>10</td></tr>
+            <tr><td colspan="2">No additional limit</td></tr>
+          </tbody>
+          <tfoot><tr><td colspan="3">End</td></tr></tfoot>
+        </table>
+        </div>
+        """
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            mock.patch.object(wechat_archive, "fetch_page", return_value=source),
+        ):
+            path = wechat_archive.render_archive(
+                self.source_url,
+                Path(directory),
+                Path(os.environ["WECHAT_ARCHIVE_TEST_CHROME"]),
+            )
+            archived = path.read_text()
+
+        self.assertIn('<th rowspan="2">Category</th><th colspan="2">Value</th>', archived)
+        self.assertIn('<td rowspan="0">A</td>', archived)
+        self.assertIn('<td colspan="2">No additional limit</td>', archived)
+        self.assertIn('<tfoot><tr><td colspan="3">End</td></tr></tfoot>', archived)
 
     def test_archive_uses_a_new_filename_and_preserves_existing_bytes(self) -> None:
         with (

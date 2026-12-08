@@ -294,7 +294,8 @@ async ({markup, url, images}) => {
     "a", "abbr", "b", "blockquote", "br", "caption", "cite", "code", "dd", "del",
     "div", "dl", "dt", "em", "figcaption", "figure", "h2", "h3", "h4", "h5",
     "hr", "i", "li", "mark", "ol", "p", "pre", "q", "s", "section", "small",
-    "span", "strong", "sub", "sup", "table", "tbody", "td", "th", "thead", "tr", "u", "ul",
+    "span", "strong", "sub", "sup", "table", "tbody", "td", "tfoot", "th", "thead",
+    "tr", "u", "ul",
   ]);
   const skip = new Set([
     "audio", "button", "dialog", "embed", "iframe", "input", "link", "noscript",
@@ -369,6 +370,10 @@ async ({markup, url, images}) => {
       }
       const element = document.createElement(tag);
       if (child.classList.contains("wx-quote-card")) element.className = "quote-card";
+      if (tag === "td" || tag === "th") {
+        if (child.hasAttribute("colspan")) element.colSpan = child.colSpan;
+        if (child.hasAttribute("rowspan")) element.rowSpan = child.rowSpan;
+      }
       if (tag === "a") {
         try {
           const href = child.getAttribute("href");
