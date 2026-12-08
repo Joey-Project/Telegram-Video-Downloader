@@ -538,7 +538,8 @@ impl TaskRecord {
             JobRequest::Bilibili { url, .. }
             | JobRequest::Youtube { url }
             | JobRequest::Social { url }
-            | JobRequest::Pdf { url } => url.clone(),
+            | JobRequest::Pdf { url }
+            | JobRequest::WeChatHtml { url } => url.clone(),
         };
         let now = unix_time();
         Self {
@@ -1046,7 +1047,7 @@ impl QueueManager {
         let Some((store, record, _)) = self.find_record_entry_unlocked(task_id)? else {
             return Ok(None);
         };
-        if matches!(record.job, JobRequest::Pdf { .. }) {
+        if record.job.is_document() {
             return Ok(None);
         }
         if let Some(destination) = record.destination {
@@ -1079,7 +1080,7 @@ impl QueueManager {
             self.ensure_task_config_lookup_complete_unlocked(task_id)?;
             return Ok(None);
         };
-        if matches!(record.job, JobRequest::Pdf { .. }) {
+        if record.job.is_document() {
             self.validate_pdf_task_config_root_unlocked()?;
             return Ok(Some(base.clone()));
         }
@@ -2104,7 +2105,7 @@ impl QueueManager {
         let legacy_root_matches = same_trusted_root_path(&store.root_path, &library.root)?;
         if store.list_records()?.iter().any(|record| {
             !record.status.is_history()
-                && !matches!(&record.job, JobRequest::Pdf { .. })
+                && !record.job.is_document()
                 && record.destination.as_ref().map_or_else(
                     || legacy_root_matches,
                     |destination| destination.library_id == library_id,
@@ -2157,7 +2158,7 @@ impl QueueManager {
         let legacy_root_matches = same_trusted_root_path(&store.root_path, &library.root)?;
         if store.list_records()?.iter().any(|record| {
             !record.status.is_history()
-                && !matches!(&record.job, JobRequest::Pdf { .. })
+                && !record.job.is_document()
                 && record.destination.as_ref().map_or_else(
                     || legacy_root_matches,
                     |destination| destination.library_id == library_id,
@@ -2211,7 +2212,7 @@ impl QueueManager {
                     destination.library_id == source_library_id
                 } else {
                     store.root_path == library.root
-                        && !matches!(&record.job, JobRequest::Pdf { .. })
+                        && !record.job.is_document()
                 }
         }) {
             if snapshots.len() >= limit {
@@ -2291,7 +2292,9 @@ impl QueueManager {
             if record.status.is_history()
                 || matches!(
                     &record.job,
-                    JobRequest::Pdf { .. } | JobRequest::Social { .. }
+                    JobRequest::Pdf { .. }
+                        | JobRequest::WeChatHtml { .. }
+                        | JobRequest::Social { .. }
                 )
             {
                 continue;
@@ -2502,7 +2505,7 @@ impl QueueManager {
         if record.generation != expected_generation || record.revision != expected_revision {
             bail!("task {task_id} changed after the migration preview");
         }
-        if matches!(record.job, JobRequest::Pdf { .. })
+        if record.job.is_document()
             || matches!(record.status, TaskStatus::Completed | TaskStatus::Cancelled)
         {
             bail!("task {task_id} is not eligible for video library migration");
@@ -2969,7 +2972,7 @@ impl QueueManager {
         expected_binding: &str,
     ) -> Result<bool> {
         validate_library_root_binding_token(expected_binding)?;
-        if matches!(task.job, JobRequest::Pdf { .. })
+        if task.job.is_document()
             || task
                 .destination
                 .as_ref()
@@ -2989,7 +2992,7 @@ impl QueueManager {
             snapshot.sanitize_errors();
         }
         let _guard = self.operation_lock.lock().map_err(poisoned_lock)?;
-        let video_library = if !matches!(task.job, JobRequest::Pdf { .. }) {
+        let video_library = if !task.job.is_document() {
             let libraries = self.media_libraries.lock().map_err(poisoned_lock)?;
             if task.destination.is_none() {
                 task.destination = Some(libraries.default_destination()?);
@@ -4979,7 +4982,7 @@ impl QueueManager {
     }
 
     fn store_for_task(&self, task: &TaskRecord) -> Result<DownloadStore> {
-        if matches!(task.job, JobRequest::Pdf { .. }) {
+        if task.job.is_document() {
             return Ok(self.pdf.clone());
         }
         let destination = task
@@ -8252,6 +8255,10 @@ pub fn sanitize_job_for_storage(job: JobRequest) -> (JobRequest, bool) {
             let (url, changed) = sanitize_url(&url);
             (JobRequest::Pdf { url }, changed)
         }
+        JobRequest::WeChatHtml { url } => {
+            let (url, changed) = sanitize_url(&url);
+            (JobRequest::WeChatHtml { url }, changed)
+        }
     }
 }
 
@@ -8341,7 +8348,8 @@ fn job_url(job: &JobRequest) -> &str {
         JobRequest::Bilibili { url, .. }
         | JobRequest::Youtube { url }
         | JobRequest::Social { url }
-        | JobRequest::Pdf { url } => url,
+        | JobRequest::Pdf { url }
+        | JobRequest::WeChatHtml { url } => url,
     }
 }
 
@@ -13539,6 +13547,31 @@ mod tests {
         let restored: TaskRecord = serde_json::from_value(json).expect("task should deserialize");
         assert_eq!(restored.pdf_reply_bot_id, Some(123_456));
         assert_eq!(restored.social_bot_id, None);
+    }
+
+    #[test]
+    fn persisted_legacy_pdf_job_json_keeps_its_pdf_variant() {
+        let legacy_job = serde_json::json!({
+            "provider": "pdf",
+            "url": "https://mp.weixin.qq.com/s?__biz=abc&mid=1&idx=1#rd"
+        });
+        let legacy_pdf: JobRequest =
+            serde_json::from_value(legacy_job.clone()).expect("legacy PDF job should deserialize");
+        assert_eq!(
+            legacy_pdf,
+            JobRequest::Pdf {
+                url: "https://mp.weixin.qq.com/s?__biz=abc&mid=1&idx=1#rd".to_string(),
+            }
+        );
+
+        let task = test_task("legacy-pdf-provider", legacy_pdf);
+        let mut record_json = serde_json::to_value(task).expect("task should serialize");
+        record_json["job"] = legacy_job;
+        let restored: TaskRecord =
+            serde_json::from_value(record_json).expect("legacy PDF task should deserialize");
+        assert!(matches!(restored.job, JobRequest::Pdf { .. }));
+        assert!(restored.job.is_document());
+        assert!(restored.job.is_pdf());
     }
 
     #[test]
