@@ -10,11 +10,12 @@ The CLI sources and assets are copied from that exact commit. The copy excludes 
 
 ## Local security patches
 
-Three small changes are applied to the pinned source:
+Four small changes are applied to the pinned source:
 
 - `lib/chromium.js` escapes Windows switch values in one pass, preserving quoting for embedded quotes and trailing backslashes without the upstream backtracking regex.
 - `single-file-cli-api.js` strips URL fragments with `indexOf` and `slice` instead of the upstream lazy regex.
 - `lib/cdp-client-util.js` rejects non-HTTP(S) URLs before proxied fetch handling can reach the local-file compatibility path. Unproxied fetch behavior remains as upstream.
+- `lib/cdp-client.js` matches document responses using fragment-free URL comparisons while retaining the original URLs for redirects and navigation.
 
 These patches are part of the corresponding source for the locally built executable; all other retained upstream files remain from the pinned commit.
 

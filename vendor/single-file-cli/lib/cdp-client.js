@@ -455,6 +455,11 @@ function getMergedHeaders(requestHeaders, extraHeaders) {
 	return Array.from(headers.values());
 }
 
+function urlWithoutFragment(url) {
+	const fragmentIndex = url.indexOf("#");
+	return fragmentIndex === -1 ? url : url.slice(0, fragmentIndex);
+}
+
 function captureHttpInfo(params, urlState, { options, debugMessages, httpInfo, documentInfo }) {
 	const REDIRECT_STATUS_CODES = [301, 302, 303, 307, 308];
 	const DOCUMENT_RESOURCE_TYPE = "Document";
@@ -462,7 +467,8 @@ function captureHttpInfo(params, urlState, { options, debugMessages, httpInfo, d
 	const { request, resourceType, responseHeaders, responseStatusCode, responseStatusText } = params;
 	const isDocument = resourceType === DOCUMENT_RESOURCE_TYPE &&
 		responseStatusCode !== undefined &&
-		(request.url === urlState.url || request.url === urlState.alternativeUrl);
+		(urlWithoutFragment(request.url) === urlWithoutFragment(urlState.url) ||
+			urlWithoutFragment(request.url) === urlWithoutFragment(urlState.alternativeUrl));
 	if (isDocument) {
 		if (REDIRECT_STATUS_CODES.includes(responseStatusCode)) {
 			const redirect = responseHeaders.find(header => header.name.toLowerCase() === LOCATION_HEADER_NAME)?.value;

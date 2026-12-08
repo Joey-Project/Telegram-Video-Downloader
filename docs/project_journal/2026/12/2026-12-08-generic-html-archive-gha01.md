@@ -32,5 +32,7 @@ superseded_by: ""
   output in offline Chrome at 390 px. The post retains 56 paragraphs, six
   decoded inline images, its headings, table, and code block. Opening it
   initiates no external requests.
+- Repeat the same replay with a document fragment and verify the response
+  status and archived body are still available.
 - Compile the CLI with an empty package-registry cache and preseeded Deno
   runtime toolchain. Dependency resolution uses the local vendor tree.
