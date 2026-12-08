@@ -27,7 +27,8 @@ superseded_by: ""
 - Verify a slow resource emits progress while bytes are still arriving so the
   Bot's idle timeout can distinguish active downloads from stalled ones.
 - Reconstruct a table with merged cells and a footer in offline Chromium and
-  verify its row and column spans survive.
+  verify its row and column spans survive. Also verify custom ordered-list
+  numbering and that lazy image URLs take precedence over valid GIF placeholders.
 - Generate an archive from a public WeChat article and open it offline in
   Chromium at 390 px with scripting disabled. Verify the single header link,
   eight decoded images, four scrollable cards, and image zoom.

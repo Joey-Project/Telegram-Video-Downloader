@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import os
 import tempfile
 import unittest
@@ -125,7 +126,7 @@ class WechatArchiveTests(unittest.TestCase):
         os.environ.get("WECHAT_ARCHIVE_TEST_CHROME"),
         "Set WECHAT_ARCHIVE_TEST_CHROME to run the offline Chromium regression.",
     )
-    def test_merged_table_cells_survive_offline_reconstruction(self) -> None:
+    def test_tables_and_ordered_lists_survive_offline_reconstruction(self) -> None:
         source = """
         <h1 id="activity-name">Merged cells</h1>
         <div id="js_content">
@@ -140,6 +141,9 @@ class WechatArchiveTests(unittest.TestCase):
           </tbody>
           <tfoot><tr><td colspan="3">End</td></tr></tfoot>
         </table>
+        <ol start="5" reversed type="I">
+          <li>First</li><li value="2">Second</li><li>Third</li>
+        </ol>
         </div>
         """
         with (
@@ -157,6 +161,45 @@ class WechatArchiveTests(unittest.TestCase):
         self.assertIn('<td rowspan="0">A</td>', archived)
         self.assertIn('<td colspan="2">No additional limit</td>', archived)
         self.assertIn('<tfoot><tr><td colspan="3">End</td></tr></tfoot>', archived)
+        self.assertIn('<ol start="5" type="I" reversed="">', archived)
+        self.assertIn('<li value="2">Second</li>', archived)
+
+    @unittest.skipUnless(
+        os.environ.get("WECHAT_ARCHIVE_TEST_CHROME"),
+        "Set WECHAT_ARCHIVE_TEST_CHROME to run the offline Chromium regression.",
+    )
+    def test_lazy_image_urls_take_precedence_over_valid_placeholders(self) -> None:
+        placeholder = "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
+        image = "R0lGODlhAQABAIAAAAD/AP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
+        attributes = ["data-backsrc", "data-origin-src", "data-croporisrc"]
+        images = {
+            attribute: f"https://mmbiz.qpic.cn/wechat-test/{index}.gif"
+            for index, attribute in enumerate(attributes, 1)
+        }
+        tags = "".join(
+            f'<img src="data:image/gif;base64,{placeholder}" {attribute}="{url}">'
+            for attribute, url in images.items()
+        )
+        source = f'<h1 id="activity-name">Images</h1><div id="js_content">{tags}</div>'
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            mock.patch.object(wechat_archive, "fetch_page", return_value=source),
+            mock.patch.object(
+                wechat_archive, "fetch_image", return_value=(base64.b64decode(image), "image/gif")
+            ) as fetch_image,
+        ):
+            path = wechat_archive.render_archive(
+                self.source_url,
+                Path(directory),
+                Path(os.environ["WECHAT_ARCHIVE_TEST_CHROME"]),
+            )
+            archived = path.read_text()
+
+        self.assertEqual(
+            [call.args[0] for call in fetch_image.call_args_list], list(images.values())
+        )
+        self.assertEqual(archived.count(f"data:image/gif;base64,{image}"), 3)
+        self.assertNotIn(placeholder, archived)
 
     def test_archive_uses_a_new_filename_and_preserves_existing_bytes(self) -> None:
         with (

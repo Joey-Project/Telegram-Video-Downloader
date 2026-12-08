@@ -269,7 +269,10 @@ async ({markup, url, images}) => {
   if (!article || !title) throw new Error("Missing WeChat article content");
 
   function sourceUrl(image) {
-    const candidates = ["data-src", "data-original", "data-lazy-src", "src"];
+    const candidates = [
+      "data-src", "data-original", "data-lazy-src", "data-backsrc",
+      "data-origin-src", "data-croporisrc", "src",
+    ];
     for (const attribute of candidates) {
       const value = image.getAttribute(attribute)?.trim();
       if (value) return new URL(value, url).href;
@@ -374,6 +377,12 @@ async ({markup, url, images}) => {
         if (child.hasAttribute("colspan")) element.colSpan = child.colSpan;
         if (child.hasAttribute("rowspan")) element.rowSpan = child.rowSpan;
       }
+      if (tag === "ol") {
+        if (child.hasAttribute("start")) element.start = child.start;
+        if (child.hasAttribute("type")) element.type = child.type;
+        element.reversed = child.reversed;
+      }
+      if (tag === "li" && child.hasAttribute("value")) element.value = child.value;
       if (tag === "a") {
         try {
           const href = child.getAttribute("href");
