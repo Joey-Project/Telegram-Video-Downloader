@@ -539,6 +539,7 @@ impl TaskRecord {
             | JobRequest::Youtube { url }
             | JobRequest::Social { url }
             | JobRequest::Pdf { url }
+            | JobRequest::Html { url }
             | JobRequest::WeChatHtml { url } => url.clone(),
         };
         let now = unix_time();
@@ -2293,6 +2294,7 @@ impl QueueManager {
                 || matches!(
                     &record.job,
                     JobRequest::Pdf { .. }
+                        | JobRequest::Html { .. }
                         | JobRequest::WeChatHtml { .. }
                         | JobRequest::Social { .. }
                 )
@@ -8255,6 +8257,10 @@ pub fn sanitize_job_for_storage(job: JobRequest) -> (JobRequest, bool) {
             let (url, changed) = sanitize_url(&url);
             (JobRequest::Pdf { url }, changed)
         }
+        JobRequest::Html { url } => {
+            let (url, changed) = sanitize_url(&url);
+            (JobRequest::Html { url }, changed)
+        }
         JobRequest::WeChatHtml { url } => {
             let (url, changed) = sanitize_url(&url);
             (JobRequest::WeChatHtml { url }, changed)
@@ -8349,6 +8355,7 @@ fn job_url(job: &JobRequest) -> &str {
         | JobRequest::Youtube { url }
         | JobRequest::Social { url }
         | JobRequest::Pdf { url }
+        | JobRequest::Html { url }
         | JobRequest::WeChatHtml { url } => url,
     }
 }
