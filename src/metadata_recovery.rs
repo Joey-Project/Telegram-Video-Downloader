@@ -1055,6 +1055,7 @@ mod tests {
             collection: None,
             organization_status: None,
             attachments: Vec::<LibraryAttachment>::new(),
+            joined_parts: Vec::new(),
             authoritative_nfo_path: None,
             confidence: Confidence::Medium,
             metadata_status: MetadataStatus::Partial,

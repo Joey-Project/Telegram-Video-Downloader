@@ -1625,8 +1625,15 @@ fn metadata_recovery_receipt_identity(record: &InboxRecord) -> Option<Value> {
 }
 
 fn bound_library_request_identity(record: &InboxRecord) -> Option<Map<String, Value>> {
-    let operation = record.request.bound_preview_operation()?;
-    if !matches!(operation, "scan" | "preview" | "confirm" | "cancel") {
+    let operation = if record.request.kind == "bilibili_join" {
+        "join"
+    } else {
+        record.request.bound_preview_operation()?
+    };
+    if !matches!(
+        operation,
+        "scan" | "preview" | "confirm" | "cancel" | "join"
+    ) {
         return None;
     }
     let payload = &record.request.payload;
@@ -1676,30 +1683,44 @@ fn operation_snapshot(record: &InboxRecord, include_full_result: bool) -> Value 
             } else {
                 compact_result_summary(&public_result)
             }
+        } else if record.request.kind == "bilibili_join" {
+            // Join results contain only a bounded filename, count, and action message.
+            // Retain them even when large unrelated results are compacted.
+            json!({
+                "filename": result.get("filename").and_then(Value::as_str)
+                    .and_then(|name| bounded_json_string(name, 512)),
+                "message": result.get("message").and_then(Value::as_str)
+                    .and_then(|message| bounded_json_string(message, 512)),
+                "part_count": result.get("part_count").and_then(Value::as_u64),
+            })
         } else if include_full_result {
             result.clone()
         } else {
             compact_result_summary(result)
         }
     });
-    let result_was_compacted =
-        (!include_full_result && record.request.kind != "library_scan" && record.result.is_some())
-            || (record.request.kind == "file_preview"
-                && record
-                    .result
-                    .as_ref()
-                    .and_then(|result| result.get("preview"))
-                    .and_then(|preview| preview.get("file_preview_summary"))
-                    .and_then(Value::as_bool)
-                    == Some(true))
-            || (record.request.kind == "file_confirm"
-                && record
-                    .result
-                    .as_ref()
-                    .and_then(|result| result.get("operation"))
-                    .and_then(|operation| operation.get("file_confirm_summary"))
-                    .and_then(Value::as_bool)
-                    == Some(true));
+    let result_was_compacted = (!include_full_result
+        && !matches!(
+            record.request.kind.as_str(),
+            "library_scan" | "bilibili_join"
+        )
+        && record.result.is_some())
+        || (record.request.kind == "file_preview"
+            && record
+                .result
+                .as_ref()
+                .and_then(|result| result.get("preview"))
+                .and_then(|preview| preview.get("file_preview_summary"))
+                .and_then(Value::as_bool)
+                == Some(true))
+        || (record.request.kind == "file_confirm"
+            && record
+                .result
+                .as_ref()
+                .and_then(|result| result.get("operation"))
+                .and_then(|operation| operation.get("file_confirm_summary"))
+                .and_then(Value::as_bool)
+                == Some(true));
     let kind = bounded_operation_kind(&record.request.kind);
     let error = bounded_operation_error(record.error.as_deref());
     let kind_truncated = kind != record.request.kind;

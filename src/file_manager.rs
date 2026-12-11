@@ -88,6 +88,15 @@ static LIVE_PREVIEW_ANCHORS: OnceLock<Mutex<PreviewAnchorStore>> = OnceLock::new
 static PREVIEW_ANCHOR_REAPER: OnceLock<std::result::Result<(), String>> = OnceLock::new();
 static OPERATION_STATE_CLEANUP_CURSORS: OnceLock<Mutex<OperationStateCleanupCursorRegistry>> =
     OnceLock::new();
+static JOINED_CONTENT_PROOFS: OnceLock<Mutex<HashMap<PhysicalItemIdentity, JoinedContentProof>>> =
+    OnceLock::new();
+const MAX_JOINED_CONTENT_PROOFS: usize = 512;
+
+#[derive(Clone, Copy)]
+struct JoinedContentProof {
+    stamp: (u64, i64, i64, i64, i64),
+    digest: [u8; 32],
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct OperationStateCleanupCursorKey {
@@ -1568,6 +1577,14 @@ impl LibraryManager {
         provider: Arc<dyn QueueFileProvider>,
         preview_cleanup_gate: Arc<dyn PreviewCleanupGate>,
     ) -> Result<Self> {
+        Self::open_with_bound_root(root, provider, Some(preview_cleanup_gate))
+    }
+
+    pub(crate) fn open_with_bound_root(
+        root: RootedFs,
+        provider: Arc<dyn QueueFileProvider>,
+        preview_cleanup_gate: Option<Arc<dyn PreviewCleanupGate>>,
+    ) -> Result<Self> {
         let root_path = root.logical_root_path().to_path_buf();
         let mut root_seen = false;
         let mut bind_root = |accessor_path: &Path| -> Result<()> {
@@ -1585,7 +1602,7 @@ impl LibraryManager {
         if !root_seen {
             bail!("File Provider supplied no bound download-root accessor");
         }
-        Self::initialize_with_bound_root(root, provider, Some(preview_cleanup_gate))
+        Self::initialize_with_bound_root(root, provider, preview_cleanup_gate)
     }
 
     fn initialize_with_bound_root(
@@ -7716,6 +7733,7 @@ impl LibraryManager {
                         collection: None,
                         organization_status: None,
                         attachments: Vec::new(),
+                        joined_parts: Vec::new(),
                         authoritative_nfo_path: None,
                         confidence: Confidence::Low,
                         metadata_status: status,
@@ -7749,6 +7767,7 @@ impl LibraryManager {
         let title_from_name = title_from_path(&media.relative_path);
         let mut title = title_from_name;
         let mut source_ids = source_ids_from_media_filename(&media.relative_path);
+        let mut joined_parts = Vec::new();
         let mut collection = None;
         let mut organization_status = None;
         let mut nfo_collection_metadata_present = false;
@@ -7783,6 +7802,39 @@ impl LibraryManager {
                                 let nfo_title = xml_tag_text(&text, "title")
                                     .filter(|value| !value.trim().is_empty());
                                 let nfo_ids = nfo_source_ids(&text);
+                                if presence == Presence::Present
+                                    && media.relative_path.to_ascii_lowercase().ends_with(".mkv")
+                                    && Path::new(attachment)
+                                        == Path::new(&media.relative_path).with_extension("nfo")
+                                    && let Ok(Some(joined)) =
+                                        crate::bilibili_join_metadata::parse_nfo(&text)
+                                    && fingerprint
+                                        .as_ref()
+                                        .is_some_and(|proof| proof.size == joined.media_bytes)
+                                    && let Some(file) = &opened_file
+                                    && joined_content_matches(
+                                        &self.root,
+                                        &absolute,
+                                        file,
+                                        &joined.media_sha256,
+                                        scan.started_at + SCAN_TIMEOUT,
+                                    )
+                                    .unwrap_or(false)
+                                {
+                                    source_ids.push(joined.bvid.clone());
+                                    nfo_source_id_present = true;
+                                    sidecar_source_id_present = true;
+                                    joined_parts = joined
+                                        .parts
+                                        .into_iter()
+                                        .map(|part| crate::library::JoinedPartRange {
+                                            cid: part.cid,
+                                            page: part.page,
+                                            start_us: part.start_us,
+                                            end_us: part.end_us,
+                                        })
+                                        .collect();
+                                }
                                 organization_status = nfo_organization_status(&text);
                                 nfo_collection_metadata_present |=
                                     nfo_has_collection_metadata(&text);
@@ -7964,6 +8016,7 @@ impl LibraryManager {
                 height: media_specs.height,
                 codec: media_specs.codec,
                 source_ids,
+                joined_parts,
                 collection,
                 organization_status,
                 attachments: library_attachments,
@@ -9204,6 +9257,64 @@ fn parse_sha256(value: &str) -> Result<[u8; 32]> {
             .context("migration SHA-256 value is invalid")?;
     }
     Ok(digest)
+}
+
+fn joined_content_matches(
+    root: &RootedFs,
+    path: &Path,
+    opened: &BoundFile,
+    expected_sha256: &str,
+    deadline: Instant,
+) -> Result<bool> {
+    let expected = parse_sha256(expected_sha256)?;
+    let identity = opened.physical_identity()?;
+    let stamp = opened.content_stamp()?;
+    let cache = JOINED_CONTENT_PROOFS.get_or_init(Default::default);
+    let cached = cache
+        .lock()
+        .ok()
+        .and_then(|proofs| proofs.get(&identity).copied())
+        .filter(|proof| proof.stamp == stamp);
+    let digest = if let Some(proof) = cached {
+        proof.digest
+    } else {
+        let mut file = opened.duplicate_std_file()?;
+        file.seek(SeekFrom::Start(0))?;
+        let mut remaining = file.take(stamp.0);
+        let mut buffer = vec![0; 256 * 1024];
+        let mut digest = Sha256::new();
+        while remaining.limit() != 0 {
+            if Instant::now() >= deadline {
+                return Ok(false);
+            }
+            let count = remaining.read(&mut buffer)?;
+            if count == 0 {
+                return Ok(false);
+            }
+            digest.update(&buffer[..count]);
+        }
+        digest.finalize().into()
+    };
+    let Some(current) = root.open_bound_file(path)? else {
+        return Ok(false);
+    };
+    if current.physical_identity()? != identity
+        || current.content_stamp()? != stamp
+        || opened.content_stamp()? != stamp
+    {
+        return Ok(false);
+    }
+    if cached.is_none()
+        && let Ok(mut proofs) = cache.lock()
+    {
+        if proofs.len() >= MAX_JOINED_CONTENT_PROOFS
+            && let Some(evicted) = proofs.keys().next().copied()
+        {
+            proofs.remove(&evicted);
+        }
+        proofs.insert(identity, JoinedContentProof { stamp, digest });
+    }
+    Ok(digest == expected)
 }
 
 fn ensure_relative_parents(root: &RootedFs, path: &Path) -> Result<()> {
@@ -11840,7 +11951,7 @@ fn is_youtube_video_id(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
 }
 
-fn nfo_source_ids(content: &str) -> Vec<String> {
+pub(crate) fn nfo_source_ids(content: &str) -> Vec<String> {
     let mut cursor = 0;
     let mut ids = Vec::new();
     while let Some(element) = xml_element_span(content, "uniqueid", cursor) {
@@ -15108,6 +15219,7 @@ mod tests {
             collection: None,
             organization_status: None,
             attachments: Vec::new(),
+            joined_parts: Vec::new(),
             authoritative_nfo_path: None,
             confidence: Confidence::Low,
             metadata_status: MetadataStatus::Unknown,
@@ -24770,6 +24882,7 @@ mod tests {
             }),
             organization_status: None,
             attachments: Vec::new(),
+            joined_parts: Vec::new(),
             authoritative_nfo_path: None,
             confidence: Confidence::High,
             metadata_status: MetadataStatus::Complete,

@@ -3162,6 +3162,7 @@ mod tests {
             collection: None,
             organization_status: None,
             attachments: Vec::new(),
+            joined_parts: Vec::new(),
             authoritative_nfo_path: None,
             confidence: crate::library::Confidence::High,
             metadata_status: crate::library::MetadataStatus::Complete,

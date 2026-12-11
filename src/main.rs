@@ -3,6 +3,9 @@ mod bilibili_attempt;
 mod bilibili_auth;
 mod bilibili_core;
 mod bilibili_danmaku;
+mod bilibili_join;
+mod bilibili_join_metadata;
+mod bilibili_join_mux;
 mod bilibili_planning;
 #[cfg(test)]
 mod bulk_selection_tests;
@@ -669,6 +672,8 @@ struct CloudBotRuntime {
     telegram_dispatch: Arc<Semaphore>,
     management_dispatch: Arc<Semaphore>,
     metadata_recovery_dispatch: Arc<Semaphore>,
+    bilibili_join_dispatch: Arc<Semaphore>,
+    active_bilibili_join_library: tokio::sync::watch::Sender<Option<String>>,
     backlog_sync_gate: Arc<Mutex<()>>,
     reconciliation_complete: Arc<AtomicBool>,
     epoch_fatal: Arc<CloudEpochFatal>,
@@ -907,6 +912,57 @@ enum CloudLibraryAdmission {
     TryManagement,
     TryManagementAndLibraryOperation,
     WaitManagement,
+    BilibiliJoin,
+}
+
+#[derive(Debug)]
+struct CloudLibraryJoinBusy;
+
+impl std::fmt::Display for CloudLibraryJoinBusy {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .write_str("Another operation is active in this media library. The request will retry.")
+    }
+}
+
+impl std::error::Error for CloudLibraryJoinBusy {}
+
+struct ActiveCloudLibraryJoin(tokio::sync::watch::Sender<Option<String>>);
+
+impl ActiveCloudLibraryJoin {
+    fn claim(
+        state: &tokio::sync::watch::Sender<Option<String>>,
+        library_id: &str,
+    ) -> Result<Arc<Self>> {
+        if !state.send_if_modified(|active| {
+            if active.is_some() {
+                return false;
+            }
+            *active = Some(library_id.to_owned());
+            true
+        }) {
+            return Err(CloudLibraryJoinBusy.into());
+        }
+        Ok(Arc::new(Self(state.clone())))
+    }
+}
+
+impl Drop for ActiveCloudLibraryJoin {
+    fn drop(&mut self) {
+        self.0.send_replace(None);
+    }
+}
+
+async fn wait_for_active_library_join(
+    state: &tokio::sync::watch::Sender<Option<String>>,
+    library_id: &str,
+) {
+    let mut active = state.subscribe();
+    while active.borrow_and_update().as_deref() != Some(library_id) {
+        if active.changed().await.is_err() {
+            return;
+        }
+    }
 }
 
 /// Serializes one library's work through its cache commit without blocking other roots.
@@ -1026,9 +1082,18 @@ where
     {
         bail!("library root identity changed; refresh settings and retry");
     }
+    let active_join = if matches!(admission, CloudLibraryAdmission::BilibiliJoin) {
+        Some(ActiveCloudLibraryJoin::claim(
+            &runtime.active_bilibili_join_library,
+            &selected_queue_library_id,
+        )?)
+    } else {
+        None
+    };
     let io_lease = match admission {
         CloudLibraryAdmission::TryManagement
-        | CloudLibraryAdmission::TryManagementAndLibraryOperation => {
+        | CloudLibraryAdmission::TryManagementAndLibraryOperation
+        | CloudLibraryAdmission::BilibiliJoin => {
             library_migration_bot::try_acquire_library_io(
                 runtime,
                 std::slice::from_ref(&selected_queue_library_id),
@@ -1036,11 +1101,16 @@ where
             .await?
         }
         CloudLibraryAdmission::WaitManagement => {
-            library_migration_bot::acquire_management_library_io(
-                runtime,
-                std::slice::from_ref(&selected_queue_library_id),
-            )
-            .await?
+            tokio::select! {
+                biased;
+                _ = wait_for_active_library_join(&runtime.active_bilibili_join_library, &selected_queue_library_id) => {
+                    return Err(CloudLibraryJoinBusy.into());
+                }
+                lease = library_migration_bot::acquire_management_library_io(
+                    runtime,
+                    std::slice::from_ref(&selected_queue_library_id),
+                ) => lease?,
+            }
         }
     };
     let operation_gate = {
@@ -1052,6 +1122,9 @@ where
         )
     };
     let operation_guard = match admission {
+        CloudLibraryAdmission::BilibiliJoin => operation_gate
+            .try_lock_owned()
+            .map_err(|_| CloudLibraryJoinBusy)?,
         CloudLibraryAdmission::TryManagementAndLibraryOperation => {
             operation_gate.try_lock_owned().map_err(|_| {
                 anyhow::anyhow!(
@@ -1060,7 +1133,13 @@ where
             })?
         }
         CloudLibraryAdmission::TryManagement | CloudLibraryAdmission::WaitManagement => {
-            operation_gate.lock_owned().await
+            tokio::select! {
+                biased;
+                _ = wait_for_active_library_join(&runtime.active_bilibili_join_library, &selected_queue_library_id) => {
+                    return Err(CloudLibraryJoinBusy.into());
+                }
+                guard = operation_gate.lock_owned() => guard,
+            }
         }
     };
     if runtime.epoch_fatal.is_signaled() {
@@ -1071,8 +1150,10 @@ where
     let queue = Arc::clone(&runtime.bot.queue);
     let selected_library_id_for_worker = selected_queue_library_id.clone();
     let blocking_io_lease = Arc::clone(&io_lease);
+    let blocking_active_join = active_join.clone();
     let worker = tokio::task::spawn_blocking(move || {
         let _io_lease = blocking_io_lease;
+        let _active_join = blocking_active_join;
         let result = (|| {
             let verified_root = if let Some((library_id, root_binding)) = expected_root_binding {
                 Some(queue.verified_video_library_root_with_binding(&library_id, &root_binding)?)
@@ -2266,6 +2347,8 @@ async fn run_cloud_bot(
         telegram_dispatch: Arc::new(Semaphore::new(1)),
         management_dispatch: Arc::new(Semaphore::new(1)),
         metadata_recovery_dispatch: Arc::new(Semaphore::new(1)),
+        bilibili_join_dispatch: Arc::new(Semaphore::new(1)),
+        active_bilibili_join_library: tokio::sync::watch::channel(None).0,
         backlog_sync_gate: Arc::new(Mutex::new(())),
         reconciliation_complete: Arc::new(AtomicBool::new(false)),
         epoch_fatal: Arc::new(CloudEpochFatal::default()),
@@ -5120,6 +5203,7 @@ async fn cloud_request_dispatcher(runtime: CloudBotRuntime) {
             let semaphore = match record.request.kind.as_str() {
                 "telegram" => Arc::clone(&runtime.telegram_dispatch),
                 "metadata_recover" => Arc::clone(&runtime.metadata_recovery_dispatch),
+                "bilibili_join" => Arc::clone(&runtime.bilibili_join_dispatch),
                 _ => Arc::clone(&runtime.management_dispatch),
             };
             let permit = match semaphore.try_acquire_owned() {
@@ -5296,6 +5380,7 @@ async fn dispatch_cloud_record(runtime: CloudBotRuntime, record: InboxRecord) {
     } else {
         match dispatch_cloud_management(&runtime, &record.request).await {
             Err(error) if is_file_provider_access_error(&error) => Err(error),
+            Err(error) if error.is::<CloudLibraryJoinBusy>() => Err(error),
             Err(error)
                 if record.request.kind == "staging_cleanup"
                     && error.chain().any(|cause| {
@@ -5602,7 +5687,12 @@ async fn dispatch_cloud_management(
     }
     if !matches!(
         request.kind.as_str(),
-        "file_preview" | "file_confirm" | "legacy_import" | "staging_cleanup" | "danmaku_refresh"
+        "file_preview"
+            | "file_confirm"
+            | "legacy_import"
+            | "staging_cleanup"
+            | "danmaku_refresh"
+            | "bilibili_join"
     ) {
         media_library_bot::refresh_library_bindings(runtime).await?;
     }
@@ -5620,6 +5710,7 @@ async fn dispatch_cloud_management(
             | "metadata_recover"
             | "staging_cleanup"
             | "danmaku_refresh"
+            | "bilibili_join"
     );
     let requested_library_id_value = if binding_scoped_action {
         owned_request
@@ -5673,6 +5764,7 @@ async fn dispatch_cloud_management(
             | "metadata_recover"
             | "staging_cleanup"
             | "danmaku_refresh"
+            | "bilibili_join"
     ) {
         match media_library_bot::scoped_runtime(runtime, requested_library_id.as_deref()) {
             Ok(selected) => Some(selected),
@@ -5686,6 +5778,19 @@ async fn dispatch_cloud_management(
         .map(|(runtime, _)| runtime)
         .unwrap_or(runtime);
     let request = &owned_request;
+    if request.kind == "bilibili_join" {
+        return bilibili_join::dispatch_cloud(
+            runtime,
+            request,
+            requested_library_id
+                .as_deref()
+                .context("Join requires library_id")?,
+            requested_root_binding
+                .as_deref()
+                .context("Join requires root_binding")?,
+        )
+        .await;
+    }
     if request.kind == "danmaku_refresh" {
         return danmaku_refresh_bot::dispatch(
             runtime,
@@ -6004,13 +6109,20 @@ async fn dispatch_cloud_management(
             .await
             {
                 Ok(result) => result,
-                Err(error) if is_file_provider_access_error(&error) => {
+                Err(error)
+                    if error.is::<CloudLibraryJoinBusy>()
+                        || is_file_provider_access_error(&error) =>
+                {
+                    let waiting_for = if error.is::<CloudLibraryJoinBusy>() {
+                        "the active Bilibili join"
+                    } else {
+                        "local file access"
+                    };
                     let warning = edit_cloud_batch_message(
                         runtime,
                         preview_seq,
                         format!(
-                            "File batch {} is waiting for local file access. It will retry automatically.",
-                            confirm_preview_id
+                            "File batch {confirm_preview_id} is waiting for {waiting_for}. It will retry automatically."
                         ),
                     )
                     .await;
@@ -6026,7 +6138,7 @@ async fn dispatch_cloud_management(
                     )
                     .await?;
                     return Err(error)
-                        .context("file confirmation could not access the local file provider");
+                        .context("file confirmation is waiting for the media library");
                 }
                 Err(error) => {
                     let message = redact_sensitive_text(&format!("{error:#}"));
@@ -9481,6 +9593,7 @@ fn queue_callback_data(action: &str, id: &str, generation: u64) -> String {
         "retry" => "t",
         "cancel" => "c",
         "confirm" => "f",
+        "join" => "j",
         _ => panic!("unsupported queue task action: {action}"),
     };
     let data = format!("q:{action_code}:{id}:{generation:x}");
@@ -13639,6 +13752,24 @@ async fn handle_callback_query(context: BotContext, callback_query: CallbackQuer
         return;
     }
 
+    if let Some((task_id, generation)) = bilibili_join::parse_callback(data) {
+        if let Some(user) = callback_query.from {
+            bilibili_join::handle_callback(
+                context,
+                callback_id,
+                chat_id,
+                message.message_id,
+                user.id,
+                task_id,
+                generation,
+            )
+            .await;
+        } else {
+            answer_callback_or_log(&telegram, callback_id, "Unknown request sender.".into()).await;
+        }
+        return;
+    }
+
     if let Some(action) = parse_queue_callback_data(data) {
         handle_queue_callback(
             context.clone(),
@@ -15812,14 +15943,21 @@ async fn run_queued_job(
         }
     };
 
-    if is_bilibili_episode_group(&job)
-        && (bilibili_attempt
-            .as_ref()
-            .is_some_and(|attempt| attempt.independent_entries)
-            || terminal_record.status == TaskStatus::Interrupted)
+    let can_join = bilibili_join::completed_bvid(&terminal_record).is_some();
+    if can_join
+        || (is_bilibili_episode_group(&job)
+            && (bilibili_attempt
+                .as_ref()
+                .is_some_and(|attempt| attempt.independent_entries)
+                || terminal_record.status == TaskStatus::Interrupted))
     {
         let keyboard = episode_group_terminal_keyboard(&terminal_record);
-        let edited = if let Some(message_id) = status_message_id {
+        let message_id = if can_join {
+            terminal_record.status_message_id.or(status_message_id)
+        } else {
+            status_message_id
+        };
+        let edited = if let Some(message_id) = message_id {
             edit_task_message_with_keyboard_if_current(
                 &queue,
                 &task_id,
@@ -15834,7 +15972,9 @@ async fn run_queued_job(
         } else {
             false
         };
-        if !edited {
+        let bound_message = if edited {
+            message_id
+        } else {
             send_task_message_with_keyboard_id_if_current(
                 ProgressDeliveryContext {
                     telegram: &telegram,
@@ -15848,7 +15988,19 @@ async fn run_queued_job(
                 message,
                 keyboard,
             )
-            .await;
+            .await
+        };
+        if can_join
+            && let Some(bound_message) = bound_message
+            && terminal_record.status_message_id != Some(bound_message)
+            && let Err(error) = queue.set_status_message_id_if_generation_and_status(
+                &task_id,
+                generation,
+                &[TaskStatus::Completed],
+                bound_message,
+            )
+        {
+            warn!(task_id, error = %error, "could not bind the completed join button");
         }
     } else if is_collection {
         let mut delivery = progress_result.collection_delivery.unwrap_or_default();
@@ -16358,6 +16510,9 @@ fn group_error_requires_pause(error: &str) -> bool {
 
 fn episode_group_terminal_keyboard(record: &TaskRecord) -> InlineKeyboardMarkup {
     let mut rows = Vec::new();
+    if bilibili_join::completed_bvid(record).is_some() {
+        rows.extend(bilibili_join::button(record).inline_keyboard);
+    }
     let attempt = record.bilibili_attempt.as_ref();
     if matches!(
         record.status,

@@ -59,6 +59,9 @@ pub struct LibraryItem {
     pub height: Option<u32>,
     pub codec: Option<String>,
     pub source_ids: Vec<String>,
+    /// Ranges from a validated, same-basename joined Bilibili NFO.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub joined_parts: Vec<JoinedPartRange>,
     pub collection: Option<CollectionMetadata>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub organization_status: Option<OrganizationStatus>,
@@ -73,6 +76,14 @@ pub struct LibraryItem {
     #[serde(skip)]
     pub(crate) physical_identity: Option<PhysicalItemIdentity>,
     pub presence: Presence,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JoinedPartRange {
+    pub cid: u64,
+    pub page: u32,
+    pub start_us: u64,
+    pub end_us: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -84,6 +84,7 @@ const REQUEST_KINDS = new Set<RequestKind>([
   "danmaku_refresh",
   "torrent_action",
   "bilibili_auth",
+  "bilibili_join",
 ]);
 
 function isRequestKind(value: unknown): value is RequestKind {
