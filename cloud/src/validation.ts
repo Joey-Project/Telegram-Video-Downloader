@@ -35,6 +35,7 @@ export const MAX_JSON_COMPLEXITY_DEPTH = 48;
 export const MAX_TARGET_RELATIVE_DIR_BYTES = 1_024;
 export const MAX_TARGET_RELATIVE_DIR_COMPONENT_BYTES = 255;
 export const MAX_SELECTED_ITEMS = 5_000;
+export const MAX_BILIBILI_JOIN_ITEMS = 500;
 export const MAX_RECOVERY_BATCH_ITEMS = 100;
 export const MAX_MEDIA_LIBRARIES = 16;
 export const MAX_MIGRATION_ITEM_CONFLICTS = 10_000;
@@ -694,6 +695,22 @@ function parseDownloadSubmit(value: Record<string, unknown>): DownloadSubmitPayl
   };
 }
 
+function parseBilibiliJoinPayload(value: Record<string, unknown>): Record<string, unknown> {
+  if (!onlyKeys(value, ["library_id", "root_binding", "item_ids"])) {
+    throw new HttpError(400, "bilibili_join payload has an invalid shape");
+  }
+  if (!Array.isArray(value.item_ids) || value.item_ids.length === 0 || value.item_ids.length > MAX_BILIBILI_JOIN_ITEMS) {
+    throw new HttpError(400, `item_ids must contain between 1 and ${MAX_BILIBILI_JOIN_ITEMS} values`);
+  }
+  const itemIds = value.item_ids.map((itemId, index) => {
+    const normalized = boundedUtf8String(itemId, `item_ids[${index}]`, 128);
+    if (normalized !== itemId) throw new HttpError(400, `item_ids[${index}] must not have surrounding whitespace`);
+    return normalized;
+  });
+  if (new Set(itemIds).size !== itemIds.length) throw new HttpError(400, "item_ids contains duplicates");
+  return { ...parseBoundLibraryMutationIdentity(value), item_ids: itemIds };
+}
+
 const MIGRATION_DISCOVERY_WARNING_KINDS = [
   "disappeared",
   "unreadable",
@@ -991,7 +1008,7 @@ export function validateActionRequest(value: unknown): ActionRequest {
   const supportedKinds = [
     "library_scan", "library_register", "library_set_default", "library_set_category", "library_rename", "library_remove",
     "metadata_recover", "file_preview", "file_confirm", "preview_cancel", "legacy_import", "download_submit", "library_migration_preview",
-    "library_migration_confirm", "library_migration_control", "staging_cleanup", "danmaku_refresh", "torrent_action", "bilibili_auth",
+    "library_migration_confirm", "library_migration_control", "staging_cleanup", "danmaku_refresh", "torrent_action", "bilibili_auth", "bilibili_join",
   ];
   if (typeof value.kind !== "string" || !supportedKinds.includes(value.kind)) {
     throw new HttpError(400, "kind is not supported");
@@ -1006,6 +1023,9 @@ export function validateActionRequest(value: unknown): ActionRequest {
       break;
     case "bilibili_auth":
       payload = parseBilibiliAuthPayload(value.payload);
+      break;
+    case "bilibili_join":
+      payload = parseBilibiliJoinPayload(value.payload);
       break;
     case "library_scan":
       if (!onlyKeys(value.payload, ["library_id"])) throw new HttpError(400, "library_scan payload has an invalid shape");

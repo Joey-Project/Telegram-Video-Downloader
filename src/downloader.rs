@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use bbdown_core::{
     DownloadFileKind, DownloadMode, DownloadProgressEvent, DownloadProgressSink, DownloadReport,
     IndexSelection, IndexSelector, Input, MediaStream, ResolvedContent, Selection,
@@ -45,6 +45,9 @@ use crate::bilibili_attempt::{
 };
 use crate::bilibili_auth;
 use crate::bilibili_core;
+use crate::bilibili_join_metadata::{
+    self, JoinIdentity, JoinMetadata, JoinPartIdentity, JoinSidecar,
+};
 use crate::bilibili_planning;
 use crate::config::AppConfig;
 use crate::episode_retry::{EpisodeFailureDisposition, classify_episode_failure};
@@ -360,6 +363,17 @@ struct ExistingBilibiliMediaEvidence {
     #[serde(default)]
     epid: u64,
     content_stamp: MediaContentStamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    joined: Option<ExistingBilibiliJoinedProof>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct ExistingBilibiliJoinedProof {
+    nfo_path: PathBuf,
+    identity: JoinIdentity,
+    media_sha256: String,
+    media_bytes: u64,
+    matched_parts: Vec<JoinPartIdentity>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -4853,6 +4867,7 @@ fn verify_group_output_paths_blocking(
                 identity: media.identity(),
                 sidecars,
                 content_stamp,
+                joined: None,
             });
         }
         logical_paths.push(logical);
@@ -6451,6 +6466,7 @@ async fn find_video_duplicate_with_probe_inner(
     let mut overwrite_identities = Vec::new();
     let mut skip_summary = None;
     let mut display_metadata = None;
+    let mut joined_duplicate = None;
 
     if let JobRequest::Bilibili { url, selection } = job {
         send_progress(
@@ -6477,6 +6493,37 @@ async fn find_video_duplicate_with_probe_inner(
                 push_bilibili_plan_identities(&mut identities, &plan);
                 overwrite_identities = bilibili_plan_overwrite_identities(&plan);
                 display_metadata = Some(bilibili_metadata_display_snapshot(&plan));
+                if direct_duplicate.is_none()
+                    && matches!(
+                        *selection,
+                        Some(BilibiliSelection::Page(_) | BilibiliSelection::CurrentPage(_))
+                    )
+                    && plan.entries.len() == 1
+                    && let Ok(mode) = bilibili_core::download_mode_from_config(config)
+                    && bilibili_missing_skip_mode_supported(mode)
+                {
+                    let ffprobe = ffprobe_program(&config.tools.ffmpeg);
+                    if let Some(evidence) = bilibili_plan_entry_compatible_existing_media(
+                        config,
+                        Arc::clone(&index),
+                        &plan.entries[0],
+                        mode,
+                        &ffprobe,
+                    )
+                    .await
+                        && evidence.joined.is_some()
+                    {
+                        joined_duplicate = Some(VideoDuplicate {
+                            identity: VideoIdentity {
+                                provider: VideoProvider::Bilibili,
+                                id: bilibili_collection_cid_identity(plan.entries[0].cid).id,
+                            },
+                            existing_videos: vec![evidence.path],
+                            skip_summary: None,
+                            overwrite_confirmation: None,
+                        });
+                    }
+                }
                 if let (Some(total_entries), Ok(mode)) = (
                     probe.skip_total_entries,
                     bilibili_core::download_mode_from_config(config),
@@ -6550,7 +6597,8 @@ async fn find_video_duplicate_with_probe_inner(
     }
 
     let mut duplicate = find_video_duplicate_in_index(&index, &identities, &overwrite_identities)
-        .or(direct_duplicate);
+        .or(direct_duplicate)
+        .or(joined_duplicate);
     if let Some(duplicate) = duplicate.as_mut() {
         duplicate.skip_summary = skip_summary;
     }
@@ -7306,6 +7354,11 @@ async fn bilibili_plan_entry_compatible_existing_media(
     mode: DownloadMode,
     ffprobe: &Path,
 ) -> Option<ExistingEpisodeEvidence> {
+    let validation_timeout = if index.has_joined_candidate_for_entry(entry) {
+        Duration::from_secs(180)
+    } else {
+        Duration::from_secs(6)
+    };
     let semaphore = bilibili_missing_validation_semaphore();
     let permit = tokio_timeout(Duration::from_secs(6), semaphore.acquire_owned())
         .await
@@ -7321,7 +7374,7 @@ async fn bilibili_plan_entry_compatible_existing_media(
             &config, &index, &entry, mode, &ffprobe,
         )
     });
-    match tokio_timeout(Duration::from_secs(6), task).await {
+    match tokio_timeout(validation_timeout, task).await {
         Ok(Ok(evidence)) => evidence,
         Ok(Err(_)) => {
             info!(
@@ -7343,6 +7396,16 @@ async fn bilibili_plan_entry_compatible_existing_media_from_shared_index(
     mode: DownloadMode,
     ffprobe: &Path,
 ) -> Result<Option<ExistingEpisodeEvidence>> {
+    let validation_timeout = tokio_timeout(Duration::from_secs(6), async {
+        let index = index.lock().await;
+        if index.has_joined_candidate_for_entry(entry) {
+            Duration::from_secs(180)
+        } else {
+            Duration::from_secs(6)
+        }
+    })
+    .await
+    .unwrap_or(Duration::from_secs(6));
     let semaphore = bilibili_missing_validation_semaphore();
     let permit = match tokio_timeout(Duration::from_secs(6), semaphore.acquire_owned()).await {
         Ok(Ok(permit)) => permit,
@@ -7357,7 +7420,7 @@ async fn bilibili_plan_entry_compatible_existing_media_from_shared_index(
     let entry = entry.clone();
     let ffprobe = ffprobe.to_path_buf();
     let entry_for_probe = entry.clone();
-    bilibili_probe_shared_identity_index(index, &entry, Duration::from_secs(6), move |index| {
+    bilibili_probe_shared_identity_index(index, &entry, validation_timeout, move |index| {
         let _permit = permit;
         bilibili_plan_entry_compatible_existing_media_blocking(
             &config,
@@ -7418,44 +7481,235 @@ fn bilibili_plan_entry_compatible_existing_media_blocking(
     mode: DownloadMode,
     ffprobe: &Path,
 ) -> Option<ExistingEpisodeEvidence> {
-    if !bilibili_missing_skip_mode_supported(mode)
-        || !bilibili_plan_entry_has_exact_existing_metadata(index, entry)
-    {
+    if !bilibili_missing_skip_mode_supported(mode) {
         return None;
     }
     let root = index.root.as_ref()?;
     if root.validate_configured_root().is_err() {
         return None;
     }
-    for video in bilibili_exact_entry_metadata_paths(index, entry) {
-        let Some(sidecars) = current_bilibili_sidecars_for_entry(root, &video, entry) else {
-            continue;
-        };
-        let Some(bound_file) = root.open_bound_file(&video).ok().flatten() else {
-            continue;
-        };
-        if index.file_identities.get(&video) != Some(&bound_file.identity()) {
-            continue;
+    if bilibili_plan_entry_has_exact_existing_metadata(index, entry) {
+        for video in bilibili_exact_entry_metadata_paths(index, entry) {
+            let Some(sidecars) = current_bilibili_sidecars_for_entry(root, &video, entry) else {
+                continue;
+            };
+            let Some(bound_file) = root.open_bound_file(&video).ok().flatten() else {
+                continue;
+            };
+            if index.file_identities.get(&video) != Some(&bound_file.identity()) {
+                continue;
+            }
+            let Some(((has_video, has_audio), after)) =
+                probe_media_streams_stable_blocking(config, ffprobe, &bound_file, None)
+            else {
+                continue;
+            };
+            if bound_file.validate_identity().is_ok()
+                && root.validate_configured_root().is_ok()
+                && index.file_identities.get(&video) == Some(&bound_file.identity())
+                && current_bilibili_sidecars_for_entry(root, &video, entry)
+                    .is_some_and(|current| current == sidecars)
+                && media_satisfies_download_mode(mode, has_video, has_audio)
+            {
+                return Some(ExistingEpisodeEvidence {
+                    path: video,
+                    identity: bound_file.identity(),
+                    sidecars,
+                    content_stamp: after,
+                    joined: None,
+                });
+            }
         }
-        let Some(((has_video, has_audio), after)) =
-            probe_media_streams_stable_blocking(config, ffprobe, &bound_file, None)
+    }
+    bilibili_joined_plan_entry_compatible_existing_media_blocking(
+        config, index, root, entry, mode, ffprobe,
+    )
+}
+
+fn bilibili_joined_plan_entry_compatible_existing_media_blocking(
+    config: &AppConfig,
+    index: &VideoIdentityIndex,
+    root: &RootedFs,
+    entry: &BilibiliDownloadEntry,
+    mode: DownloadMode,
+    ffprobe: &Path,
+) -> Option<ExistingEpisodeEvidence> {
+    let bvid = entry.bvid.as_deref()?;
+    let candidates = index.joined_by_bvid.get(bvid)?;
+    for candidate in candidates {
+        let Some(matched_part) = candidate
+            .metadata
+            .parts
+            .iter()
+            .find(|part| part.cid == entry.cid && part.page == entry.index)
         else {
             continue;
         };
-        if bound_file.validate_identity().is_ok()
-            && root.validate_configured_root().is_ok()
-            && index.file_identities.get(&video) == Some(&bound_file.identity())
-            && current_bilibili_sidecars_for_entry(root, &video, entry)
-                .is_some_and(|current| current == sidecars)
-            && media_satisfies_download_mode(mode, has_video, has_audio)
+        if candidate.metadata.bvid != bvid
+            || index.file_identities.get(&candidate.path) != Some(&candidate.media_identity)
         {
-            return Some(ExistingEpisodeEvidence {
-                path: video,
-                identity: bound_file.identity(),
-                sidecars,
-                content_stamp: after,
-            });
+            continue;
         }
+        let Some(current_nfo) = read_current_bilibili_join_nfo(root, &candidate.nfo_path)
+            .ok()
+            .flatten()
+        else {
+            continue;
+        };
+        if current_nfo.metadata.identity() != candidate.metadata.identity()
+            || current_nfo.metadata.media_bytes != candidate.metadata.media_bytes
+            || !current_nfo
+                .metadata
+                .media_sha256
+                .eq_ignore_ascii_case(&candidate.metadata.media_sha256)
+        {
+            continue;
+        }
+
+        let Some(media) = root.open_bound_file(&candidate.path).ok().flatten() else {
+            continue;
+        };
+        if media.identity() != candidate.media_identity || !media.identity().is_file() {
+            continue;
+        }
+        let Ok(stamp_before) = MediaContentStamp::from_bound_file(&media) else {
+            continue;
+        };
+        if stamp_before.size != current_nfo.metadata.media_bytes {
+            continue;
+        }
+        let cache_key = JoinedVerificationCacheKey {
+            path: candidate.path.clone(),
+            media_device: candidate.media_identity.device(),
+            media_inode: candidate.media_identity.inode(),
+            identity: candidate.metadata.identity(),
+            media_sha256: candidate.metadata.media_sha256.to_ascii_lowercase(),
+            media_bytes: candidate.metadata.media_bytes,
+        };
+        let Some(cache_lock) = index.joined_verification_lock(&cache_key) else {
+            continue;
+        };
+        let Ok(_single_flight) = cache_lock.lock() else {
+            continue;
+        };
+        let cached = index
+            .joined_verification_cache
+            .lock()
+            .ok()
+            .and_then(|verification_cache| {
+                verification_cache
+                    .get(&cache_key)
+                    .copied()
+                    .filter(|value| value.content_stamp == stamp_before)
+            });
+        let verification = if let Some(cached) = cached {
+            cached
+        } else {
+            let digest = match media.sha256() {
+                Ok(digest) => encode_sha256(&digest),
+                Err(_) => continue,
+            };
+            let Ok(stamp_after_hash) = MediaContentStamp::from_bound_file(&media) else {
+                continue;
+            };
+            if stamp_before != stamp_after_hash
+                || !digest.eq_ignore_ascii_case(&current_nfo.metadata.media_sha256)
+            {
+                continue;
+            }
+            let Some(((has_video, has_audio), content_stamp)) = probe_media_streams_stable_blocking(
+                config,
+                ffprobe,
+                &media,
+                Some(current_nfo.metadata.media_bytes),
+            ) else {
+                continue;
+            };
+            if content_stamp != stamp_after_hash
+                || !media_satisfies_download_mode(mode, has_video, has_audio)
+            {
+                continue;
+            }
+            let Some(media_after_probe) = root.open_bound_file(&candidate.path).ok().flatten()
+            else {
+                continue;
+            };
+            if media_after_probe.identity() != candidate.media_identity
+                || MediaContentStamp::from_bound_file(&media_after_probe).ok()
+                    != Some(content_stamp)
+            {
+                continue;
+            }
+            if let Ok(mut verification_cache) = index.joined_verification_cache.lock() {
+                verification_cache.insert(
+                    cache_key.clone(),
+                    JoinedVerificationCacheValue {
+                        content_stamp,
+                        has_video,
+                        has_audio,
+                    },
+                );
+                while verification_cache.len() > BILIBILI_JOIN_VERIFICATION_CACHE_LIMIT {
+                    let Some(oldest_key) = verification_cache.keys().next().cloned() else {
+                        break;
+                    };
+                    verification_cache.remove(&oldest_key);
+                }
+            } else {
+                continue;
+            }
+            JoinedVerificationCacheValue {
+                content_stamp,
+                has_video,
+                has_audio,
+            }
+        };
+        if !media_satisfies_download_mode(mode, verification.has_video, verification.has_audio) {
+            continue;
+        }
+        let Some(current_nfo_after) = read_current_bilibili_join_nfo(root, &candidate.nfo_path)
+            .ok()
+            .flatten()
+        else {
+            continue;
+        };
+        if current_nfo_after.metadata.identity() != candidate.metadata.identity()
+            || current_nfo_after.metadata.media_bytes != candidate.metadata.media_bytes
+            || !current_nfo_after
+                .metadata
+                .media_sha256
+                .eq_ignore_ascii_case(&candidate.metadata.media_sha256)
+        {
+            continue;
+        }
+        let Some(media_after) = root.open_bound_file(&candidate.path).ok().flatten() else {
+            continue;
+        };
+        if media_after.identity() != candidate.media_identity
+            || MediaContentStamp::from_bound_file(&media_after).ok()
+                != Some(verification.content_stamp)
+            || root.validate_configured_root().is_err()
+        {
+            continue;
+        }
+        return Some(ExistingEpisodeEvidence {
+            path: candidate.path.clone(),
+            identity: candidate.media_identity,
+            sidecars: Vec::new(),
+            content_stamp: verification.content_stamp,
+            joined: Some(JoinedEpisodeProof {
+                nfo_path: candidate.nfo_path.clone(),
+                identity: current_nfo_after.metadata.identity(),
+                media_sha256: current_nfo_after.metadata.media_sha256,
+                media_bytes: current_nfo_after.metadata.media_bytes,
+                matched_part: JoinPartIdentity {
+                    cid: matched_part.cid,
+                    page: matched_part.page,
+                    start_us: matched_part.start_us,
+                    end_us: matched_part.end_us,
+                },
+            }),
+        });
     }
     None
 }
@@ -7496,6 +7750,16 @@ struct ExistingEpisodeEvidence {
     identity: EntryIdentity,
     sidecars: Vec<ExistingSidecarEvidence>,
     content_stamp: MediaContentStamp,
+    joined: Option<JoinedEpisodeProof>,
+}
+
+#[derive(Clone, Debug)]
+struct JoinedEpisodeProof {
+    nfo_path: PathBuf,
+    identity: JoinIdentity,
+    media_sha256: String,
+    media_bytes: u64,
+    matched_part: JoinPartIdentity,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -7522,32 +7786,64 @@ fn bilibili_report_evidence_from_skipped(
 fn bilibili_report_evidence_from_entries(
     entries: &[(BilibiliDownloadEntry, ExistingEpisodeEvidence)],
 ) -> ExistingBilibiliReportEvidence {
-    let mut seen_paths = BTreeSet::new();
+    let mut skipped_by_path = BTreeMap::<PathBuf, ExistingBilibiliMediaEvidence>::new();
+    for (entry, evidence) in entries {
+        let incoming_joined = evidence
+            .joined
+            .as_ref()
+            .map(|joined| ExistingBilibiliJoinedProof {
+                nfo_path: joined.nfo_path.clone(),
+                identity: joined.identity.clone(),
+                media_sha256: joined.media_sha256.clone(),
+                media_bytes: joined.media_bytes,
+                matched_parts: vec![joined.matched_part.clone()],
+            });
+        let incoming = ExistingBilibiliMediaEvidence {
+            path: evidence.path.clone(),
+            device: evidence.identity.device(),
+            inode: evidence.identity.inode(),
+            sidecars: evidence
+                .sidecars
+                .iter()
+                .map(|sidecar| ExistingBilibiliSidecarEvidence {
+                    path: sidecar.path.clone(),
+                    device: sidecar.identity.device(),
+                    inode: sidecar.identity.inode(),
+                })
+                .collect(),
+            aid: entry.aid,
+            bvid: entry.bvid.clone(),
+            cid: entry.cid,
+            epid: entry.epid.unwrap_or_default(),
+            content_stamp: evidence.content_stamp,
+            joined: incoming_joined,
+        };
+        if let Some(existing) = skipped_by_path.get_mut(&incoming.path) {
+            if let (Some(existing_joined), Some(incoming_joined)) =
+                (&mut existing.joined, incoming.joined)
+                && existing_joined.nfo_path == incoming_joined.nfo_path
+                && existing_joined.identity == incoming_joined.identity
+                && existing_joined.media_bytes == incoming_joined.media_bytes
+                && existing_joined
+                    .media_sha256
+                    .eq_ignore_ascii_case(&incoming_joined.media_sha256)
+            {
+                for part in incoming_joined.matched_parts {
+                    if !existing_joined.matched_parts.contains(&part) {
+                        existing_joined.matched_parts.push(part);
+                    }
+                }
+                existing_joined
+                    .matched_parts
+                    .sort_by_key(|part| (part.page, part.cid));
+            }
+        } else {
+            skipped_by_path.insert(incoming.path.clone(), incoming);
+        }
+    }
     ExistingBilibiliReportEvidence {
         expected_media_hashes: BTreeMap::new(),
-        skipped: entries
-            .iter()
-            .filter(|(_, evidence)| seen_paths.insert(evidence.path.clone()))
-            .map(|(entry, evidence)| ExistingBilibiliMediaEvidence {
-                path: evidence.path.clone(),
-                device: evidence.identity.device(),
-                inode: evidence.identity.inode(),
-                sidecars: evidence
-                    .sidecars
-                    .iter()
-                    .map(|sidecar| ExistingBilibiliSidecarEvidence {
-                        path: sidecar.path.clone(),
-                        device: sidecar.identity.device(),
-                        inode: sidecar.identity.inode(),
-                    })
-                    .collect(),
-                aid: entry.aid,
-                bvid: entry.bvid.clone(),
-                cid: entry.cid,
-                epid: entry.epid.unwrap_or_default(),
-                content_stamp: evidence.content_stamp,
-            })
-            .collect(),
+        skipped: skipped_by_path.into_values().collect(),
     }
 }
 
@@ -7564,6 +7860,11 @@ pub(crate) fn normalize_existing_bilibili_report_evidence(
         for sidecar in &mut skipped.sidecars {
             sidecar.path = logical_download_root_path(root, &sidecar.path)?
                 .context("skipped Bilibili sidecar evidence is outside configured output root")?;
+        }
+        if let Some(joined) = skipped.joined.as_mut() {
+            joined.nfo_path = logical_download_root_path(root, &joined.nfo_path)?.context(
+                "skipped Bilibili joined NFO evidence is outside configured output root",
+            )?;
         }
         skipped
             .sidecars
@@ -7679,6 +7980,17 @@ fn validate_existing_bilibili_report_evidence_identity(
                 skipped.path.display()
             );
         }
+        if let Some(joined) = &skipped.joined {
+            validate_joined_report_proof(root, &media_path, &media, skipped, joined).with_context(
+                || {
+                    format!(
+                        "failed to validate skipped joined Bilibili proof: {}",
+                        skipped.path.display()
+                    )
+                },
+            )?;
+            continue;
+        }
         let sidecars = match validate_current_bilibili_sidecars(root, &media_path, &episode)
             .with_context(|| {
                 format!(
@@ -7734,6 +8046,72 @@ fn validate_existing_bilibili_report_evidence_identity(
                 skipped.path.display()
             );
         }
+    }
+    Ok(())
+}
+
+fn validate_joined_report_proof(
+    root: &RootedFs,
+    media_path: &Path,
+    media: &BoundFile,
+    skipped: &ExistingBilibiliMediaEvidence,
+    joined: &ExistingBilibiliJoinedProof,
+) -> Result<()> {
+    joined.identity.validate()?;
+    if !skipped.sidecars.is_empty()
+        || skipped.bvid.as_deref() != Some(joined.identity.bvid.as_str())
+        || joined.media_bytes == 0
+        || joined.media_bytes != skipped.content_stamp.size
+        || joined.matched_parts.is_empty()
+    {
+        bail!("joined Bilibili report proof has inconsistent media or identity fields");
+    }
+    let expected_parts = joined
+        .identity
+        .parts
+        .iter()
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    let matched_parts = joined
+        .matched_parts
+        .iter()
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    if matched_parts.len() != joined.matched_parts.len()
+        || matched_parts.is_empty()
+        || !matched_parts.is_subset(&expected_parts)
+    {
+        bail!("joined Bilibili report proof contains an unmatched or repeated CID range");
+    }
+    let nfo_path = logical_download_root_path(root, &joined.nfo_path)?
+        .context("joined Bilibili NFO proof is outside configured output root")?;
+    let nfo = read_current_bilibili_join_nfo(root, &nfo_path)?
+        .context("joined Bilibili NFO proof disappeared before report completion")?;
+    if nfo.metadata.identity() != joined.identity
+        || nfo.metadata.media_bytes != joined.media_bytes
+        || !nfo
+            .metadata
+            .media_sha256
+            .eq_ignore_ascii_case(&joined.media_sha256)
+    {
+        bail!("joined Bilibili NFO no longer proves the recorded CID ranges and output hash");
+    }
+    let current_stamp = MediaContentStamp::from_bound_file(media)?;
+    if current_stamp != skipped.content_stamp
+        && !current_joined_media_matches(root, media_path, media.identity(), &nfo.metadata)?
+    {
+        bail!("joined Bilibili media content no longer matches its verified SHA-256");
+    }
+    let current_nfo = read_current_bilibili_join_nfo(root, &nfo_path)?
+        .context("joined Bilibili NFO proof disappeared during report validation")?;
+    if current_nfo.metadata.identity() != joined.identity
+        || current_nfo.metadata.media_bytes != joined.media_bytes
+        || !current_nfo
+            .metadata
+            .media_sha256
+            .eq_ignore_ascii_case(&joined.media_sha256)
+    {
+        bail!("joined Bilibili NFO changed during report validation");
     }
     Ok(())
 }
@@ -8399,14 +8777,47 @@ struct VideoIdentityIndex {
     overwrite_videos_by_identity: BTreeMap<VideoIdentity, Vec<PathBuf>>,
     metadata_videos_by_identity: BTreeMap<VideoIdentity, Vec<PathBuf>>,
     metadata_sidecar_identities_by_video: BTreeMap<PathBuf, Vec<Vec<VideoIdentity>>>,
+    joined_by_bvid: BTreeMap<String, Vec<JoinedMediaCandidate>>,
+    joined_verification_cache:
+        Arc<StdMutex<BTreeMap<JoinedVerificationCacheKey, JoinedVerificationCacheValue>>>,
+    joined_verification_locks:
+        Arc<StdMutex<BTreeMap<JoinedVerificationCacheKey, Arc<StdMutex<()>>>>>,
+    joined_marker_videos: BTreeSet<PathBuf>,
     root: Option<RootedFs>,
     file_identities: BTreeMap<PathBuf, EntryIdentity>,
+}
+
+#[derive(Clone, Debug)]
+struct JoinedMediaCandidate {
+    path: PathBuf,
+    nfo_path: PathBuf,
+    media_identity: EntryIdentity,
+    metadata: JoinMetadata,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct JoinedVerificationCacheKey {
+    path: PathBuf,
+    media_device: u64,
+    media_inode: u64,
+    identity: JoinIdentity,
+    media_sha256: String,
+    media_bytes: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct JoinedVerificationCacheValue {
+    content_stamp: MediaContentStamp,
+    has_video: bool,
+    has_audio: bool,
 }
 
 const BILIBILI_ENTRY_CANDIDATE_PATH_LIMIT: usize = 256;
 const BILIBILI_ENTRY_SIDECAR_SET_LIMIT: usize = 1024;
 const BILIBILI_ENTRY_SIDECAR_IDENTITY_LIMIT: usize = 4096;
 const BILIBILI_ENTRY_SIDECAR_IDENTITY_BYTE_LIMIT: usize = 1024 * 1024;
+const BILIBILI_JOIN_VERIFICATION_CACHE_LIMIT: usize = 128;
+const BILIBILI_JOIN_VERIFICATION_LOCK_LIMIT: usize = 128;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum IdentityIndexReadPolicy {
@@ -8459,6 +8870,8 @@ impl VideoIdentityIndex {
 
         let mut snapshot = Self {
             root: self.root.clone(),
+            joined_verification_cache: Arc::clone(&self.joined_verification_cache),
+            joined_verification_locks: Arc::clone(&self.joined_verification_locks),
             ..Self::default()
         };
         for identity in identities {
@@ -8479,6 +8892,32 @@ impl VideoIdentityIndex {
                 snapshot.file_identities.insert(video, *identity);
             }
         }
+        if let Some(bvid) = entry.bvid.as_deref()
+            && let Some(candidates) = self.joined_by_bvid.get(bvid)
+        {
+            let matching = candidates
+                .iter()
+                .filter(|candidate| {
+                    candidate
+                        .metadata
+                        .parts
+                        .iter()
+                        .any(|part| part.cid == entry.cid && part.page == entry.index)
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            if matching.len() > BILIBILI_JOIN_VERIFICATION_CANDIDATE_LIMIT {
+                return None;
+            }
+            if !matching.is_empty() {
+                for candidate in &matching {
+                    snapshot
+                        .file_identities
+                        .insert(candidate.path.clone(), candidate.media_identity);
+                }
+                snapshot.joined_by_bvid.insert(bvid.to_string(), matching);
+            }
+        }
         Some(snapshot)
     }
 
@@ -8489,6 +8928,9 @@ impl VideoIdentityIndex {
     ) {
         self.file_identities
             .insert(evidence.path.clone(), evidence.identity);
+        if evidence.joined.is_some() {
+            return;
+        }
         if evidence.sidecars.is_empty() {
             return;
         }
@@ -8525,6 +8967,74 @@ impl VideoIdentityIndex {
             .entry(video.to_path_buf())
             .or_default()
             .push(identities);
+    }
+
+    fn insert_joined_candidate(&mut self, candidate: JoinedMediaCandidate) {
+        let candidates = self
+            .joined_by_bvid
+            .entry(candidate.metadata.bvid.clone())
+            .or_default();
+        if candidates
+            .iter()
+            .any(|existing| existing.path == candidate.path)
+        {
+            return;
+        }
+        candidates.push(candidate);
+    }
+
+    fn has_joined_candidate_for_entry(&self, entry: &BilibiliDownloadEntry) -> bool {
+        let Some(bvid) = entry.bvid.as_deref() else {
+            return false;
+        };
+        self.joined_by_bvid.get(bvid).is_some_and(|candidates| {
+            candidates.iter().any(|candidate| {
+                candidate.metadata.bvid == bvid
+                    && candidate
+                        .metadata
+                        .parts
+                        .iter()
+                        .any(|part| part.cid == entry.cid && part.page == entry.index)
+            })
+        })
+    }
+
+    fn joined_verification_lock(
+        &self,
+        key: &JoinedVerificationCacheKey,
+    ) -> Option<Arc<StdMutex<()>>> {
+        let mut locks = self.joined_verification_locks.lock().ok()?;
+        if locks.len() >= BILIBILI_JOIN_VERIFICATION_LOCK_LIMIT {
+            locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+        }
+        Some(Arc::clone(
+            locks
+                .entry(key.clone())
+                .or_insert_with(|| Arc::new(StdMutex::new(()))),
+        ))
+    }
+
+    fn purge_bilibili_evidence_for_video(&mut self, video: &Path) {
+        for identities in [
+            &mut self.videos_by_identity,
+            &mut self.overwrite_videos_by_identity,
+            &mut self.metadata_videos_by_identity,
+        ] {
+            identities.retain(|identity, videos| {
+                if identity.provider == VideoProvider::Bilibili {
+                    videos.retain(|path| path != video);
+                }
+                !videos.is_empty()
+            });
+        }
+        if let Some(sidecar_sets) = self.metadata_sidecar_identities_by_video.get_mut(video) {
+            for identities in sidecar_sets.iter_mut() {
+                identities.retain(|identity| identity.provider != VideoProvider::Bilibili);
+            }
+            sidecar_sets.retain(|identities| !identities.is_empty());
+        }
+        self.metadata_sidecar_identities_by_video
+            .retain(|_, identities| !identities.is_empty());
     }
 
     fn videos(&self, identity: &VideoIdentity) -> &[PathBuf] {
@@ -21415,6 +21925,10 @@ fn index_video_identities(
         index_metadata_sidecar(index, video, path, path, read_policy)?;
     }
 
+    if index.joined_marker_videos.remove(video) {
+        index.purge_bilibili_evidence_for_video(video);
+    }
+
     Ok(())
 }
 
@@ -21479,6 +21993,31 @@ fn index_metadata_sidecar(
             });
         }
     };
+    if identity_metadata_kind(logical_path) == Some(IdentityMetadataKind::Nfo)
+        && content.contains("<bilibili_join")
+    {
+        index.joined_marker_videos.insert(video.to_path_buf());
+        let parsed = bilibili_join_metadata::parse_nfo(&content);
+        let Ok(Some(metadata)) = parsed else {
+            // Joined NFOs are evidence only when the complete typed proof parses. Keep stale or
+            // tampered marker files out of the ordinary scalar-CID index and let normal planning
+            // continue without this candidate.
+            return Ok(());
+        };
+        let Some(media_identity) = index.file_identities.get(video).copied() else {
+            return Ok(());
+        };
+        if !path_extension_is(video, "mkv") || !media_identity.is_file() {
+            return Ok(());
+        }
+        index.insert_joined_candidate(JoinedMediaCandidate {
+            path: video.to_path_buf(),
+            nfo_path: logical_path.to_path_buf(),
+            media_identity,
+            metadata,
+        });
+        return Ok(());
+    }
     let identities = match metadata_sidecar_identities(logical_path, &content) {
         Ok(identities) => identities,
         Err(_) if matches!(read_policy, IdentityIndexReadPolicy::BestEffort) => return Ok(()),
@@ -21550,9 +22089,315 @@ fn metadata_sidecar_identities(path: &Path, content: &str) -> Result<Vec<VideoId
                 .context("failed to parse info JSON")?;
             Ok(info_json_identities(&metadata))
         }
-        Some(IdentityMetadataKind::Nfo) => Ok(nfo_identities(content)),
+        Some(IdentityMetadataKind::Nfo) => {
+            if content.contains("<bilibili_join") {
+                return Ok(Vec::new());
+            }
+            Ok(nfo_identities(content))
+        }
         None => Ok(Vec::new()),
     }
+}
+
+const BILIBILI_JOIN_NFO_BYTE_LIMIT: usize = 1024 * 1024;
+const BILIBILI_JOIN_VERIFICATION_CANDIDATE_LIMIT: usize = 64;
+
+/// Finds a closed joined MKV in the final output directory that matches the selected recipe.
+/// The NFO is only identity evidence; the media must still be the same current regular-file
+/// object, match its recorded size, and retain its content stamp across full SHA-256 verification.
+pub(crate) fn existing_join_in_directory(
+    root: &RootedFs,
+    dir: &Path,
+    bvid: &str,
+    recipe: &str,
+    part_count: usize,
+) -> Result<Option<PathBuf>> {
+    if part_count == 0 || recipe.len() != 64 || !recipe.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Ok(None);
+    }
+    let relative_dir = dir
+        .strip_prefix(root.logical_root_path())
+        .with_context(|| {
+            format!(
+                "joined-media lookup directory is outside the bound output root: {}",
+                dir.display()
+            )
+        })?;
+    if relative_dir.components().any(|component| {
+        matches!(
+            component,
+            std::path::Component::CurDir | std::path::Component::ParentDir
+        )
+    }) {
+        bail!("joined-media lookup directory contains a non-canonical path component");
+    }
+    let Some(directory_identity) = (if relative_dir.as_os_str().is_empty() {
+        root.validate_configured_root()?;
+        Some(root.root_identity())
+    } else {
+        root.entry_identity(dir)?
+    }) else {
+        return Ok(None);
+    };
+    if !directory_identity.is_dir() {
+        bail!(
+            "joined-media lookup target is not a directory: {}",
+            dir.display()
+        );
+    }
+
+    let inventory = build_identity_media_inventory(dir, StagedPrimaryMediaKind::Video)?;
+    let mut matching_candidates = 0usize;
+    let mut companion_access_error = None;
+    for video in inventory.media_files {
+        if !path_extension_is(&video, "mkv") {
+            continue;
+        }
+        let Some(media_identity) = root.entry_identity(&video)? else {
+            continue;
+        };
+        if !media_identity.is_file() {
+            continue;
+        }
+        let Some(sidecars) = inventory.metadata_sidecars.get(&video) else {
+            continue;
+        };
+        for sidecar in sidecars {
+            if identity_metadata_kind(sidecar) != Some(IdentityMetadataKind::Nfo) {
+                continue;
+            }
+            let Some(nfo) = read_current_bilibili_join_nfo(root, sidecar)? else {
+                continue;
+            };
+            if nfo.metadata.bvid != bvid
+                || !nfo.metadata.inputs_sha256.eq_ignore_ascii_case(recipe)
+                || nfo.metadata.parts.len() != part_count
+            {
+                continue;
+            }
+            matching_candidates = matching_candidates.saturating_add(1);
+            if matching_candidates > BILIBILI_JOIN_VERIFICATION_CANDIDATE_LIMIT {
+                bail!(
+                    "joined-media lookup exceeded its {} matching-candidate verification limit",
+                    BILIBILI_JOIN_VERIFICATION_CANDIDATE_LIMIT
+                );
+            }
+            let verified_sidecars = match current_joined_sidecars(root, &video, &nfo.metadata) {
+                Ok(Some(sidecars)) => sidecars,
+                Ok(None) => continue,
+                Err(error) => {
+                    companion_access_error.get_or_insert(error);
+                    continue;
+                }
+            };
+            if !current_joined_media_matches(root, &video, media_identity, &nfo.metadata)? {
+                continue;
+            }
+            let Some(current_nfo) = read_current_bilibili_join_nfo(root, sidecar)? else {
+                continue;
+            };
+            if current_nfo.metadata.identity() != nfo.metadata.identity()
+                || current_nfo.metadata.media_bytes != nfo.metadata.media_bytes
+                || current_nfo.metadata.sidecars != nfo.metadata.sidecars
+                || !current_nfo
+                    .metadata
+                    .media_sha256
+                    .eq_ignore_ascii_case(&nfo.metadata.media_sha256)
+            {
+                continue;
+            }
+            match joined_sidecars_remain_current(root, &verified_sidecars) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(error) => {
+                    companion_access_error.get_or_insert(error);
+                    continue;
+                }
+            }
+            let current_directory_identity = if relative_dir.as_os_str().is_empty() {
+                root.validate_configured_root()?;
+                Some(root.root_identity())
+            } else {
+                root.entry_identity(dir)?
+            };
+            if current_directory_identity != Some(directory_identity) {
+                return Ok(None);
+            }
+            return Ok(Some(video));
+        }
+    }
+    match companion_access_error {
+        Some(error) => Err(error).context("could not verify an existing joined subtitle companion"),
+        None => Ok(None),
+    }
+}
+
+struct CurrentBilibiliJoinNfo {
+    metadata: JoinMetadata,
+}
+
+fn read_current_bilibili_join_nfo(
+    root: &RootedFs,
+    sidecar: &Path,
+) -> Result<Option<CurrentBilibiliJoinNfo>> {
+    let Some(expected_identity) = root.entry_identity(sidecar)? else {
+        return Ok(None);
+    };
+    if !expected_identity.is_file() {
+        return Ok(None);
+    }
+    let Some(file) = root.open_bound_file(sidecar)? else {
+        return Ok(None);
+    };
+    if file.identity() != expected_identity {
+        return Ok(None);
+    }
+    let before = file.content_stamp()?;
+    if before.0 > BILIBILI_JOIN_NFO_BYTE_LIMIT as u64 {
+        return Ok(None);
+    }
+    let bytes = file.read_limited(BILIBILI_JOIN_NFO_BYTE_LIMIT)?;
+    let after = file.content_stamp()?;
+    if before != after
+        || after.0 != bytes.len() as u64
+        || root.entry_identity(sidecar)? != Some(expected_identity)
+    {
+        return Ok(None);
+    }
+    let Ok(content) = std::str::from_utf8(&bytes) else {
+        return Ok(None);
+    };
+    let metadata = match bilibili_join_metadata::parse_nfo(content) {
+        Ok(Some(metadata)) => metadata,
+        Ok(None) | Err(_) => return Ok(None),
+    };
+    Ok(Some(CurrentBilibiliJoinNfo { metadata }))
+}
+
+fn current_joined_media_matches(
+    root: &RootedFs,
+    video: &Path,
+    expected_identity: EntryIdentity,
+    metadata: &JoinMetadata,
+) -> Result<bool> {
+    let Some(file) = root.open_bound_file(video)? else {
+        return Ok(false);
+    };
+    if file.identity() != expected_identity {
+        return Ok(false);
+    }
+    let before = file.content_stamp()?;
+    if before.0 != metadata.media_bytes {
+        return Ok(false);
+    }
+    let digest = encode_sha256(&file.sha256()?);
+    let after = file.content_stamp()?;
+    if before != after || !digest.eq_ignore_ascii_case(&metadata.media_sha256) {
+        return Ok(false);
+    }
+    let Some(current_file) = root.open_bound_file(video)? else {
+        return Ok(false);
+    };
+    if current_file.identity() != expected_identity {
+        return Ok(false);
+    }
+    Ok(current_file.content_stamp()? == after)
+}
+
+#[derive(Clone, Debug)]
+struct VerifiedJoinedSidecar {
+    path: PathBuf,
+    identity: EntryIdentity,
+    content_stamp: (u64, i64, i64, i64, i64),
+}
+
+fn current_joined_sidecars(
+    root: &RootedFs,
+    video: &Path,
+    metadata: &JoinMetadata,
+) -> Result<Option<Vec<VerifiedJoinedSidecar>>> {
+    let Some(stem) = video.file_stem().and_then(|stem| stem.to_str()) else {
+        return Ok(None);
+    };
+    let mut verified = Vec::with_capacity(metadata.sidecars.len());
+    for sidecar in &metadata.sidecars {
+        let path = video.with_file_name(format!("{stem}{}", sidecar.suffix));
+        let Some(proof) = current_join_sidecar(root, &path, sidecar)? else {
+            return Ok(None);
+        };
+        verified.push(proof);
+    }
+    Ok(Some(verified))
+}
+
+fn current_join_sidecar(
+    root: &RootedFs,
+    path: &Path,
+    expected: &JoinSidecar,
+) -> Result<Option<VerifiedJoinedSidecar>> {
+    let Some(identity) = root.entry_identity(path)? else {
+        return Ok(None);
+    };
+    if !identity.is_file() {
+        return Ok(None);
+    }
+    let Some(file) = root.open_bound_file(path)? else {
+        return Ok(None);
+    };
+    if file.identity() != identity {
+        return Ok(None);
+    }
+    let before = file.content_stamp()?;
+    if before.0 != expected.bytes {
+        return Ok(None);
+    }
+    let digest = encode_sha256(&file.sha256()?);
+    let after = file.content_stamp()?;
+    if before != after || !digest.eq_ignore_ascii_case(&expected.sha256) {
+        return Ok(None);
+    }
+    let Some(current_file) = root.open_bound_file(path)? else {
+        return Ok(None);
+    };
+    if current_file.identity() != identity
+        || current_file.content_stamp()? != after
+        || root.entry_identity(path)? != Some(identity)
+    {
+        return Ok(None);
+    }
+    Ok(Some(VerifiedJoinedSidecar {
+        path: path.to_path_buf(),
+        identity,
+        content_stamp: after,
+    }))
+}
+
+fn joined_sidecars_remain_current(
+    root: &RootedFs,
+    sidecars: &[VerifiedJoinedSidecar],
+) -> Result<bool> {
+    for sidecar in sidecars {
+        if root.entry_identity(&sidecar.path)? != Some(sidecar.identity) {
+            return Ok(false);
+        }
+        let Some(file) = root.open_bound_file(&sidecar.path)? else {
+            return Ok(false);
+        };
+        if file.identity() != sidecar.identity
+            || file.content_stamp()? != sidecar.content_stamp
+            || root.entry_identity(&sidecar.path)? != Some(sidecar.identity)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn path_extension_is(path: &Path, expected: &str) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case(expected))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23902,6 +24747,81 @@ struct BoundStagingDir {
     identity: EntryIdentity,
     removed: bool,
     preserve_on_drop: AtomicBool,
+}
+
+/// A join uses the same publication lock, private staging and recovery manifest
+/// as a regular video download.
+pub(crate) struct BilibiliJoinStaging {
+    staging: BoundStagingDir,
+    guard: VideoOutputGuard,
+}
+
+impl BilibiliJoinStaging {
+    pub(crate) async fn open(expected_root: &RootedFs) -> Result<Self> {
+        let guard = video_output_lock(
+            expected_root.logical_root_path(),
+            "Join Bilibili parts",
+            None,
+        )
+        .await?;
+        ensure!(
+            guard.root().root_identity() == expected_root.root_identity(),
+            "The media library changed. Refresh it and try again."
+        );
+        let staging = create_video_staging_dir(guard.root())?;
+        guard.begin_operation();
+        Ok(Self { staging, guard })
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        self.staging.path()
+    }
+
+    pub(crate) fn finish(self) -> Result<()> {
+        self.staging.finish()?;
+        self.guard.mark_operation_clean();
+        Ok(())
+    }
+
+    pub(crate) fn publish(
+        self,
+        final_dir: &Path,
+        media: &Path,
+        nfo: &Path,
+        subtitle_sidecars: &[PathBuf],
+        bvid: &str,
+    ) -> Result<PathBuf> {
+        let duplicate = VideoDuplicate {
+            identity: VideoIdentity {
+                provider: VideoProvider::Bilibili,
+                id: bvid.to_owned(),
+            },
+            existing_videos: Vec::new(),
+            overwrite_confirmation: None,
+            skip_summary: None,
+        };
+        let mut files = vec![media.to_path_buf(), nfo.to_path_buf()];
+        files.extend_from_slice(subtitle_sidecars);
+        let mut paths = move_staged_video_files_with_root(
+            MoveExecutionContext {
+                root: self.guard.root(),
+                staging: Some(&self.staging),
+                bilibili_group_receipt: None,
+                bilibili_collection_destination: None,
+                rewrite_local_nfo_references: false,
+            },
+            self.staging.path(),
+            final_dir,
+            &files,
+            VideoDuplicateAction::KeepBoth,
+            &duplicate,
+            StagedPrimaryMediaKind::Video,
+        )?;
+        ensure!(paths.len() == 1, "expected one published joined MKV");
+        let path = paths.remove(0);
+        self.finish()?;
+        Ok(path)
+    }
 }
 
 impl BoundStagingDir {
@@ -29881,6 +30801,7 @@ mod tests {
             }],
             content_stamp: MediaContentStamp::from_bound_file(&media)
                 .expect("media content stamp should be readable"),
+            joined: None,
         };
         let mut identity_index = VideoIdentityIndex {
             root: Some(root),
@@ -34646,6 +35567,7 @@ mod tests {
                 }],
                 content_stamp: MediaContentStamp::from_bound_file(&media)
                     .expect("media content stamp should read"),
+                joined: None,
             },
         )];
 
@@ -34734,6 +35656,7 @@ mod tests {
                     epid: 456,
                     content_stamp: MediaContentStamp::from_bound_file(&media)
                         .expect("media content stamp should read"),
+                    joined: None,
                 }],
             }),
         };
@@ -34807,6 +35730,7 @@ mod tests {
                     }],
                     content_stamp: MediaContentStamp::from_bound_file(&bound_media)
                         .expect("media content stamp should read"),
+                    joined: None,
                 },
             )])),
         };
@@ -34942,6 +35866,7 @@ mod tests {
             epid: 34,
             content_stamp: MediaContentStamp::from_bound_file(&bound_media)
                 .expect("media stamp should read"),
+            joined: None,
         };
         let mut report = JobReport {
             saved_location: "episode.mp4".into(),
@@ -35038,6 +35963,7 @@ mod tests {
                     cid: 12,
                     epid: 34,
                     content_stamp: stamp,
+                    joined: None,
                 }],
             }),
         };
@@ -36099,6 +37025,591 @@ mod tests {
         .expect("bilibili duplicate should be found");
         assert_eq!(bilibili_duplicate.existing_videos, vec![bilibili_path]);
 
+        let _ = fs::remove_dir_all(video_dir);
+    }
+
+    #[test]
+    fn existing_join_directory_scan_finds_renamed_current_mkv_by_nfo_recipe() {
+        let video_dir = temp_test_dir("joined-output-directory-scan");
+        fs::create_dir_all(&video_dir).expect("joined output directory should create");
+        let original_video = video_dir.join("temporary-join.mkv");
+        let original_nfo = video_dir.join("temporary-join.nfo");
+        let media = b"verified joined video bytes";
+        fs::write(&original_video, media).expect("joined media should write");
+        let media_sha256 = encode_sha256(&<[u8; 32]>::from(Sha256::digest(media)));
+        let metadata = JoinMetadata {
+            bvid: "BV1abCDefG12".to_string(),
+            title: "Joined title".to_string(),
+            inputs_sha256: "a".repeat(64),
+            media_sha256,
+            media_bytes: media.len() as u64,
+            sidecars: Vec::new(),
+            parts: vec![
+                crate::bilibili_join_metadata::JoinPart {
+                    cid: 123,
+                    page: 1,
+                    title: "Part one".to_string(),
+                    start_us: 0,
+                    end_us: 100,
+                },
+                crate::bilibili_join_metadata::JoinPart {
+                    cid: 456,
+                    page: 2,
+                    title: "Part two".to_string(),
+                    start_us: 100,
+                    end_us: 200,
+                },
+            ],
+        };
+        let nfo =
+            bilibili_join_metadata::render_nfo(&metadata).expect("joined media NFO should render");
+        fs::write(&original_nfo, nfo).expect("joined NFO should write");
+
+        let video = video_dir.join("renamed output.mkv");
+        let nfo = video_dir.join("renamed output.nfo");
+        fs::rename(original_video, &video).expect("joined media should rename");
+        fs::rename(original_nfo, &nfo).expect("joined NFO should rename");
+        let root = RootedFs::new(&video_dir).expect("joined output root should bind");
+
+        let found = existing_join_in_directory(
+            &root,
+            &video_dir,
+            "BV1abCDefG12",
+            &metadata.inputs_sha256,
+            metadata.parts.len(),
+        )
+        .expect("joined output scan should succeed");
+        assert_eq!(found, Some(video.clone()));
+
+        let mut renamed_metadata = metadata.clone();
+        renamed_metadata.title = "Renamed in File Manager".to_string();
+        fs::write(
+            &nfo,
+            bilibili_join_metadata::render_nfo(&renamed_metadata)
+                .expect("renamed joined NFO should render"),
+        )
+        .expect("File Manager title edit should write");
+        assert_eq!(
+            existing_join_in_directory(
+                &root,
+                &video_dir,
+                "BV1abCDefG12",
+                &metadata.inputs_sha256,
+                metadata.parts.len(),
+            )
+            .expect("edited title should preserve the joined proof"),
+            Some(video.clone())
+        );
+
+        let nfo_content = fs::read_to_string(&nfo).expect("joined NFO should read");
+        assert!(
+            metadata_sidecar_identities(&nfo, &nfo_content)
+                .expect("joined NFO identity scan should parse")
+                .is_empty(),
+            "joined NFO must stay out of ordinary one-to-one Bilibili identities"
+        );
+        assert_eq!(
+            existing_join_in_directory(
+                &root,
+                &video_dir,
+                "BV1abCDefG12",
+                &metadata.inputs_sha256,
+                metadata.parts.len() + 1,
+            )
+            .expect("different part count should scan"),
+            None
+        );
+        let _ = fs::remove_dir_all(video_dir);
+    }
+
+    #[test]
+    fn existing_join_directory_scan_rejects_changed_or_wrong_size_media() {
+        let video_dir = temp_test_dir("joined-output-directory-stale");
+        fs::create_dir_all(&video_dir).expect("joined output directory should create");
+        let video = video_dir.join("joined.mkv");
+        let nfo = video_dir.join("joined.nfo");
+        let media = b"verified joined video bytes";
+        fs::write(&video, media).expect("joined media should write");
+        let metadata = JoinMetadata {
+            bvid: "BV1abCDefG12".to_string(),
+            title: "Joined title".to_string(),
+            inputs_sha256: "c".repeat(64),
+            media_sha256: encode_sha256(&<[u8; 32]>::from(Sha256::digest(media))),
+            media_bytes: media.len() as u64,
+            sidecars: Vec::new(),
+            parts: vec![
+                crate::bilibili_join_metadata::JoinPart {
+                    cid: 789,
+                    page: 1,
+                    title: "Part one".to_string(),
+                    start_us: 0,
+                    end_us: 150,
+                },
+                crate::bilibili_join_metadata::JoinPart {
+                    cid: 790,
+                    page: 2,
+                    title: "Part two".to_string(),
+                    start_us: 150,
+                    end_us: 300,
+                },
+            ],
+        };
+        fs::write(
+            &nfo,
+            bilibili_join_metadata::render_nfo(&metadata).expect("joined NFO should render"),
+        )
+        .expect("joined NFO should write");
+        let root = RootedFs::new(&video_dir).expect("joined output root should bind");
+
+        fs::write(&video, b"tampered joined video bytes")
+            .expect("same-sized changed media should write");
+        assert_eq!(
+            existing_join_in_directory(
+                &root,
+                &video_dir,
+                "BV1abCDefG12",
+                &metadata.inputs_sha256,
+                2,
+            )
+            .expect("changed media scan should succeed"),
+            None,
+            "a changed same-sized MKV must fail the stored SHA-256 check"
+        );
+
+        fs::write(&video, b"short").expect("wrong-sized media should write");
+        assert_eq!(
+            existing_join_in_directory(
+                &root,
+                &video_dir,
+                "BV1abCDefG12",
+                &metadata.inputs_sha256,
+                2,
+            )
+            .expect("wrong-sized media scan should succeed"),
+            None
+        );
+        let _ = fs::remove_dir_all(video_dir);
+    }
+
+    #[test]
+    fn existing_join_directory_scan_requires_intact_companions_after_keep_both_rename() {
+        let video_dir = temp_test_dir("joined-output-companion-reuse");
+        fs::create_dir_all(&video_dir).expect("joined output directory should create");
+        let original_stem = "temporary-join";
+        let original_video = video_dir.join(format!("{original_stem}.mkv"));
+        let original_nfo = video_dir.join(format!("{original_stem}.nfo"));
+        let media = b"verified joined video bytes";
+        let vtt = b"WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nHello\n";
+        let combined_ass = b"[Script Info]\nTitle: Joined subtitles and danmaku\n";
+        fs::write(&original_video, media).expect("joined media should write");
+        let metadata = JoinMetadata {
+            bvid: "BV1abCDefG12".to_string(),
+            title: "Joined title".to_string(),
+            inputs_sha256: "f".repeat(64),
+            media_sha256: encode_sha256(&<[u8; 32]>::from(Sha256::digest(media))),
+            media_bytes: media.len() as u64,
+            sidecars: vec![
+                JoinSidecar {
+                    suffix: ".zh.vtt".to_string(),
+                    bytes: vtt.len() as u64,
+                    sha256: encode_sha256(&<[u8; 32]>::from(Sha256::digest(vtt))),
+                },
+                JoinSidecar {
+                    suffix: ".subtitles-danmaku.zh-ass.ass".to_string(),
+                    bytes: combined_ass.len() as u64,
+                    sha256: encode_sha256(&<[u8; 32]>::from(Sha256::digest(combined_ass))),
+                },
+            ],
+            parts: vec![
+                crate::bilibili_join_metadata::JoinPart {
+                    cid: 321,
+                    page: 1,
+                    title: "Part one".to_string(),
+                    start_us: 0,
+                    end_us: 1_000_000,
+                },
+                crate::bilibili_join_metadata::JoinPart {
+                    cid: 654,
+                    page: 2,
+                    title: "Part two".to_string(),
+                    start_us: 1_000_000,
+                    end_us: 2_000_000,
+                },
+            ],
+        };
+        fs::write(
+            &original_nfo,
+            bilibili_join_metadata::render_nfo(&metadata).expect("joined NFO should render"),
+        )
+        .expect("joined NFO should write");
+        let original_vtt = video_dir.join(format!("{original_stem}.zh.vtt"));
+        let original_ass = video_dir.join(format!("{original_stem}.subtitles-danmaku.zh-ass.ass"));
+        fs::write(&original_vtt, vtt).expect("VTT companion should write");
+        fs::write(&original_ass, combined_ass).expect("ASS companion should write");
+
+        let renamed_stem = "renamed output (2)";
+        let video = video_dir.join(format!("{renamed_stem}.mkv"));
+        let nfo = video_dir.join(format!("{renamed_stem}.nfo"));
+        let vtt_path = video_dir.join(format!("{renamed_stem}.zh.vtt"));
+        let ass_path = video_dir.join(format!("{renamed_stem}.subtitles-danmaku.zh-ass.ass"));
+        fs::rename(original_video, &video).expect("joined MKV should rename");
+        fs::rename(original_nfo, &nfo).expect("joined NFO should rename");
+        fs::rename(original_vtt, &vtt_path).expect("VTT companion should follow rename");
+        fs::rename(original_ass, &ass_path).expect("ASS companion should follow rename");
+        let root = RootedFs::new(&video_dir).expect("joined output root should bind");
+
+        assert_eq!(
+            existing_join_in_directory(
+                &root,
+                &video_dir,
+                &metadata.bvid,
+                &metadata.inputs_sha256,
+                metadata.parts.len(),
+            )
+            .expect("renamed complete join should scan"),
+            Some(video.clone()),
+            "companion paths should follow the actual renamed or KeepBoth MKV stem"
+        );
+
+        #[cfg(unix)]
+        {
+            fs::set_permissions(&vtt_path, fs::Permissions::from_mode(0o000))
+                .expect("VTT companion should become unreadable");
+            if fs::File::open(&vtt_path).is_err() {
+                assert!(
+                    existing_join_in_directory(
+                        &root,
+                        &video_dir,
+                        &metadata.bvid,
+                        &metadata.inputs_sha256,
+                        metadata.parts.len(),
+                    )
+                    .is_err(),
+                    "an unreadable companion is an indeterminate result"
+                );
+            }
+            fs::set_permissions(&vtt_path, fs::Permissions::from_mode(0o600))
+                .expect("VTT companion permissions should be restored");
+        }
+
+        fs::remove_file(&vtt_path).expect("VTT companion should remove");
+        assert_eq!(
+            existing_join_in_directory(
+                &root,
+                &video_dir,
+                &metadata.bvid,
+                &metadata.inputs_sha256,
+                metadata.parts.len(),
+            )
+            .expect("missing companion should disqualify only this candidate"),
+            None
+        );
+
+        fs::write(&vtt_path, vtt).expect("VTT companion should be restored");
+        assert_eq!(
+            existing_join_in_directory(
+                &root,
+                &video_dir,
+                &metadata.bvid,
+                &metadata.inputs_sha256,
+                metadata.parts.len(),
+            )
+            .expect("complete companion set should scan"),
+            Some(video.clone())
+        );
+
+        let mut changed_vtt = vtt.to_vec();
+        changed_vtt[0] = b'X';
+        fs::write(&vtt_path, changed_vtt).expect("same-size VTT mutation should write");
+        assert_eq!(
+            existing_join_in_directory(
+                &root,
+                &video_dir,
+                &metadata.bvid,
+                &metadata.inputs_sha256,
+                metadata.parts.len(),
+            )
+            .expect("changed companion should disqualify only this candidate"),
+            None,
+            "same-size companion tampering must fail its SHA-256 receipt"
+        );
+        let _ = fs::remove_dir_all(video_dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn joined_output_is_typed_page_skip_evidence_and_never_an_ordinary_duplicate() {
+        let video_dir = temp_test_dir("joined-output-typed-page-skip");
+        fs::create_dir_all(&video_dir).expect("joined output directory should create");
+        let bvid = "BV1abCDefG12";
+        let video = video_dir.join(format!("P001 - Joined - [{bvid}] - [1080p h264].mkv"));
+        let nfo = video.with_extension("nfo");
+        let media = b"verified joined media bytes";
+        fs::write(&video, media).expect("joined media should write");
+        let metadata = JoinMetadata {
+            bvid: bvid.to_string(),
+            title: "Joined title".to_string(),
+            inputs_sha256: "d".repeat(64),
+            media_sha256: encode_sha256(&<[u8; 32]>::from(Sha256::digest(media))),
+            media_bytes: media.len() as u64,
+            sidecars: Vec::new(),
+            parts: vec![
+                crate::bilibili_join_metadata::JoinPart {
+                    cid: 123,
+                    page: 1,
+                    title: "Part one".to_string(),
+                    start_us: 21_000,
+                    end_us: 1_000_000,
+                },
+                crate::bilibili_join_metadata::JoinPart {
+                    cid: 456,
+                    page: 2,
+                    title: "Part two".to_string(),
+                    start_us: 1_000_000,
+                    end_us: 2_000_000,
+                },
+            ],
+        };
+        fs::write(
+            &nfo,
+            bilibili_join_metadata::render_nfo(&metadata).expect("joined NFO should render"),
+        )
+        .expect("joined NFO should write");
+        let probe_count = video_dir.join("ffprobe-count");
+        let ffprobe = video_dir.join("ffprobe-fixture");
+        fs::write(
+            &ffprobe,
+            format!(
+                "#!/bin/sh\nprintf x >> '{}'\nprintf 'video\\naudio\\n'\n",
+                probe_count.display()
+            ),
+        )
+        .expect("mock ffprobe should write");
+        fs::set_permissions(&ffprobe, fs::Permissions::from_mode(0o755))
+            .expect("mock ffprobe should be executable");
+
+        let mut config = test_config();
+        config.downloads.video_dir = video_dir.clone();
+        let index = build_video_identity_index_in_dir(
+            &video_dir,
+            StagedPrimaryMediaKind::Video,
+            IdentityIndexReadPolicy::BestEffort,
+        )
+        .expect("joined media identity index should build");
+        assert_eq!(index.joined_by_bvid.get(bvid).map(Vec::len), Some(1));
+        assert!(
+            index
+                .videos(&VideoIdentity {
+                    provider: VideoProvider::Bilibili,
+                    id: bvid.to_string(),
+                })
+                .is_empty(),
+            "joined output must not remain as a scalar BVID duplicate"
+        );
+        assert!(
+            index
+                .overwrite_videos(&bilibili_collection_cid_identity(123))
+                .is_empty(),
+            "joined output must not authorize overwrite of a page file"
+        );
+
+        let first_entry = BilibiliDownloadEntry {
+            index: 1,
+            bvid: Some(bvid.to_string()),
+            cid: 123,
+            title: "Part one".to_string(),
+            ..BilibiliDownloadEntry::default()
+        };
+        let check_entry = |entry: &BilibiliDownloadEntry| {
+            tokio::task::block_in_place(|| {
+                bilibili_plan_entry_compatible_existing_media_blocking(
+                    &config,
+                    &index,
+                    entry,
+                    DownloadMode::All,
+                    &ffprobe,
+                )
+            })
+        };
+        let first =
+            check_entry(&first_entry).expect("verified joined output should prove the first page");
+        assert_eq!(first.path, video);
+        assert!(first.sidecars.is_empty());
+        assert_eq!(
+            first
+                .joined
+                .as_ref()
+                .map(|joined| joined.matched_part.start_us),
+            Some(21_000)
+        );
+        assert_eq!(
+            fs::read(&probe_count).expect("probe counter should read"),
+            b"x",
+            "the first page requires one stream-profile check"
+        );
+
+        let second_entry = BilibiliDownloadEntry {
+            index: 2,
+            bvid: Some(bvid.to_string()),
+            cid: 456,
+            title: "Part two".to_string(),
+            ..BilibiliDownloadEntry::default()
+        };
+        let second = check_entry(&second_entry)
+            .expect("the same verified joined output should prove the second page");
+        assert_eq!(second.path, video);
+        assert_eq!(
+            second
+                .joined
+                .as_ref()
+                .map(|joined| joined.matched_part.page),
+            Some(2)
+        );
+        assert_eq!(
+            fs::read(&probe_count).expect("probe counter should read"),
+            b"x",
+            "the verified content stamp and profile should be reused for the next page"
+        );
+
+        let wrong_cid = BilibiliDownloadEntry {
+            cid: 999,
+            ..first_entry
+        };
+        assert!(check_entry(&wrong_cid).is_none());
+        let _ = fs::remove_dir_all(video_dir);
+    }
+
+    #[test]
+    fn joined_report_proof_aggregates_parts_and_ignores_outer_title_edits() {
+        let video_dir = temp_test_dir("joined-report-proof");
+        fs::create_dir_all(&video_dir).expect("joined output directory should create");
+        let video = video_dir.join("renamed-joined.mkv");
+        let nfo_path = video.with_extension("nfo");
+        let media = b"verified joined report media";
+        fs::write(&video, media).expect("joined media should write");
+        let metadata = JoinMetadata {
+            bvid: "BV1abCDefG12".to_string(),
+            title: "Original joined title".to_string(),
+            inputs_sha256: "e".repeat(64),
+            media_sha256: encode_sha256(&<[u8; 32]>::from(Sha256::digest(media))),
+            media_bytes: media.len() as u64,
+            sidecars: Vec::new(),
+            parts: vec![
+                crate::bilibili_join_metadata::JoinPart {
+                    cid: 123,
+                    page: 1,
+                    title: "Part one".to_string(),
+                    start_us: 0,
+                    end_us: 1_000_000,
+                },
+                crate::bilibili_join_metadata::JoinPart {
+                    cid: 456,
+                    page: 2,
+                    title: "Part two".to_string(),
+                    start_us: 1_000_000,
+                    end_us: 2_000_000,
+                },
+            ],
+        };
+        fs::write(
+            &nfo_path,
+            bilibili_join_metadata::render_nfo(&metadata).expect("joined NFO should render"),
+        )
+        .expect("joined NFO should write");
+        let root = RootedFs::new(&video_dir).expect("joined root should bind");
+        let media_file = root
+            .open_bound_file(&video)
+            .expect("joined media should open")
+            .expect("joined media should exist");
+        let content_stamp = MediaContentStamp::from_bound_file(&media_file)
+            .expect("joined media content stamp should read");
+        let join_identity = metadata.identity();
+        let evidence_for =
+            |matched_part: &crate::bilibili_join_metadata::JoinPart| ExistingEpisodeEvidence {
+                path: video.clone(),
+                identity: media_file.identity(),
+                sidecars: Vec::new(),
+                content_stamp,
+                joined: Some(JoinedEpisodeProof {
+                    nfo_path: nfo_path.clone(),
+                    identity: join_identity.clone(),
+                    media_sha256: metadata.media_sha256.clone(),
+                    media_bytes: metadata.media_bytes,
+                    matched_part: JoinPartIdentity {
+                        cid: matched_part.cid,
+                        page: matched_part.page,
+                        start_us: matched_part.start_us,
+                        end_us: matched_part.end_us,
+                    },
+                }),
+            };
+        let report_evidence = bilibili_report_evidence_from_entries(&[
+            (
+                BilibiliDownloadEntry {
+                    index: 1,
+                    bvid: Some(metadata.bvid.clone()),
+                    cid: 123,
+                    ..BilibiliDownloadEntry::default()
+                },
+                evidence_for(&metadata.parts[0]),
+            ),
+            (
+                BilibiliDownloadEntry {
+                    index: 2,
+                    bvid: Some(metadata.bvid.clone()),
+                    cid: 456,
+                    ..BilibiliDownloadEntry::default()
+                },
+                evidence_for(&metadata.parts[1]),
+            ),
+        ]);
+        assert_eq!(report_evidence.skipped.len(), 1);
+        assert_eq!(
+            report_evidence.skipped[0]
+                .joined
+                .as_ref()
+                .map(|joined| joined.matched_parts.len()),
+            Some(2)
+        );
+        let report = JobReport {
+            saved_location: video.display().to_string(),
+            details: "two joined pages skipped".to_string(),
+            primary_media_paths: vec![video.clone()],
+            existing_bilibili_evidence: Some(report_evidence),
+        };
+        validate_existing_bilibili_report_evidence_identity(&root, &report)
+            .expect("unchanged joined proof should validate");
+
+        let mut renamed_metadata = metadata.clone();
+        renamed_metadata.title = "Renamed in File Manager".to_string();
+        fs::write(
+            &nfo_path,
+            bilibili_join_metadata::render_nfo(&renamed_metadata)
+                .expect("renamed joined NFO should render"),
+        )
+        .expect("title edit should write");
+        validate_existing_bilibili_report_evidence_identity(&root, &report)
+            .expect("outer title edits must not invalidate the CID range proof");
+
+        let mut changed_ranges = renamed_metadata.clone();
+        changed_ranges.parts[1].start_us += 1_999;
+        fs::write(
+            &nfo_path,
+            bilibili_join_metadata::render_nfo(&changed_ranges)
+                .expect("bounded edited-range NFO should render"),
+        )
+        .expect("changed NFO should write");
+        assert!(validate_existing_bilibili_report_evidence_identity(&root, &report).is_err());
+
+        fs::write(
+            &nfo_path,
+            bilibili_join_metadata::render_nfo(&renamed_metadata)
+                .expect("restored joined NFO should render"),
+        )
+        .expect("restored NFO should write");
+        fs::write(&video, b"tampered joined report media")
+            .expect("same-size media mutation should write");
+        assert!(validate_existing_bilibili_report_evidence_identity(&root, &report).is_err());
         let _ = fs::remove_dir_all(video_dir);
     }
 
@@ -42732,6 +44243,7 @@ mod tests {
                             changed_seconds: 0,
                             changed_nanoseconds: 0,
                         },
+                        joined: None,
                     }],
                 }),
             },

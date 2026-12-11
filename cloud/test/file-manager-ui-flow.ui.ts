@@ -1142,6 +1142,127 @@ afterEach(async () => {
 });
 
 describe("file manager UI flow", () => {
+  it("queues a single-item Bilibili join from Details using only the registered library identity and item ID", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("crypto", webcrypto);
+    const bvid = "BV1xx411c7mD";
+    const snapshot = {
+      ...ownerSnapshot,
+      library: {
+        ...ownerSnapshot.library,
+        items: ownerSnapshot.library.items.map((item) => ({ ...item, source_ids: [bvid] })),
+      },
+    };
+    const fixture = await mountFileManagerFixture(snapshot, makeMemoryStorage());
+    element<HTMLButtonElement>('[data-details="item-alpha"]').click();
+    const detailsAction = element<HTMLButtonElement>('[data-bilibili-join-item="item-alpha"]');
+    expect(detailsAction.disabled).toBe(false);
+    detailsAction.click();
+    await vi.waitFor(() => expect(fixture.actions.some((action) => action.kind === "bilibili_join")).toBe(true));
+    const request = fixture.actions.find((action) => action.kind === "bilibili_join");
+    expect(request?.payload).toEqual({
+      library_id: LIBRARY_ID,
+      root_binding: ROOT_BINDING,
+      item_ids: ["item-alpha"],
+    });
+  });
+
+  it("queues explicit same-BV selections and disables mixed-BV selections", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("crypto", webcrypto);
+    const snapshot = {
+      ...ownerSnapshot,
+      library: {
+        ...ownerSnapshot.library,
+        items: ownerSnapshot.library.items.map((item) => ({
+          ...item,
+          source_ids: [item.id === "item-alpha" ? "BV1xx411c7mD" : item.id === "item-beta" ? "BV1xx411c7mD" : "BV1ab411c7mD"],
+        })),
+      },
+    };
+    const fixture = await mountFileManagerFixture(snapshot, makeMemoryStorage());
+    element<HTMLInputElement>('[data-select-item="item-alpha"]').click();
+    element<HTMLInputElement>('[data-select-item="item-beta"]').click();
+    const joinSelected = element<HTMLButtonElement>("#join-selected-bilibili");
+    expect(joinSelected.disabled).toBe(false);
+    expect(element<HTMLElement>("#join-selection-status").textContent).toContain("complete part list");
+    joinSelected.click();
+    await vi.waitFor(() => expect(fixture.actions.some((action) => action.kind === "bilibili_join")).toBe(true));
+    expect(fixture.actions.find((action) => action.kind === "bilibili_join")?.payload).toEqual({
+      library_id: LIBRARY_ID,
+      root_binding: ROOT_BINDING,
+      item_ids: ["item-alpha", "item-beta"],
+    });
+
+    const mixedFixture = await mountFileManagerFixture(snapshot, makeMemoryStorage());
+    element<HTMLInputElement>('[data-select-item="item-alpha"]').click();
+    element<HTMLInputElement>('[data-select-item="series-a-1"]').click();
+    expect(element<HTMLButtonElement>("#join-selected-bilibili").disabled).toBe(true);
+    expect(element<HTMLElement>("#join-selection-status").textContent).toContain("one Bilibili video");
+    expect(mixedFixture.actions.some((action) => action.kind === "bilibili_join")).toBe(false);
+  });
+
+  it("collapses uniquely matched originals under joined output, preserves search, and renders timeline and operation results", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("crypto", webcrypto);
+    const bvid = "BV1xx411c7mD";
+    const snapshot = {
+      ...ownerSnapshot,
+      library: {
+        ...ownerSnapshot.library,
+        items: [
+          { id: "part-one", title: "Part one", relative_path: "Films/Part-1.mkv", presence: "present", source_ids: [bvid, "cid101"] },
+          { id: "part-two", title: "Part two", relative_path: "Films/Part-2.mkv", presence: "present", source_ids: [bvid, "cid202"] },
+          {
+            id: "joined-output",
+            title: "Joined episode",
+            relative_path: "Films/Joined.mkv",
+            presence: "present",
+            source_ids: [bvid],
+            joined_parts: [
+              { cid: 101, page: 1, start_us: 0, end_us: 10_000_000 },
+              { cid: 202, page: 2, start_us: 10_000_000, end_us: 25_000_000 },
+            ],
+          },
+        ],
+      },
+      operations: [{
+        seq: 77,
+        kind: "bilibili_join",
+        status: "processing",
+        created_at: Math.floor(Date.now() / 1000),
+        result: { message: "Joining page 2 of 2", filename: "Joined.mkv", part_count: 2 },
+      }],
+    };
+    await mountFileManagerFixture(snapshot, makeMemoryStorage());
+
+    expect(document.querySelectorAll('#library-list [data-details="joined-output"]')).toHaveLength(1);
+    expect(document.querySelector('#library-list [data-details="part-one"]')).toBeNull();
+    const search = element<HTMLInputElement>("#search-input");
+    search.value = "Part one";
+    search.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(document.querySelector('#library-list [data-details="joined-output"]')).not.toBeNull();
+    expect(document.querySelector('#library-list [data-details="part-one"]')).not.toBeNull();
+    expect(document.querySelector('#library-list [data-details="part-two"]')).not.toBeNull();
+
+    const toggle = element<HTMLButtonElement>('[data-toggle-joined-parts="joined-output"]');
+    expect(toggle.textContent).toContain("1 match current filters");
+    toggle.click();
+    expect(element<HTMLButtonElement>('[data-toggle-joined-parts="joined-output"]').getAttribute("aria-expanded")).toBe("false");
+    element<HTMLButtonElement>('[data-toggle-joined-parts="joined-output"]').click();
+    expect(document.querySelector('#library-list [data-details="part-two"]')).not.toBeNull();
+
+    expect(element<HTMLElement>("#active-operation-list").textContent).toContain("Joining page 2 of 2");
+    expect(element<HTMLElement>("#active-operation-list").textContent).toContain("Joined.mkv");
+    expect(element<HTMLElement>("#active-operation-list").textContent).toContain("Parts joined");
+
+    element<HTMLButtonElement>('[data-details="joined-output"]').click();
+    const detailText = element<HTMLElement>(".detail-panel").textContent ?? "";
+    expect(detailText).toContain("Joined part timeline");
+    expect(detailText).toContain("CID 202");
+    expect(detailText).toContain("00:00:10.000–00:00:25.000");
+  });
+
   it("keeps the file selection tray out of the Torrents view while preserving its draft", async () => {
     vi.useFakeTimers();
     vi.stubGlobal("crypto", webcrypto);

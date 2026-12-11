@@ -18,7 +18,8 @@ export type RequestKind =
   | "staging_cleanup"
   | "danmaku_refresh"
   | "torrent_action"
-  | "bilibili_auth";
+  | "bilibili_auth"
+  | "bilibili_join";
 
 export interface InboxEnvelope {
   seq: number;
@@ -146,6 +147,10 @@ export interface BoundLibraryMutationIdentity extends Record<string, unknown> {
 export interface DownloadSubmitPayload extends BoundLibraryMutationIdentity {
   url: string;
   category?: string;
+}
+
+export interface BilibiliJoinPayload extends BoundLibraryMutationIdentity {
+  item_ids: string[];
 }
 
 export interface LocalSnapshot {

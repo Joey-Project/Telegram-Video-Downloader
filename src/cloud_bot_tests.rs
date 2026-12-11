@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::cloud::TEST_CLOUD_SECRET;
 use crate::file_provider::{MockQueueFileProvider, QueueFileProvider};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use futures_util::SinkExt;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -35,6 +35,409 @@ const TEST_TELEGRAM_TOKEN: &str = "codex_synth_v1_api_key_a";
 // Chunked migration fixtures hash and sync 8–16 MiB while the full suite shares the output slot.
 // Keep completion waits bounded without treating parallel-suite contention as a deadlock.
 const MIGRATION_TEST_COMPLETION_TIMEOUT: Duration = Duration::from_secs(60);
+
+#[tokio::test]
+async fn bilibili_join_file_manager_and_telegram_reuse_one_mkv_with_ranges() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let mut config = AppConfig::for_test();
+    config.downloads.video_dir = temp.path().join("videos");
+    config.downloads.pdf_dir = temp.path().join("pdfs");
+    config.bilibili.auth.state_path = temp.path().join("auth.json");
+    config.bilibili.auth.credential_file = temp.path().join("credentials.json");
+    config.ensure_runtime_dirs()?;
+    let first = config.downloads.video_dir.join("P001.mp4");
+    let output = tokio::process::Command::new(&config.tools.ffmpeg)
+        .args([
+            "-nostdin",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=blue:s=96x64:r=25:d=1",
+            "-c:v",
+            "libx264",
+            "-threads",
+            "1",
+            "-bf",
+            "0",
+        ])
+        .arg(&first)
+        .output()
+        .await;
+    let output = match output {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        output => output?,
+    };
+    ensure!(
+        output.status.success(),
+        "could not generate video fixture: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let second = config.downloads.video_dir.join("P002.mp4");
+    fs::copy(&first, &second)?;
+    let original_hash = format!("{:x}", Sha256::digest(fs::read(&first)?));
+    for (path, cid) in [(&first, 313), (&second, 5)] {
+        fs::write(
+            path.with_extension("nfo"),
+            format!(
+                "<movie><title>Part {cid}</title><uniqueid type=\"bilibili\">BV1Ha411j7Fm</uniqueid><uniqueid type=\"bilibili-cid\">cid{cid}</uniqueid></movie>",
+            ),
+        )?;
+    }
+    let subtitle = second.with_extension("zh.srt");
+    let danmaku = first.with_extension("danmaku.xml");
+    let subtitle_bytes = b"1\n00:00:00,100 --> 00:00:00,700\nSecond page subtitle\n";
+    let danmaku_bytes = br#"<i><d p="0.1,5,25,16777215,0,0,abcdef,1">First page comment</d></i>"#;
+    fs::write(&subtitle, subtitle_bytes)?;
+    fs::write(&danmaku, danmaku_bytes)?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    config.bilibili.global_args = vec!["--api-base".into(), format!("http://{address}")];
+    let upstream = tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await?;
+            let mut request = Vec::new();
+            let mut buffer = [0; 1024];
+            while !request.windows(4).any(|part| part == b"\r\n\r\n") {
+                let count = stream.read(&mut buffer).await?;
+                if count == 0 || request.len() > 8192 {
+                    bail!("invalid Bilibili fixture request");
+                }
+                request.extend_from_slice(&buffer[..count]);
+            }
+            let parts = r#"{"code":0,"data":{"aid":12345,"bvid":"BV1Ha411j7Fm","title":"Both parts","pages":[{"page":1,"cid":313,"part":"First"},{"page":2,"cid":5,"part":"Second"}]}}"#;
+            let text = String::from_utf8_lossy(&request);
+            let body = if text.starts_with("GET /x/tag/archive/tags") {
+                r#"{"code":0,"data":[]}"#
+            } else if text.starts_with("GET /x/web-interface/view?") {
+                parts
+            } else {
+                bail!("unexpected Bilibili fixture endpoint");
+            };
+            stream.write_all(format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            ).as_bytes()).await?;
+        }
+        #[allow(unreachable_code)]
+        Ok::<_, anyhow::Error>(())
+    });
+    let (telegram, mut outbound, stop, telegram_server) = spawn_fake_telegram_api().await;
+    let queue = Arc::new(QueueManager::open(&config)?);
+    let registration = queue
+        .registry_snapshot()?
+        .libraries
+        .into_iter()
+        .next()
+        .context("test library is unregistered")?;
+    let binding = registration
+        .root_binding_token()
+        .context("test library is unbound")?;
+    let inbox = Arc::new(open_runtime_test_inbox(&config.downloads.video_dir)?);
+    let initial = LibraryManager::open(&config.downloads.video_dir)?.scan(&[])?;
+    let first_id = initial
+        .items
+        .iter()
+        .find(|item| item.relative_path == "P001.mp4")
+        .context("first part was not scanned")?
+        .id
+        .clone();
+    let video_dir = config.downloads.video_dir.clone();
+    let runtime = make_runtime(telegram, config, queue, inbox);
+    let request = CloudRequest {
+        seq: 5040,
+        kind: "bilibili_join".into(),
+        payload: serde_json::json!({
+            "library_id": registration.id, "root_binding": binding, "item_ids": [first_id],
+        }),
+        created_at: now_millis(),
+        extra: serde_json::Map::new(),
+    };
+    for expected in ["Joined 2 parts", "already exists"] {
+        let result = dispatch_cloud_management(&runtime, &request).await?;
+        assert_eq!(result.status, InboxStatus::Completed, "{:?}", result.error);
+        let info = result.result.context("join receipt is missing")?;
+        assert!(info["message"].as_str().unwrap().contains(expected));
+        assert_eq!(info["part_count"], 2);
+        assert!(video_dir.join(info["filename"].as_str().unwrap()).is_file());
+    }
+    let scanned = LibraryManager::open(&video_dir)?.scan(&[])?;
+    let joined: Vec<_> = scanned
+        .items
+        .iter()
+        .filter(|item| !item.joined_parts.is_empty())
+        .collect();
+    assert_eq!(joined.len(), 1);
+    assert_eq!(
+        joined[0]
+            .joined_parts
+            .iter()
+            .map(|part| part.cid)
+            .collect::<Vec<_>>(),
+        [313, 5]
+    );
+    assert_eq!(
+        joined[0].joined_parts[0].end_us,
+        joined[0].joined_parts[1].start_us
+    );
+    let combined = video_dir
+        .join(&joined[0].relative_path)
+        .with_extension("subtitles-danmaku.zh.ass");
+    let combined_text = fs::read_to_string(&combined)?;
+    assert!(combined_text.contains("First page comment"));
+    assert!(
+        combined_text
+            .lines()
+            .any(|line| { line.contains("0:00:01.10") && line.contains("Second page subtitle") })
+    );
+    assert_eq!(fs::read(&subtitle)?, subtitle_bytes);
+    assert_eq!(fs::read(&danmaku)?, danmaku_bytes);
+    for part in [&first, &second] {
+        assert_eq!(
+            format!("{:x}", Sha256::digest(fs::read(part)?)),
+            original_hash
+        );
+    }
+    assert!(
+        outbound.try_recv().is_err(),
+        "file manager should not send Telegram messages"
+    );
+
+    let owner = runtime.bot.config.telegram.allowed_chat_ids[0];
+    let mut task = TaskRecord::new(
+        "u5040-0".into(),
+        5040,
+        9,
+        owner,
+        Some(owner),
+        0,
+        JobRequest::Bilibili {
+            url: "https://www.bilibili.com/video/BV1Ha411j7Fm".into(),
+            selection: Some(BilibiliSelection::All),
+        },
+    );
+    task.status = TaskStatus::Completed;
+    task.status_message_id = Some(123);
+    task.plan = Some(PlanValidationSnapshot {
+        stable_media_ids: vec![
+            "bvid:BV1Ha411j7Fm:cid:313:epid:none".into(),
+            "bvid:BV1Ha411j7Fm:cid:5:epid:none".into(),
+        ],
+        ..Default::default()
+    });
+    let callback = episode_group_terminal_keyboard(&task).inline_keyboard[0][0]
+        .callback_data
+        .clone();
+    runtime.bot.queue.create(task)?;
+    handle_callback_query(
+        runtime.bot.clone(),
+        serde_json::from_value(serde_json::json!({
+            "id": "join-test-callback",
+            "from": {"id": owner},
+            "message": {"message_id": 123, "chat": {"id": owner, "type": "private"}},
+            "data": callback,
+        }))?,
+    )
+    .await;
+    let ack = tokio::time::timeout(Duration::from_secs(5), outbound.recv())
+        .await?
+        .context("join callback was not answered")?;
+    assert_eq!(ack.method, "answerCallbackQuery");
+    assert_eq!(ack.body["text"], "Starting the join.");
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let edit = outbound
+                .recv()
+                .await
+                .context("join status was not edited")?;
+            assert_eq!(edit.method, "editMessageText");
+            assert_eq!(edit.body["message_id"], 123);
+            let text = edit.body["text"]
+                .as_str()
+                .context("join status has no text")?;
+            ensure!(!text.contains("Could not join"), "{text}");
+            if text.contains("already exists") {
+                return Ok::<_, anyhow::Error>(());
+            }
+        }
+    })
+    .await??;
+
+    let joined_path = video_dir.join(&joined[0].relative_path);
+    let mut tampered = fs::read(&joined_path)?;
+    *tampered.first_mut().context("joined media is empty")? ^= 0xff;
+    fs::write(&joined_path, &tampered)?;
+    let after_change = LibraryManager::open(&video_dir)?.scan(&[])?;
+    let changed = after_change
+        .items
+        .iter()
+        .find(|item| item.relative_path == joined[0].relative_path)
+        .context("same-size replacement was not found")?;
+    assert_eq!(changed.bytes, joined[0].bytes);
+    assert!(
+        changed.joined_parts.is_empty(),
+        "a content change invalidates the joined timeline"
+    );
+    upstream.abort();
+    let _ = stop.send(());
+    telegram_server.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn bilibili_join_dispatch_does_not_hold_the_management_lane() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let mut config = AppConfig::for_test();
+    config.downloads.video_dir = temp.path().join("videos");
+    config.downloads.pdf_dir = temp.path().join("pdfs");
+    config.ensure_runtime_dirs()?;
+    fs::write(
+        config.downloads.video_dir.join("clip.mp4"),
+        b"preview source",
+    )?;
+    fs::create_dir(config.downloads.video_dir.join("Sorted"))?;
+    let item_id = LibraryManager::open(&config.downloads.video_dir)?
+        .scan(&[])?
+        .items
+        .into_iter()
+        .find(|item| item.relative_path == "clip.mp4")
+        .context("preview source not indexed")?
+        .id;
+    let queue = Arc::new(QueueManager::open(&config)?);
+    let library = queue.default_video_destination()?;
+    let archive_path = temp.path().join("archive");
+    fs::create_dir(&archive_path)?;
+    let archive = queue.register_video_library("Archive", &archive_path, None, false, false)?;
+    let binding = queue
+        .registry_snapshot()?
+        .libraries
+        .into_iter()
+        .find(|registered| registered.id == library.library_id)
+        .and_then(|registered| registered.root_binding_token())
+        .context("current test library binding is missing")?;
+    let inbox = Arc::new(open_runtime_test_inbox(&config.downloads.video_dir)?);
+    let (telegram, _outbound, stop, telegram_server) = spawn_fake_telegram_api().await;
+    let runtime = make_runtime(telegram, config, queue, inbox);
+    let dispatcher = tokio::spawn(cloud_request_dispatcher(runtime.clone()));
+    let preview = run_library_management_test_request(
+        &runtime,
+        1,
+        "file_preview",
+        serde_json::json!({
+            "library_id": library.library_id,
+            "root_binding": binding,
+            "item_ids": [item_id],
+            "target_relative_dir": "Sorted",
+            "conflict": "skip",
+        }),
+    )
+    .await;
+    assert_eq!(
+        preview.status,
+        InboxStatus::AwaitingConfirmation,
+        "{:?}",
+        preview.error
+    );
+    let preview = preview.result.context("file preview payload is missing")?;
+    let join_slot = runtime.bilibili_join_dispatch.clone().try_acquire_owned()?;
+    runtime.inbox.persist(CloudRequest {
+        seq: 2,
+        kind: "bilibili_join".into(),
+        payload: serde_json::json!({}),
+        created_at: now_millis(),
+        extra: serde_json::Map::new(),
+    })?;
+    let started = Arc::new(Notify::new());
+    let (finish_join, wait_to_finish) = std::sync::mpsc::channel::<()>();
+    let active_join = {
+        let runtime = runtime.clone();
+        let started = Arc::clone(&started);
+        let binding = (library.library_id.clone(), binding);
+        tokio::spawn(async move {
+            run_cloud_library_operation_with_snapshot_update_and_policy(
+                &runtime,
+                "simulated join failed",
+                CloudLibraryFailurePolicy::PreserveAvailability,
+                CloudLibraryAdmission::BilibiliJoin,
+                Some(binding),
+                move |_, _, _| {
+                    started.notify_one();
+                    wait_to_finish.recv_timeout(Duration::from_secs(25))?;
+                    Ok(((), CloudLibrarySnapshotUpdate::Keep))
+                },
+            )
+            .await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(5), started.notified()).await?;
+    runtime.inbox.persist(CloudRequest {
+        seq: 3,
+        kind: "library_scan".into(),
+        payload: serde_json::json!({"library_id": library.library_id}),
+        created_at: now_millis(),
+        extra: serde_json::Map::new(),
+    })?;
+    runtime.inbox.persist(CloudRequest {
+        seq: 4,
+        kind: "file_confirm".into(),
+        payload: serde_json::json!({
+            "preview_id": preview["preview"]["id"],
+            "revision": preview["preview"]["revision"],
+        }),
+        created_at: now_millis(),
+        extra: serde_json::Map::new(),
+    })?;
+    let scan = run_library_management_test_request(
+        &runtime,
+        5,
+        "library_scan",
+        serde_json::json!({"library_id": archive.id}),
+    )
+    .await;
+    assert_eq!(scan.status, InboxStatus::Completed, "{:?}", scan.error);
+    assert_eq!(
+        runtime
+            .inbox
+            .record(2)?
+            .context("join request is missing")?
+            .status,
+        InboxStatus::Pending
+    );
+    assert_eq!(
+        runtime
+            .inbox
+            .record(3)?
+            .context("same-library scan is missing")?
+            .status,
+        InboxStatus::Retryable
+    );
+    assert_eq!(
+        runtime
+            .inbox
+            .record(4)?
+            .context("file confirmation is missing")?
+            .status,
+        InboxStatus::Retryable
+    );
+    assert_eq!(
+        runtime
+            .inbox
+            .record(1)?
+            .context("file preview is missing")?
+            .status,
+        InboxStatus::AwaitingConfirmation
+    );
+    assert!(!active_join.is_finished());
+    finish_join.send(())?;
+    active_join.await??;
+    dispatcher.abort();
+    let _ = dispatcher.await;
+    drop(join_slot);
+    let _ = stop.send(());
+    telegram_server.await??;
+    Ok(())
+}
 
 #[test]
 fn bilibili_auth_cloud_contract_rejects_extra_fields_and_never_echoes_request_ids() {
@@ -1945,6 +2348,8 @@ pub(super) fn make_runtime(
         telegram_dispatch: Arc::new(Semaphore::new(1)),
         management_dispatch: Arc::new(Semaphore::new(1)),
         metadata_recovery_dispatch: Arc::new(Semaphore::new(1)),
+        bilibili_join_dispatch: Arc::new(Semaphore::new(1)),
+        active_bilibili_join_library: tokio::sync::watch::channel(None).0,
         backlog_sync_gate: Arc::new(Mutex::new(())),
         reconciliation_complete: Arc::new(AtomicBool::new(true)),
         epoch_fatal: Arc::new(CloudEpochFatal::default()),
@@ -8589,6 +8994,7 @@ async fn snapshot_refresh_fails_promptly_on_state_version_error_and_recovers_aft
             collection: None,
             organization_status: None,
             attachments: Vec::new(),
+            joined_parts: Vec::new(),
             authoritative_nfo_path: None,
             confidence: Confidence::High,
             metadata_status: MetadataStatus::Complete,
@@ -10700,6 +11106,7 @@ async fn cloud_hourly_maintenance_skips_unchanged_state_and_publishes_changed_co
         collection: None,
         organization_status: None,
         attachments: Vec::new(),
+        joined_parts: Vec::new(),
         authoritative_nfo_path: None,
         confidence: Confidence::High,
         metadata_status: MetadataStatus::Complete,

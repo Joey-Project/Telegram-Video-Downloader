@@ -2144,6 +2144,64 @@ describe("Mini App identity and actions", () => {
     expect(changedWindow.status).toBe(409);
   });
 
+  it("accepts same-library Bilibili join requests with opaque IDs and rejects malformed or over-limit payloads before D1 writes", async () => {
+    const initData = await signInitData();
+    const now = Date.now();
+    const makeAction = (suffix: number, itemIds: string[], extras: Record<string, unknown> = {}) => ({
+      request_id: `00000000-0000-4000-8000-${String(suffix).padStart(12, "0")}`,
+      kind: "bilibili_join",
+      payload: {
+        library_id: "library-test",
+        root_binding: TEST_ROOT_BINDING,
+        item_ids: itemIds,
+        ...extras,
+      },
+      queued_at_ms: now + suffix,
+      replay_expires_at_ms: now + suffix + ACTION_REPLAY_WINDOW_MS,
+    });
+    const singlePayload = { library_id: "library-test", root_binding: TEST_ROOT_BINDING, item_ids: ["opaque-item-a"] };
+    const single = await ownerRequest("/api/actions", initData, {
+      method: "POST",
+      body: JSON.stringify(makeAction(901, singlePayload.item_ids)),
+    });
+    const fullSelection = Array.from({ length: 500 }, (_, index) => `opaque-item-${index}`);
+    const atLimit = await ownerRequest("/api/actions", initData, {
+      method: "POST",
+      body: JSON.stringify(makeAction(902, fullSelection)),
+    });
+    expect(single.status).toBe(202);
+    expect(atLimit.status).toBe(202);
+
+    const wrongOwner = await ownerRequest("/api/actions", await signInitData({ userId: ownerId + 1 }), {
+      method: "POST",
+      body: JSON.stringify(makeAction(903, ["opaque-item-forbidden"])),
+    });
+    expect(wrongOwner.status).toBe(403);
+    expect(await testEnv.DB.prepare("SELECT seq FROM inbox WHERE dedup_key = ?")
+      .bind("action:00000000-0000-4000-8000-000000000903").first()).toBeNull();
+
+    const invalidActions = [
+      makeAction(904, []),
+      makeAction(905, ["same", "same"]),
+      makeAction(906, Array.from({ length: 501 }, (_, index) => `opaque-item-${index}`)),
+      makeAction(907, ["opaque-item-a"], { filename: "caller-provided.mkv" }),
+      makeAction(908, ["opaque-item-a"], { library_id: "" }),
+      makeAction(909, [" opaque-item-a"]),
+    ];
+    for (const action of invalidActions) {
+      const response = await ownerRequest("/api/actions", initData, { method: "POST", body: JSON.stringify(action) });
+      expect(response.status, action.request_id).toBe(400);
+    }
+
+    const stored = await responseJson<{ requests: Array<{ kind: string; payload: Record<string, unknown> }> }>(await localRequests());
+    expect(stored.requests).toHaveLength(2);
+    expect(stored.requests[0]).toMatchObject({ kind: "bilibili_join", payload: singlePayload });
+    expect(stored.requests[1]).toMatchObject({
+      kind: "bilibili_join",
+      payload: { library_id: "library-test", root_binding: TEST_ROOT_BINDING, item_ids: fullSelection },
+    });
+  });
+
   it("rejects missing replay metadata before D1 writes", async () => {
     const initData = await signInitData();
     const requestId = "00000000-0000-4000-8000-000000000090";

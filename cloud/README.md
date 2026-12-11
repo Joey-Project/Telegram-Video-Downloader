@@ -68,6 +68,13 @@ results use the existing bounded operation snapshots. Final confirmation loads
 the saved review; file indexes and revisions are not accepted as replacement
 confirmation fields. This adds no idle polling or global inventory publishing.
 
+For Bilibili part joins, apply `0011_bilibili_join_kind.sql` to add the
+`bilibili_join` inbox kind while preserving existing requests and sequence
+history. Install the matching desktop version before serving the Worker and
+Mini App assets. The request carries the library binding and selected item IDs.
+The desktop verifies the page set, joins the media, and publishes the result
+through the existing File Manager snapshots.
+
 ## On-demand time snapshots
 
 The Mac stores authoritative local state. Cloudflare stores a snapshot from a particular

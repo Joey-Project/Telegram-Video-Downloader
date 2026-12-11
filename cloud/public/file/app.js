@@ -28,6 +28,7 @@ import { inspectDownloadSubmissionHistory, releaseDownloadSubmissionTracking } f
 import { dismissUnknownFileAction, isUnknownDeliveryAction, markUnknownFileAction, unknownFileActionForKind } from "./delivery-outcome.js";
 import { buildDownloadSubmitPayload, isBoundDownloadLibraryOption } from "./download-submit.js";
 import { createFileQueuedAction, fileActionRequestBody } from "./file-action-dispatch.js";
+import { bilibiliBvidForItem, buildBilibiliJoinPayload, collapseJoinedBilibiliPartRows, inspectBilibiliJoinSelection, verifiedJoinedParts } from "./bilibili-join.js";
 import { buildFilePreviewPayloadFromRenderedOption, buildLegacyMetadataPreviewPayloadFromRenderedOption, buildSelectedFilePreviewPayloadFromRenderedOption, clearFileIdentityScopedStateOnSnapshot, fileOperationIdentityMatches, fileOperationLibraryIdentity } from "./file-preview-identity.js";
 import { PREVIEW_CANCELLATION_DISMISSALS_STORAGE_KEY, PREVIEW_CANCELLATION_STORAGE_KEY, readPreviewCancellationDismissals, readPreviewCancellations, writePreviewCancellationDismissals, writePreviewCancellations } from "./preview-cancellation-state.js";
 import { createTorrentView } from "./torrent-view.js";
@@ -40,13 +41,13 @@ const ACTION_QUEUE_KEY = "file-manager.actions.v1";
 const actionReceiptCallbacks = new Map();
 const MAX_LEGACY_BYTES = 256 * 1024;
 const MAX_DISPLAY_SNAPSHOT_AGE_MS = 60 * 60 * 1_000;
-const RELOAD_PENDING_OPERATION_KINDS = new Set(["library_scan", "legacy_import", "staging_cleanup", "danmaku_refresh"]);
+const RELOAD_PENDING_OPERATION_KINDS = new Set(["library_scan", "legacy_import", "staging_cleanup", "danmaku_refresh", "bilibili_join"]);
 const SNAPSHOT_PENDING_OPERATION_STATUSES = new Set(["pending", "processing", "retryable"]);
 
 const telegram = window.Telegram?.WebApp;
 const initData = telegram?.initData ?? "";
 const initialParams = new URLSearchParams(window.location.search);
-const state = { ownerVerified: false, privateUiVisible: false, canDispatchActions: false, snapshot: null, libraryId: initialParams.get("library_id") ?? "", selected: new Set(), stagingSelected: new Set(), stagingQuery: "", stagingPage: 0, stagingScanKey: "", groupSelectionLimitNotice: null, quarantinedActionIds: new Set(), unknownActionOutcomes: new Map(), awaitingOperationResults: new Map(), view: initialParams.get("view") === "torrents" ? "torrents" : "library", torrentRouteOpened: false, query: "", historyQuery: "", libraryPage: 0, needsPage: 0, detailId: null, legacyOperation: null, legacyOperationKey: null, legacySelection: new Map(), legacyPage: 0, manualPickerKey: null, manualPickerQuery: "", toastTimer: 0, loading: false, draining: null, retryDelay: 1500, retryTimer: 0, downloadSubmission: null, downloadMessage: null, downloadFormOpened: false, metadataRecovery: null, metadataRecoverySelectionQueue: null, metadataRecoverySelectionRequestId: null, metadataRecoveryPreviewRequest: null, previewCancellations: new Map(), previewCancellationAttempts: new Set(), dismissedRecoveryRequestIds: new Set(), recoveryHiddenThroughSeq: new Map(), migrationConflictDrafts: new Map(), migrationConflictInvalidated: new Set() };
+const state = { ownerVerified: false, privateUiVisible: false, canDispatchActions: false, snapshot: null, libraryId: initialParams.get("library_id") ?? "", selected: new Set(), expandedJoinedParts: new Set(), collapsedJoinedParts: new Set(), stagingSelected: new Set(), stagingQuery: "", stagingPage: 0, stagingScanKey: "", groupSelectionLimitNotice: null, quarantinedActionIds: new Set(), unknownActionOutcomes: new Map(), awaitingOperationResults: new Map(), view: initialParams.get("view") === "torrents" ? "torrents" : "library", torrentRouteOpened: false, query: "", historyQuery: "", libraryPage: 0, needsPage: 0, detailId: null, legacyOperation: null, legacyOperationKey: null, legacySelection: new Map(), legacyPage: 0, manualPickerKey: null, manualPickerQuery: "", toastTimer: 0, loading: false, draining: null, retryDelay: 1500, retryTimer: 0, downloadSubmission: null, downloadMessage: null, downloadFormOpened: false, metadataRecovery: null, metadataRecoverySelectionQueue: null, metadataRecoverySelectionRequestId: null, metadataRecoveryPreviewRequest: null, previewCancellations: new Map(), previewCancellationAttempts: new Set(), dismissedRecoveryRequestIds: new Set(), recoveryHiddenThroughSeq: new Map(), migrationConflictDrafts: new Map(), migrationConflictInvalidated: new Set() };
 let snapshotUpdates = null;
 let snapshotUpdateStatus = "connecting";
 let snapshotRefreshPending = false;
@@ -1195,7 +1196,7 @@ function restoreAwaitingOperationResults() {
     }
   }
   for (const action of queue) {
-    if (!["library_scan", "legacy_import", "staging_cleanup", "danmaku_refresh", "torrent_action"].includes(action.kind)
+    if (!["library_scan", "legacy_import", "staging_cleanup", "danmaku_refresh", "torrent_action", "bilibili_join"].includes(action.kind)
         || state.quarantinedActionIds.has(action.request_id)
         || isUnknownDeliveryAction(action, state.unknownActionOutcomes)
         || actionReplayStatus(action).status !== "valid"
@@ -2172,6 +2173,24 @@ async function submitAction(kind, payload, { onQueued, onReceipt, requestId: sup
       return false;
     }
   }
+  if (kind === "bilibili_join") {
+    const libraryId = String(payload?.library_id ?? "");
+    const library = registeredMediaLibrary(state.snapshot, libraryId);
+    const current = resolveMediaLibrary(state.snapshot, libraryId).snapshot;
+    const expected = buildBilibiliJoinPayload({
+      libraryId,
+      rootBinding: payload?.root_binding,
+      items: current?.items,
+      itemIds: payload?.item_ids,
+    });
+    if (!expected || library?.root_binding !== expected.root_binding || libraryId !== activeLibraryId()
+        || Object.keys(payload).length !== 3 || payload.library_id !== expected.library_id
+        || payload.root_binding !== expected.root_binding
+        || JSON.stringify(payload.item_ids) !== JSON.stringify(expected.item_ids)) {
+      showToast("The selected parts no longer match one verified Bilibili video in this library. Refresh and select them again.");
+      return false;
+    }
+  }
   if (kind === "preview_cancel" && !reviewTargetForCancellation(payload)) {
     showToast("This preview is no longer awaiting review. Refresh the Requests view before cancelling it.");
     return false;
@@ -2241,6 +2260,7 @@ async function submitAction(kind, payload, { onQueued, onReceipt, requestId: sup
     if (kind === "download_submit") return !libraryCanOperate(String(payload?.library_id ?? ""));
     if (kind === "staging_cleanup") return payload?.operation !== "cancel" && !libraryCanOperate(String(payload?.library_id ?? ""));
     if (kind === "danmaku_refresh") return payload?.operation !== "cancel" && !libraryCanOperate(String(payload?.library_id ?? ""));
+    if (kind === "bilibili_join") return !libraryCanOperate(String(payload?.library_id ?? ""));
     if (kind === "library_migration_preview") {
       return !libraryCanOperate(String(payload?.source_library_id ?? ""))
         || !libraryCanOperate(String(payload?.target_library_id ?? ""));
@@ -2289,7 +2309,7 @@ async function submitAction(kind, payload, { onQueued, onReceipt, requestId: sup
     onQueued: (queuedAction) => {
       onQueued?.(queuedAction);
       if (typeof onReceipt === "function") actionReceiptCallbacks.set(queuedAction.request_id, onReceipt);
-      if (["library_scan", "legacy_import", "torrent_action", "danmaku_refresh"].includes(kind)) {
+      if (["library_scan", "legacy_import", "torrent_action", "danmaku_refresh", "bilibili_join"].includes(kind)) {
         state.awaitingOperationResults.set(queuedAction.request_id, awaitingOperationResultTracker(queuedAction));
       }
       if (kind === "staging_cleanup") {
@@ -2297,6 +2317,11 @@ async function submitAction(kind, payload, { onQueued, onReceipt, requestId: sup
       }
       if ((["file_preview", "library_migration_preview"].includes(kind)
           || ["staging_cleanup", "danmaku_refresh"].includes(kind) && payload?.operation === "preview") && state.view !== "waiting") {
+        state.view = "waiting";
+        render();
+      }
+      if (kind === "bilibili_join") {
+        state.detailId = null;
         state.view = "waiting";
         render();
       }
@@ -2381,7 +2406,7 @@ function renderFilters() {
   byId("known-folders").innerHTML = destinationSuggestions.map((folder) => `<option value="${escapeHtml(folder)}"></option>`).join("");
 }
 
-function itemRow(item, selectionEnabled = true, scope = "library") {
+function itemRow(item, selectionEnabled = true, scope = "library", includeJoinedParts = true) {
   const id = String(item.id ?? "");
   const selected = state.selected.has(id);
   const presence = statusOf(item);
@@ -2395,12 +2420,17 @@ function itemRow(item, selectionEnabled = true, scope = "library") {
   const movedTargetMarkup = movedTarget ? `<div class="moved-target"><span class="moved-target-label">Moved to ${escapeHtml(movedTarget.library_name)}</span><span class="moved-target-note">Source entry stays here as history.</span>${movedTargetRegistered
     ? `<button class="small-button moved-target-action" type="button" aria-label="Open ${escapeHtml(movedTarget.library_name)} item ${escapeHtml(movedTarget.item_id)}" data-open-moved-target data-source-library-id="${escapeHtml(activeLibraryId())}" data-source-item-id="${escapeHtml(id)}" data-target-library-id="${escapeHtml(movedTarget.library_id)}" data-target-item-id="${escapeHtml(movedTarget.item_id)}" data-target-relative-path="${escapeHtml(movedTarget.relative_path)}">Open target item</button>`
     : `<span class="moved-target-unavailable">Destination library is no longer registered.</span>`}</div>` : "";
+  const joinedOriginals = includeJoinedParts && Array.isArray(item.joined_originals) ? item.joined_originals : [];
+  const joinedOriginalCount = includeJoinedParts && Number.isSafeInteger(item.joined_original_count) ? item.joined_original_count : 0;
+  const joinedPartsMarkup = joinedOriginalCount > 0
+    ? `<div class="joined-parts"><button class="quiet-button joined-parts-toggle" type="button" data-toggle-joined-parts="${escapeHtml(id)}" aria-expanded="${item.joined_expanded === true}">${item.joined_expanded === true ? "Hide" : "Show"} ${joinedOriginalCount.toLocaleString()} original part${joinedOriginalCount === 1 ? "" : "s"}${item.joined_match_count > 0 ? ` · ${item.joined_match_count.toLocaleString()} match current filters` : ""}</button>${item.joined_expanded === true ? `<div class="joined-part-list">${joinedOriginals.map((original) => itemRow(original, selectionEnabled, `${scope}-joined`, false)).join("")}</div>` : ""}</div>`
+    : "";
   const dims = item.width && item.height ? `${escapeHtml(item.width)} × ${escapeHtml(item.height)}` : "";
   const codec = item.codec ? escapeHtml(item.codec) : "";
   return `<article class="library-row${selected ? " selected" : ""}" data-item-row="${escapeHtml(id)}">
     <input class="row-check" type="checkbox" aria-label="Select ${escapeHtml(item.title ?? item.relative_path)}" ${selectionReason ? `aria-describedby="${reasonId}"` : ""} data-select-item="${escapeHtml(id)}" ${selected ? "checked" : ""} ${rowSelectable ? "" : "disabled"}>
     <div class="media-icon" aria-hidden="true">▣</div>
-    <div class="media-main"><div class="media-title"><span>${escapeHtml(item.title || item.relative_path || "Untitled video")}</span></div><div class="media-path">${escapeHtml(item.relative_path || "Path unavailable")}</div>${movedTargetMarkup}${selectionReason ? `<p class="media-selection-reason${!selectionEnabled && isPresentMedia(item) ? " readonly" : ""}" id="${reasonId}">${escapeHtml(selectionReason)}</p>` : ""}</div>
+    <div class="media-main"><div class="media-title"><span>${escapeHtml(item.title || item.relative_path || "Untitled video")}</span></div><div class="media-path">${escapeHtml(item.relative_path || "Path unavailable")}</div>${movedTargetMarkup}${selectionReason ? `<p class="media-selection-reason${!selectionEnabled && isPresentMedia(item) ? " readonly" : ""}" id="${reasonId}">${escapeHtml(selectionReason)}</p>` : ""}${joinedPartsMarkup}</div>
     <div class="media-actions"><div class="media-meta"><span><i class="status-dot ${escapeHtml(movedTarget ? "moved" : presence)}"></i>${displayStatus}</span><span>${formatBytes(item.bytes)}</span>${dims ? `<span>${dims}</span>` : ""}${codec ? `<span>${codec}</span>` : ""}</div><button class="details-button media-details" type="button" data-details="${escapeHtml(id)}">Details</button></div>
   </article>`;
 }
@@ -2444,8 +2474,11 @@ function renderGroupedItems(container, items, page, scope, selectionEnabled = tr
 function pageItemsForScope(scope) {
   const filtered = filteredItems();
   const scopedItems = scope === "needs" ? filtered.filter(needsOrganizing) : filtered;
+  const displayItems = scope === "needs"
+    ? scopedItems
+    : collapseJoinedBilibiliPartRows(scopedItems, libraryItems(), state.expandedJoinedParts, state.collapsedJoinedParts);
   const pageKey = scope === "needs" ? "needsPage" : "libraryPage";
-  const page = paginateLibraryItems(scopedItems, state[pageKey]);
+  const page = paginateLibraryItems(displayItems, state[pageKey]);
   state[pageKey] = page.page;
   return page.items;
 }
@@ -2472,7 +2505,8 @@ function renderLibrary() {
   renderFilters();
   const items = filteredItems();
   const needsItems = items.filter(needsOrganizing);
-  const libraryPage = paginateLibraryItems(items, state.libraryPage);
+  const displayItems = collapseJoinedBilibiliPartRows(items, libraryItems(), state.expandedJoinedParts, state.collapsedJoinedParts);
+  const libraryPage = paginateLibraryItems(displayItems, state.libraryPage);
   const needsPage = paginateLibraryItems(needsItems, state.needsPage);
   state.libraryPage = libraryPage.page;
   state.needsPage = needsPage.page;
@@ -2590,6 +2624,24 @@ function renderLibrary() {
   byId("organize-selected").disabled = !canOperate || state.selected.size === 0;
   byId("recover-selected").disabled = !canOperate || state.selected.size === 0 || state.selected.size > MAX_SELECTED_ITEMS;
   byId("refresh-selected-danmaku").disabled = !canOperate || state.selected.size === 0 || state.selected.size > MAX_SELECTED_ITEMS;
+  const joinSelection = inspectBilibiliJoinSelection(libraryItems(), [...state.selected]);
+  const joinLibrary = registeredMediaLibrary(state.snapshot, activeLibraryId());
+  const joinPayload = buildBilibiliJoinPayload({
+    libraryId: activeLibraryId(),
+    rootBinding: joinLibrary?.root_binding,
+    items: libraryItems(),
+    itemIds: [...state.selected],
+  });
+  byId("join-selected-bilibili").disabled = !canOperate || !joinPayload;
+  byId("join-selection-status").textContent = state.selected.size === 0
+    ? ""
+    : !canOperate
+      ? "Reconnect and refresh this library before joining parts."
+      : !joinSelection.ok
+        ? joinSelection.reason
+        : !joinPayload
+          ? "The library registration identity is unavailable. Refresh before joining."
+          : "The desktop will find the complete part list for this BV, including unselected parts.";
   byId("refresh-library-danmaku").disabled = !canOperate || typeof activeLibrarySnapshot()?.revision !== "string";
   renderMetadataRecovery();
 }
@@ -2738,6 +2790,7 @@ function renderMetadataRecovery() {
 }
 
 function operationTitle(operation) {
+  if (operation?.kind === "bilibili_join") return "Bilibili parts join";
   if (operation?.kind === "danmaku_refresh") {
     return {
       preview: "Danmaku refresh preview",
@@ -3109,7 +3162,7 @@ function renderWaiting() {
         : remembered?.error ?? "The request may or may not have reached your computer.";
       cards.push(`<article class="stack-card"><div class="stack-card-head"><div><h3>${title}</h3><p>${escapeHtml(detail)} It will not be retried automatically. Check your computer before dismissing this notice.</p></div><span class="state-pill warning">Outcome unknown</span></div><div class="stack-actions"><button class="quiet-button" type="button" data-dismiss-unknown-action="${escapeHtml(action.request_id)}">Dismiss after checking computer</button></div></article>`);
     } else {
-      cards.push(`<article class="stack-card"><div class="stack-card-head"><div><h3>${escapeHtml(action.kind.replaceAll("_", " "))}</h3><p>Saved in this browser. It will be sent when this device is connected.</p></div><span class="state-pill pending">Offline queue</span></div></article>`);
+      cards.push(`<article class="stack-card"><div class="stack-card-head"><div><h3>${escapeHtml(operationTitle(action))}</h3><p>Saved in this browser. It will be sent when this device is connected.</p></div><span class="state-pill pending">Offline queue</span></div></article>`);
     }
   }
   for (const entry of pending) cards.push(`<article class="stack-card"><div class="stack-card-head"><div><h3>${escapeHtml(operationTitle(entry))}</h3><p>${escapeHtml(entry.message ?? entry.error ?? "Your computer has received this request and is working on it.")}</p></div><span class="state-pill pending">${escapeHtml(statusText(entry.status))}</span></div>${entry.updated_at ? `<p>Updated ${escapeHtml(timeAgo(entry.updated_at, "seconds"))}</p>` : ""}</article>`);
@@ -4195,7 +4248,12 @@ function renderOperations() {
     const movedFiles = items.reduce((total, item) => total + (Number.isSafeInteger(item.moved_files) ? item.moved_files : 0), 0);
     const totalFiles = items.reduce((total, item) => total + (Number.isSafeInteger(item.total_files) ? item.total_files : 0), 0);
     const metadataUpdated = items.filter((item) => item.metadata_patched === true).length;
-    const summary = entry.kind === "danmaku_refresh"
+    const joinedMessage = entry.kind === "bilibili_join"
+      ? [result.message, outcome.message, entry.message].find((value) => typeof value === "string" && value.trim())
+      : null;
+    const summary = entry.kind === "bilibili_join"
+      ? joinedMessage ?? (Number.isSafeInteger(result.part_count) ? `Joined ${result.part_count.toLocaleString()} Bilibili parts.` : "Joining Bilibili parts.")
+      : entry.kind === "danmaku_refresh"
       ? danmakuRefreshHistorySummary(entry)
       : entry.kind === "staging_cleanup"
       ? stagingCleanupHistorySummary(entry)
@@ -4242,8 +4300,17 @@ function renderOperations() {
       ? stagingCleanupHistoryDetails(entry)
       : preview ? `<div class="preview-table">${describePreview(preview)}</div>` : "";
     const fileConfirmDetails = fileConfirmSummary ? renderFileConfirmSummary(fileConfirmSummary) : "";
+    const joinedFilename = entry.kind === "bilibili_join"
+      ? [result.filename, outcome.filename, entry.filename].find((value) => typeof value === "string" && value.trim())
+      : null;
+    const joinedPartCount = entry.kind === "bilibili_join"
+      ? [result.part_count, outcome.part_count, entry.part_count].find((value) => Number.isSafeInteger(value) && value > 0)
+      : null;
+    const joinedResultDetails = entry.kind === "bilibili_join" && (joinedFilename || joinedPartCount)
+      ? `<div class="preview-table">${joinedFilename ? `<div class="preview-line"><span>Output</span><strong>${escapeHtml(joinedFilename)}</strong></div>` : ""}${joinedPartCount ? `<div class="preview-line"><span>Parts joined</span><strong>${joinedPartCount.toLocaleString()}</strong></div>` : ""}</div>`
+      : "";
     const title = entry.kind === "preview_cancel" ? "Preview cancellation" : operationTitle(entry);
-    return `<article class="stack-card"><div class="stack-card-head"><div><h3>${escapeHtml(title)}</h3><p>${escapeHtml(entry.error ?? summary)}</p>${contextLabel}</div><span class="state-pill">${escapeHtml(statusText(entry.status))}</span></div>${entry.created_at ? `<p>Received ${escapeHtml(timeAgo(entry.created_at))}</p>` : ""}${previewDetails}${fileConfirmDetails}${itemResults ? `<div class="preview-table">${itemResults}</div>` : ""}${warningDetails.length ? `<div class="operation-warnings">${warningDetails.map((warning) => `<p>${escapeHtml(warning)}</p>`).join("")}</div>` : ""}${entry.kind === "legacy_import" && result.revision ? `<p>Library revision: ${escapeHtml(result.revision)}</p>` : ""}</article>`;
+    return `<article class="stack-card"><div class="stack-card-head"><div><h3>${escapeHtml(title)}</h3><p>${escapeHtml(entry.error ?? summary)}</p>${contextLabel}</div><span class="state-pill">${escapeHtml(statusText(entry.status))}</span></div>${entry.created_at ? `<p>Received ${escapeHtml(timeAgo(entry.created_at))}</p>` : ""}${previewDetails}${fileConfirmDetails}${joinedResultDetails}${itemResults ? `<div class="preview-table">${itemResults}</div>` : ""}${warningDetails.length ? `<div class="operation-warnings">${warningDetails.map((warning) => `<p>${escapeHtml(warning)}</p>`).join("")}</div>` : ""}${entry.kind === "legacy_import" && result.revision ? `<p>Library revision: ${escapeHtml(result.revision)}</p>` : ""}</article>`;
   }).join("");
   byId("active-operation-list").innerHTML = renderEntries(active);
   byId("operation-list").innerHTML = renderEntries(history);
@@ -4343,6 +4410,15 @@ function renderSync() {
   setSnapshotRefreshStatus(snapshotRefreshMessage, snapshotRefreshPending ? "pending" : "");
 }
 
+function formatJoinedPartTime(microseconds) {
+  const milliseconds = Math.floor(microseconds / 1_000);
+  const hours = Math.floor(milliseconds / 3_600_000);
+  const minutes = Math.floor((milliseconds % 3_600_000) / 60_000);
+  const seconds = Math.floor((milliseconds % 60_000) / 1_000);
+  const remainder = milliseconds % 1_000;
+  return `${String(hours).padStart(2, "0")}:${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}.${String(remainder).padStart(3, "0")}`;
+}
+
 function renderDetail() {
   const old = document.querySelector(".detail-panel");
   if (old) old.remove();
@@ -4366,6 +4442,20 @@ function renderDetail() {
     : hasCollection
       ? `<p class="field-hint">This item already has a collection. Existing collections cannot be declared standalone.</p>`
       : `<button class="small-button detail-organization-action" type="button" data-organization-status="standalone" data-organization-item="${escapeHtml(item.id)}" ${libraryCanOperate() ? "" : "disabled"}>Mark as standalone</button><p class="field-hint">Standalone status only clears the missing-collection check. Missing, unavailable, incomplete, and low-confidence items still need review.</p>`;
+  const joinLibrary = registeredMediaLibrary(state.snapshot, activeLibraryId());
+  const joinPayload = buildBilibiliJoinPayload({
+    libraryId: activeLibraryId(),
+    rootBinding: joinLibrary?.root_binding,
+    items: libraryItems(),
+    itemIds: [String(item.id ?? "")],
+  });
+  const joinedParts = verifiedJoinedParts(item);
+  const joinSection = bilibiliBvidForItem(item) && !joinedParts.length
+    ? `<section class="detail-section"><h3>Bilibili parts</h3><p class="field-hint">The desktop checks the current Bilibili page list and joins all verified parts for this BV.</p><button class="secondary-button" type="button" data-bilibili-join-item="${escapeHtml(item.id)}" ${joinPayload && libraryCanOperate() ? "" : "disabled"}>Join all parts</button></section>`
+    : "";
+  const joinedPartsSection = joinedParts.length
+    ? `<section class="detail-section"><h3>Joined part timeline</h3><p class="field-hint">These half-open ranges are measured on the joined output timeline.</p><div class="joined-parts-details">${joinedParts.map((part) => `<div class="joined-part-detail"><strong>Page ${part.page}</strong><span>CID ${part.cid}</span><span>${formatJoinedPartTime(part.start_us)}–${formatJoinedPartTime(part.end_us)}</span></div>`).join("")}</div></section>`
+    : "";
   panel.innerHTML = `
     <aside class="detail-sheet" role="dialog" aria-modal="true" aria-label="File details">
       <div class="detail-top"><div><p class="eyebrow">FILE DETAILS</p><h2>${escapeHtml(item.title || "Untitled video")}</h2></div><button class="detail-close" type="button" aria-label="Close details">×</button></div>
@@ -4387,11 +4477,34 @@ function renderDetail() {
       </div>
       <section class="detail-section"><h3>Organization status</h3>${organizationControls}</section>
       ${collection ? `<section class="detail-section"><h3>Collection</h3><div class="attachment">${escapeHtml(collection)}</div></section>` : ""}
+      ${joinSection}${joinedPartsSection}
       <section class="detail-section"><h3>Source links (${sourceIds.length})</h3>${sourceIds.length ? sourceIds.map((source) => { const url = sourceIdUrl(source); return `<div class="attachment">${url ? `<a href="${url}" target="_blank" rel="noopener noreferrer">${escapeHtml(source)}</a>` : escapeHtml(source)}</div>`; }).join("") : `<div class="attachment">No source links recorded.</div>`}<p class="field-hint">Remote source availability has not been checked.</p></section>
       <section class="detail-section"><h3>Related files (${attachments.length})</h3>${attachments.length ? attachments.map((attachment) => { const rel = attachment.relative_path ?? attachment.path ?? "Related file"; const absolute = pathJoin(rel); return `<div class="attachment"><div class="copy-row"><code>${escapeHtml(rel)}</code><button class="small-button" type="button" data-copy="${escapeHtml(rel)}">Copy relative</button></div>${absolute ? `<div class="copy-row"><code>${escapeHtml(absolute)}</code><button class="small-button" type="button" data-copy="${escapeHtml(absolute)}">Copy full</button></div>` : ""}<span>${escapeHtml(attachment.kind ?? "attachment")}</span></div>`; }).join("") : `<div class="attachment">No attachments found.</div>`}</section>
     </aside>`;
   document.body.append(panel);
-  panel.addEventListener("click", (event) => { if (event.target === panel || event.target.closest(".detail-close")) { state.detailId = null; renderDetail(); } });
+  panel.addEventListener("click", (event) => {
+    const joinButton = event.target.closest("[data-bilibili-join-item]");
+    if (joinButton) {
+      const currentItem = libraryItems().find((entry) => String(entry.id) === joinButton.dataset.bilibiliJoinItem);
+      const currentLibrary = registeredMediaLibrary(state.snapshot, activeLibraryId());
+      const payload = buildBilibiliJoinPayload({
+        libraryId: activeLibraryId(),
+        rootBinding: currentLibrary?.root_binding,
+        items: libraryItems(),
+        itemIds: [String(currentItem?.id ?? "")],
+      });
+      if (!payload || !libraryCanOperate()) {
+        showToast("This part is no longer available in a verified online library. Refresh and try again.");
+        return;
+      }
+      joinButton.disabled = true;
+      void submitAction("bilibili_join", payload).then((queued) => {
+        if (!queued && joinButton.isConnected) joinButton.disabled = false;
+      });
+      return;
+    }
+    if (event.target === panel || event.target.closest(".detail-close")) { state.detailId = null; renderDetail(); }
+  });
 }
 
 function render() {
@@ -4569,6 +4682,20 @@ function bindEvents() {
   byId("scan-button").addEventListener("click", () => submitAction("library_scan", { library_id: activeLibraryId() }));
   byId("refresh-library-danmaku").addEventListener("click", () => requestDanmakuRefreshPreview("library"));
   byId("refresh-selected-danmaku").addEventListener("click", () => requestDanmakuRefreshPreview("selected"));
+  byId("join-selected-bilibili").addEventListener("click", () => {
+    const library = registeredMediaLibrary(state.snapshot, activeLibraryId());
+    const payload = buildBilibiliJoinPayload({
+      libraryId: activeLibraryId(),
+      rootBinding: library?.root_binding,
+      items: libraryItems(),
+      itemIds: [...state.selected],
+    });
+    if (!payload) {
+      const selection = inspectBilibiliJoinSelection(libraryItems(), [...state.selected]);
+      return showToast(selection.reason || "Refresh this library before joining Bilibili parts.");
+    }
+    void submitAction("bilibili_join", payload);
+  });
   byId("staging-scan").addEventListener("click", () => {
     const identity = activeStagingLibraryIdentity();
     if (!identity || !libraryCanOperate(identity.library_id)) return showToast("Reconnect this registered library and refresh before scanning its video staging entries.");
@@ -5405,6 +5532,19 @@ function bindEvents() {
     }
     const details = event.target.closest("[data-details]");
     if (details) { state.detailId = details.dataset.details; renderDetail(); return; }
+    const joinedPartsToggle = event.target.closest("[data-toggle-joined-parts]");
+    if (joinedPartsToggle) {
+      const itemId = joinedPartsToggle.dataset.toggleJoinedParts;
+      if (joinedPartsToggle.getAttribute("aria-expanded") === "true") {
+        state.expandedJoinedParts.delete(itemId);
+        state.collapsedJoinedParts.add(itemId);
+      } else {
+        state.collapsedJoinedParts.delete(itemId);
+        state.expandedJoinedParts.add(itemId);
+      }
+      render();
+      return;
+    }
     const confirm = event.target.closest("[data-confirm]");
     if (confirm) {
       if (!libraryCanOperate(confirm.dataset.libraryId || "")) {
