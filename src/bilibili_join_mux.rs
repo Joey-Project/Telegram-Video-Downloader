@@ -38,6 +38,7 @@ const MEDIA_PROBE_TIMEOUT: Duration = Duration::from_secs(90);
 const MUX_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 const DECODE_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 const SIDECAR_TITLE_LIMIT: usize = 160;
+const PLAIN_ASS_CONVERSION_WARNING: &str = "SRT/VTT markup, cue settings, metadata, or ASS-sensitive literal text cannot be represented safely in combined ASS.";
 const DEFAULT_ASS_HEADER: &str = "[Script Info]\nScriptType: v4.00+\nTitle: Joined subtitles\nWrapStyle: 2\nScaledBorderAndShadow: yes\nPlayResX: 1920\nPlayResY: 1080\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,Arial,20,&H00FFFFFF,&H000000FF,&H00000000,&H64000000,-1,0,0,0,100,100,0,0,1,2,0,2,10,10,10,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n";
 
 #[derive(Debug, Clone)]
@@ -980,17 +981,8 @@ fn parse_part_sidecars(media: PartMedia) -> Result<ParsedPart> {
             validate_native_subtitle(&text, format)
                 .with_context(|| format!("invalid subtitle sidecar {}", path.display()))?;
         }
-        let (ass, ass_conversion_warning) = match parse_sidecar(&text, format) {
-            Ok(document) => (Some(document), None),
-            Err(_error) if matches!(format, SidecarFormat::Srt | SidecarFormat::Vtt) => (
-                None,
-                Some("SRT/VTT markup, cue settings, or metadata cannot be represented in combined ASS.".to_string()),
-            ),
-            Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("could not preserve subtitle sidecar {}", path.display()));
-            }
-        };
+        let (ass, ass_conversion_warning) = optional_combined_ass(&text, format)
+            .with_context(|| format!("could not preserve subtitle sidecar {}", path.display()))?;
         let document = SidecarDocument {
             format,
             original_text: text,
@@ -1148,6 +1140,19 @@ fn parse_sidecar(text: &str, format: SidecarFormat) -> Result<AssDocument> {
         SidecarFormat::Ass => parse_ass(text),
         SidecarFormat::Srt => parse_srt(text),
         SidecarFormat::Vtt => parse_vtt(text),
+    }
+}
+
+fn optional_combined_ass(
+    text: &str,
+    format: SidecarFormat,
+) -> Result<(Option<AssDocument>, Option<String>)> {
+    match parse_sidecar(text, format) {
+        Ok(document) => Ok((Some(document), None)),
+        Err(_error) if matches!(format, SidecarFormat::Srt | SidecarFormat::Vtt) => {
+            Ok((None, Some(PLAIN_ASS_CONVERSION_WARNING.to_string())))
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -1654,6 +1659,14 @@ fn parse_native_timing_line(line: &str, vtt: bool) -> Result<(u64, u64)> {
 }
 
 fn convert_simple_markup(line: &str) -> Result<String> {
+    ensure!(
+        !line.contains('{') && !line.contains('}'),
+        "subtitle text contains literal ASS override braces and cannot be represented safely in combined ASS"
+    );
+    ensure!(
+        !line.contains('\\'),
+        "subtitle text contains a literal backslash that could interact with generated ASS syntax"
+    );
     let mut output = String::with_capacity(line.len());
     let mut cursor = 0;
     while let Some(relative_start) = line[cursor..].find('<') {
@@ -3975,8 +3988,9 @@ mod tests {
     use super::{
         AppConfig, GeneratedTrack, GeneratedTrackKind, JoinMuxPart, PartialJoinArtifacts,
         SidecarFormat, clip_shift_ass_event, combine_plain_subtitle_chunks, format_ass_time,
-        parse_ass, parse_ass_time, parse_sidecar, publish_vtt_tracks, rebase_plain_subtitle,
-        safe_track_key, shift_ass_event, subtitle_key, validate_native_subtitle,
+        optional_combined_ass, parse_ass, parse_ass_time, parse_sidecar, publish_vtt_tracks,
+        rebase_plain_subtitle, safe_track_key, shift_ass_event, subtitle_key,
+        validate_native_subtitle,
     };
 
     #[test]
@@ -4099,6 +4113,42 @@ mod tests {
                 .len(),
             1
         );
+        Ok(())
+    }
+
+    #[test]
+    fn literal_ass_syntax_warns_for_combined_but_keeps_srt_and_vtt_text() -> Result<()> {
+        let srt =
+            "1\n00:00:00,000 --> 00:00:01,000\n<i>literal {example}</i> one\\<b>bold</b> \\N\n";
+        let (combined_srt, srt_warning) = optional_combined_ass(srt, SidecarFormat::Srt)?;
+        assert!(combined_srt.is_none());
+        assert!(
+            srt_warning
+                .as_deref()
+                .is_some_and(|warning| warning.contains("ASS-sensitive literal text"))
+        );
+        let rebased_srt = rebase_plain_subtitle(srt, SidecarFormat::Srt, 500_000, 2_000_000)?;
+        assert!(rebased_srt.contains("<i>literal {example}</i> one\\<b>bold</b> \\N"));
+
+        let backslash_boundary = "1\n00:00:00,000 --> 00:00:01,000\none\\<b>bold</b> trailing\\\n";
+        let (combined_boundary, boundary_warning) =
+            optional_combined_ass(backslash_boundary, SidecarFormat::Srt)?;
+        assert!(combined_boundary.is_none());
+        assert!(boundary_warning.is_some());
+        let rebased_boundary =
+            rebase_plain_subtitle(backslash_boundary, SidecarFormat::Srt, 500_000, 2_000_000)?;
+        assert!(rebased_boundary.contains("one\\<b>bold</b> trailing\\\n"));
+
+        let vtt = "WEBVTT\n\n00:00.000 --> 00:01.000\n<b>literal {example}</b> \\N\n";
+        let (combined_vtt, vtt_warning) = optional_combined_ass(vtt, SidecarFormat::Vtt)?;
+        assert!(combined_vtt.is_none());
+        assert!(
+            vtt_warning
+                .as_deref()
+                .is_some_and(|warning| warning.contains("ASS-sensitive literal text"))
+        );
+        let rebased_vtt = rebase_plain_subtitle(vtt, SidecarFormat::Vtt, 500_000, 2_000_000)?;
+        assert!(rebased_vtt.contains("<b>literal {example}</b> \\N"));
         Ok(())
     }
 
