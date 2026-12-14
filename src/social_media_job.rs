@@ -4,11 +4,11 @@ use crate::config::AppConfig;
 use crate::downloader::{JobProgressSender, JobReport, send_progress};
 use crate::queue::TaskRecord;
 use crate::safe_fs::{EntryIdentity, RootedFs};
-use crate::social_media::max_files_for_url;
+use crate::social_media::{is_instagram_post, max_files_for_url};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -18,8 +18,14 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 pub(crate) const STAGING_DIR: &str = ".telegram-video-downloader-social-staging";
 const ARCHIVE_DIR: &str = ".telegram-video-downloader-social";
 const MANIFEST: &str = ".telegram-video-downloader-social-originals.json";
+const SINGLE_REPLY_MANIFEST_VERSION: u32 = 1;
+const INSTAGRAM_ALBUM_MANIFEST_VERSION: u32 = 2;
+const PREVIEW_DIR: &str = ".instagram-previews";
+const MAX_INSTAGRAM_METADATA: usize = 256 * 1024;
 const MAX_MANIFEST: usize = 32 * 1024;
 const MAX_HELPER_RESPONSE: usize = 1024;
+const MAX_ALBUM_FILES: usize = 10;
+const MAX_ALBUM_RECEIPT: usize = 512;
 const REPLY_TIMEOUT: Duration = Duration::from_secs(31 * 60);
 const REPLY_HELPER: &str = include_str!("../scripts/social_media_reply.py");
 
@@ -30,6 +36,17 @@ struct Originals {
     message_id: i64,
     url: String,
     files: Vec<Original>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    previews: Vec<Preview>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct Preview {
+    #[serde(flatten)]
+    file: Original,
+    // None identifies the post cover. Individual cards follow their numbered original.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    item: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -44,10 +61,32 @@ struct ReplyRequest<'a> {
     credentials_path: &'a Path,
     chat_id: i64,
     reply_to_message_id: i64,
+    #[serde(flatten)]
+    file: ReplyFile<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    image_document: Option<bool>,
+}
+
+#[derive(Serialize)]
+struct AlbumReplyRequest<'a> {
+    bot_token: &'a str,
+    credentials_path: &'a Path,
+    chat_id: i64,
+    reply_to_message_id: i64,
+    files: Vec<ReplyFile<'a>>,
+}
+
+#[derive(Clone, Copy, Serialize)]
+struct ReplyFile<'a> {
     random_id: i64,
     file_path: &'a Path,
     file_name: &'a str,
     expected_sha256: &'a str,
+}
+
+#[derive(Deserialize, Serialize)]
+struct AlbumReceipt {
+    members: Vec<(usize, i64)>,
 }
 
 #[derive(Deserialize)]
@@ -56,6 +95,7 @@ struct ReplyResponse {
     error: Option<String>,
     phase: Option<serde_json::Value>,
     diagnostic: Option<serde_json::Value>,
+    file_index: Option<usize>,
 }
 
 pub(crate) fn owner_matches(
@@ -107,6 +147,12 @@ pub(crate) async fn run(
         download_and_publish(config, &root, &archive, task, url).await?
     };
 
+    // Preserve the original delivery mode across retries, including v1 archives
+    // whose standalone sends may have reached Telegram without a local receipt.
+    if originals.version == INSTAGRAM_ALBUM_MANIFEST_VERSION {
+        return deliver_instagram_post(config, task, &root, &archive, &originals, progress).await;
+    }
+
     let mut paths = Vec::with_capacity(originals.files.len());
     let mut sent = 0;
     let mut oversized = 0;
@@ -114,21 +160,12 @@ pub(crate) async fn run(
     let mut first_delivery_failure = None;
     for (index, original) in originals.files.iter().enumerate() {
         let path = archive.join(&original.name);
-        let receipt = archive.join(format!(
-            ".telegram-video-downloader-social-delivery-{}",
-            index + 1
-        ));
+        let receipt = attachment_receipt_path(&archive, index);
         let random_id = reply_random_id(task, index, original);
         let sent_receipt = format!("sent:{random_id}");
         let oversized_receipt = format!("too-large:{random_id}");
 
-        let saved_receipt = root
-            .open_bound_file(&receipt)?
-            .map(|file| {
-                file.validate_private_single_link(0o600)?;
-                file.read_limited(32)
-            })
-            .transpose()?;
+        let saved_receipt = read_reply_receipt(&root, &receipt, 32)?;
         if let Some(saved_receipt) = saved_receipt {
             if saved_receipt == sent_receipt.as_bytes() {
                 sent += 1;
@@ -138,13 +175,7 @@ pub(crate) async fn run(
                 bail!("Saved Telegram reply receipt does not match the original media");
             }
         } else {
-            let file = root
-                .open_bound_file(&path)?
-                .context("Saved original is missing")?;
-            file.validate_private_single_link(0o600)?;
-            ensure!(file.byte_len()? > 0, "Saved original is empty");
-            let relative = path.strip_prefix(root.logical_root_path())?;
-            let canonical_path = root.root_path().join(relative);
+            let canonical_path = verified_reply_path(&root, &path)?;
             send_progress(
                 progress,
                 format!(
@@ -153,7 +184,16 @@ pub(crate) async fn run(
                     originals.files.len()
                 ),
             );
-            let result = send_reply(config, task, &canonical_path, original, random_id).await;
+            let result = send_verified_file_reply(
+                config,
+                task.chat_id,
+                task.message_id,
+                random_id,
+                &canonical_path,
+                &original.name,
+                &original.sha256,
+            )
+            .await;
             if let Err(error) = &result
                 && let Some(rejection) = error.downcast_ref::<ReplyRejection>()
             {
@@ -208,7 +248,16 @@ pub(crate) async fn run(
             &archive
         ));
     }
-    Ok(JobReport {
+    Ok(original_reply_report(&archive, paths, sent, oversized))
+}
+
+fn original_reply_report(
+    archive: &Path,
+    paths: Vec<PathBuf>,
+    sent: usize,
+    oversized: usize,
+) -> JobReport {
+    JobReport {
         saved_location: archive.display().to_string(),
         details: if oversized > 0 {
             format!(
@@ -221,7 +270,332 @@ pub(crate) async fn run(
         },
         primary_media_paths: paths,
         existing_bilibili_evidence: None,
-    })
+    }
+}
+
+fn attachment_receipt_path(archive: &Path, index: usize) -> PathBuf {
+    archive.join(format!(
+        ".telegram-video-downloader-social-delivery-{}",
+        index + 1
+    ))
+}
+
+fn album_receipt_path(archive: &Path, index: usize) -> PathBuf {
+    archive.join(format!(
+        ".telegram-video-downloader-social-album-{}",
+        index + 1
+    ))
+}
+
+fn read_reply_receipt(root: &RootedFs, path: &Path, limit: usize) -> Result<Option<Vec<u8>>> {
+    root.open_bound_file(path)?
+        .map(|file| {
+            file.validate_private_single_link(0o600)?;
+            file.read_limited(limit)
+        })
+        .transpose()
+}
+
+fn verified_reply_path(root: &RootedFs, path: &Path) -> Result<PathBuf> {
+    let file = root
+        .open_bound_file(path)?
+        .context("Saved original is missing")?;
+    file.validate_private_single_link(0o600)?;
+    ensure!(file.byte_len()? > 0, "Saved original is empty");
+    Ok(root
+        .root_path()
+        .join(path.strip_prefix(root.logical_root_path())?))
+}
+
+fn confirmed_album_members(
+    root: &RootedFs,
+    archive: &Path,
+    random_ids: &[i64],
+) -> Result<BTreeSet<usize>> {
+    let mut confirmed = BTreeSet::new();
+    for index in 0..random_ids.len() {
+        let Some(album) = load_album_receipt(root, &album_receipt_path(archive, index))? else {
+            continue;
+        };
+        let members = &album.members;
+        ensure!(
+            (1..=MAX_ALBUM_FILES).contains(&members.len())
+                && members[0].0 == index
+                && members.windows(2).all(|pair| pair[0].0 < pair[1].0)
+                && members.iter().all(|(member, random_id)| {
+                    random_ids.get(*member) == Some(random_id) && confirmed.insert(*member)
+                }),
+            "Saved Telegram album receipt does not match the original media"
+        );
+    }
+    Ok(confirmed)
+}
+
+fn load_album_receipt(root: &RootedFs, receipt: &Path) -> Result<Option<AlbumReceipt>> {
+    let invalid = "Saved Telegram album receipt is invalid";
+    if let Some(data) = read_reply_receipt(root, receipt, MAX_ALBUM_RECEIPT)? {
+        return Ok(Some(serde_json::from_slice(&data).context(invalid)?));
+    }
+
+    let pending = receipt.with_extension("pending");
+    let Some(file) = root.open_bound_file(&pending)? else {
+        return Ok(None);
+    };
+    file.validate_private_single_link(0o600)?;
+    let data = file.read_limited(MAX_ALBUM_RECEIPT)?;
+    match serde_json::from_slice(&data) {
+        // A complete proof remains usable if the publication rename was interrupted.
+        Ok(album) => Ok(Some(album)),
+        Err(error) if error.is_eof() => {
+            // A crash during the write leaves an incomplete draft. Discard only
+            // that inode so the group can retry with the original send IDs.
+            let entry = root.bind_entry(&pending, false)?;
+            root.remove_bound_file_if_identity(&entry, file.identity())?;
+            Ok(None)
+        }
+        Err(error) => Err(error).context(invalid),
+    }
+}
+
+struct InstagramAttachment<'a> {
+    file: &'a Original,
+    path: PathBuf,
+    receipt: PathBuf,
+    random_id: i64,
+    is_preview: bool,
+}
+
+fn instagram_attachment_order<'a>(
+    task: &TaskRecord,
+    archive: &Path,
+    originals: &'a Originals,
+) -> Vec<InstagramAttachment<'a>> {
+    let preview_dir = archive.join(PREVIEW_DIR);
+    let preview_attachment = |(index, preview): (usize, &'a Preview)| InstagramAttachment {
+        file: &preview.file,
+        path: preview_dir.join(&preview.file.name),
+        receipt: attachment_receipt_path(&preview_dir, index),
+        random_id: reply_random_id(
+            task,
+            max_files_for_url(&originals.url) + index,
+            &preview.file,
+        ),
+        is_preview: true,
+    };
+    let mut attachments = Vec::with_capacity(originals.files.len() + originals.previews.len());
+    let mut previews = originals.previews.iter().enumerate().peekable();
+    if previews
+        .peek()
+        .is_some_and(|(_, preview)| preview.item.is_none())
+    {
+        attachments.push(preview_attachment(
+            previews.next().expect("cover preview exists"),
+        ));
+    }
+    for (index, file) in originals.files.iter().enumerate() {
+        attachments.push(InstagramAttachment {
+            file,
+            path: archive.join(&file.name),
+            receipt: attachment_receipt_path(archive, index),
+            random_id: reply_random_id(task, index, file),
+            is_preview: false,
+        });
+        if previews
+            .peek()
+            .is_some_and(|(_, preview)| preview.item == Some(index + 1))
+        {
+            attachments.push(preview_attachment(
+                previews.next().expect("item preview exists"),
+            ));
+        }
+    }
+    attachments
+}
+
+async fn deliver_instagram_post(
+    config: &AppConfig,
+    task: &TaskRecord,
+    root: &RootedFs,
+    archive: &Path,
+    originals: &Originals,
+    progress: Option<&JobProgressSender>,
+) -> Result<JobReport> {
+    let attachments = instagram_attachment_order(task, archive, originals);
+    let random_ids = attachments
+        .iter()
+        .map(|file| file.random_id)
+        .collect::<Vec<_>>();
+    let confirmed = confirmed_album_members(root, archive, &random_ids)?;
+    let mut oversized = 0;
+    let mut oversized_previews = 0;
+    let mut unconfirmed_album_groups = 0;
+    let mut unconfirmed_album_files = 0;
+    let mut unconfirmed_album_info = None;
+    let mut pending = VecDeque::new();
+    for (index, attachment) in attachments.iter().enumerate() {
+        let random_id = attachment.random_id;
+        let saved = read_reply_receipt(root, &attachment.receipt, 32)?;
+        let confirmed_in_album = confirmed.contains(&index);
+        match saved.as_deref() {
+            Some(bytes)
+                if !confirmed_in_album && bytes == format!("too-large:{random_id}").as_bytes() =>
+            {
+                if attachment.is_preview {
+                    oversized_previews += 1;
+                } else {
+                    oversized += 1;
+                }
+            }
+            Some(_) => bail!("Saved Telegram reply receipt does not match the archived attachment"),
+            None if !confirmed_in_album => pending.push_back(index),
+            None => {}
+        }
+    }
+
+    while !pending.is_empty() {
+        let indices = pending
+            .iter()
+            .copied()
+            .take(MAX_ALBUM_FILES)
+            .collect::<Vec<_>>();
+        let canonical_paths = indices
+            .iter()
+            .map(|&index| verified_reply_path(root, &attachments[index].path))
+            .collect::<Result<Vec<_>>>()?;
+        let files = indices
+            .iter()
+            .zip(&canonical_paths)
+            .map(|(&index, path)| {
+                let original = attachments[index].file;
+                ReplyFile {
+                    random_id: random_ids[index],
+                    file_path: path,
+                    file_name: &original.name,
+                    expected_sha256: &original.sha256,
+                }
+            })
+            .collect::<Vec<_>>();
+        let first = indices[0];
+        send_progress(
+            progress,
+            format!(
+                "Replying with {} attachment(s) starting at {} of {}",
+                indices.len(),
+                first + 1,
+                attachments.len()
+            ),
+        );
+        let result = if let [file] = files.as_slice() {
+            send_single_reply(config, task.chat_id, task.message_id, *file, Some(true)).await
+        } else {
+            send_album_reply(config, task, files).await
+        };
+        match result {
+            Ok(()) => {
+                // One receipt covers all attachments acknowledged by this RPC.
+                let proof = serde_json::to_string(&AlbumReceipt {
+                    members: indices
+                        .iter()
+                        .map(|&index| (index, random_ids[index]))
+                        .collect(),
+                })?;
+                let receipt = album_receipt_path(archive, first);
+                publish_reply_receipt(root, &receipt.with_extension("pending"), &receipt, &proof)?;
+                pending.drain(..indices.len());
+            }
+            Err(error) => {
+                let rejection = error.downcast_ref::<ReplyRejection>();
+                let too_large = match rejection {
+                    Some(ReplyRejection::TooLarge) if indices.len() == 1 => Some(0),
+                    Some(ReplyRejection::AlbumFileTooLarge(index)) => Some(*index),
+                    _ => None,
+                };
+                if let Some(position) = too_large.filter(|&index| index < indices.len()) {
+                    let index = pending
+                        .remove(position)
+                        .expect("index is inside the current batch");
+                    persist_reply_receipt(
+                        root,
+                        archive,
+                        &attachments[index].receipt,
+                        task.generation,
+                        index,
+                        &format!("too-large:{}", random_ids[index]),
+                    )?;
+                    if attachments[index].is_preview {
+                        oversized_previews += 1;
+                    } else {
+                        oversized += 1;
+                    }
+                    continue;
+                }
+                if let Some(rejection) = rejection {
+                    tracing::warn!(
+                        task_id = %task.id,
+                        generation = task.generation,
+                        first_attachment = first + 1,
+                        attachment_count = indices.len(),
+                        category = rejection.category_label(),
+                        phase = rejection.phase_label(),
+                        diagnostic = rejection.diagnostic_label(),
+                        rpc_code = ?rejection.rpc_code(),
+                        "Telegram Instagram post attachment group failed"
+                    );
+                    if rejection.is_final_send_random_id_duplicate() {
+                        // A duplicate random ID can mean Telegram accepted this group before
+                        // the response was lost. Keep it unconfirmed, but let independent groups
+                        // finish. Rescans preserve group membership: every full batch has
+                        // MAX_ALBUM_FILES members, and successful later batches are skipped via
+                        // their whole-group receipts, so only the final batch can be partial.
+                        unconfirmed_album_groups += 1;
+                        unconfirmed_album_files += indices.len();
+                        unconfirmed_album_info = rejection.failure_info().cloned();
+                        pending.drain(..indices.len());
+                        continue;
+                    }
+                    if rejection.is_delivery_unknown() {
+                        bail!(unconfirmed_delivery_message(
+                            indices.len(),
+                            rejection.failure_info(),
+                            archive
+                        ));
+                    }
+                }
+                return Err(retryable_reply_error(error, archive));
+            }
+        }
+    }
+    if unconfirmed_album_groups > 0 {
+        bail!(unconfirmed_instagram_delivery_message(
+            unconfirmed_album_groups,
+            unconfirmed_album_files,
+            unconfirmed_album_info.as_ref(),
+            archive,
+        ));
+    }
+    let paths = originals
+        .files
+        .iter()
+        .map(|file| archive.join(&file.name))
+        .collect();
+    let mut report =
+        original_reply_report(archive, paths, originals.files.len() - oversized, oversized);
+    let previews_sent = originals.previews.len() - oversized_previews;
+    if previews_sent > 0 {
+        report.details.push_str(&format!(
+            " Included {previews_sent} Instagram preview card(s)."
+        ));
+    }
+    if oversized_previews > 0 {
+        report
+            .details
+            .push_str(" An Instagram preview exceeded the upload limit and was saved locally.");
+    } else if originals.previews.is_empty() {
+        report
+            .details
+            .push_str(" Instagram preview unavailable for this download.");
+    }
+    Ok(report)
 }
 
 fn retry_notice(archive: &Path) -> String {
@@ -246,7 +620,16 @@ fn persist_reply_receipt(
     let pending = archive.join(format!(
         ".telegram-video-downloader-social-receipt-{generation}-{index}-pending"
     ));
-    let (source, identity) = root.create_new_bound_file(&pending, delivery.as_bytes(), 0o600)?;
+    publish_reply_receipt(root, &pending, receipt, delivery)
+}
+
+fn publish_reply_receipt(
+    root: &RootedFs,
+    pending: &Path,
+    receipt: &Path,
+    delivery: &str,
+) -> Result<()> {
+    let (source, identity) = root.create_new_bound_file(pending, delivery.as_bytes(), 0o600)?;
     let target = root.bind_entry(receipt, false)?;
     root.rename_via_bound_parents_noreplace_if_identity(&source, &target, identity)
 }
@@ -283,15 +666,21 @@ async fn download_and_publish(
     let worker_root = root.clone();
     let worker_staging = staging.clone();
     let maximum_files = max_files_for_url(url);
+    let version = if is_instagram_post(url) {
+        INSTAGRAM_ALBUM_MANIFEST_VERSION
+    } else {
+        SINGLE_REPLY_MANIFEST_VERSION
+    };
     let mut originals = Originals {
-        version: 1,
+        version,
         chat_id: task.chat_id,
         message_id: task.message_id,
         url: url.to_owned(),
         files: Vec::new(),
+        previews: Vec::new(),
     };
     // Hashes bind the file bytes to the retry and to the subsequent MTProto upload.
-    let originals = tokio::task::spawn_blocking(move || {
+    let mut originals = tokio::task::spawn_blocking(move || {
         ensure!(
             (1..=maximum_files).contains(&files.len()),
             "Invalid number of social media files"
@@ -308,34 +697,30 @@ async fn download_and_publish(
                 path.parent() == Some(worker_staging.as_path()) && names.insert(name.to_owned()),
                 "Social download returned an unexpected file path"
             );
-            let file = root
-                .open_bound_file(&path)?
-                .context("Downloaded media is missing")?;
-            let policy = file.access_policy()?;
-            ensure!(
-                policy.owner == unsafe { libc::geteuid() } && policy.link_count == 1,
-                "Downloaded media is not exclusively owned by the bot user"
-            );
-            file.duplicate_std_file()?
-                .set_permissions(std::fs::Permissions::from_mode(0o600))?;
-            file.validate_private_single_link(0o600)?;
-            let stamp = file.content_stamp()?;
-            ensure!(stamp.0 > 0, "Downloaded media is empty");
-            let sha256 = hex_digest(&file.sha256()?);
-            ensure!(
-                stamp == file.content_stamp()?,
-                "Downloaded media changed while hashing"
-            );
-            file.sync_all()?;
-            originals.files.push(Original {
-                name: name.to_owned(),
-                sha256,
-            });
+            originals.files.push(verified_original(root, &path, name)?);
         }
         Ok::<_, anyhow::Error>(originals)
     })
     .await
     .context("Social media hashing worker failed")??;
+    if originals.version == INSTAGRAM_ALBUM_MANIFEST_VERSION {
+        let (mut previews, prefix) =
+            prepare_instagram_previews(config, root, &staging, &originals).await?;
+        for (index, original) in originals.files.iter_mut().enumerate() {
+            rename_instagram_attachment(root, &staging, original, &prefix, index + 1, false)?;
+        }
+        for preview in &mut previews {
+            rename_instagram_attachment(
+                root,
+                &staging.join(PREVIEW_DIR),
+                &mut preview.file,
+                &prefix,
+                preview.item.unwrap_or(0),
+                true,
+            )?;
+        }
+        originals.previews = previews;
+    }
     let body = serde_json::to_vec(&originals)?;
     ensure!(
         body.len() <= MAX_MANIFEST,
@@ -352,6 +737,285 @@ async fn download_and_publish(
     let target = root.bind_entry(archive, false)?;
     root.rename_via_bound_parents_noreplace_if_identity(&source, &target, staging_identity)?;
     Ok(originals)
+}
+
+fn verified_original(root: &RootedFs, path: &Path, name: &str) -> Result<Original> {
+    let file = root
+        .open_bound_file(path)?
+        .context("Downloaded media is missing")?;
+    let policy = file.access_policy()?;
+    ensure!(
+        policy.owner == unsafe { libc::geteuid() } && policy.link_count == 1,
+        "Downloaded media is not exclusively owned by the bot user"
+    );
+    file.duplicate_std_file()?
+        .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    file.validate_private_single_link(0o600)?;
+    let stamp = file.content_stamp()?;
+    ensure!(stamp.0 > 0, "Downloaded media is empty");
+    let sha256 = hex_digest(&file.sha256()?);
+    ensure!(
+        stamp == file.content_stamp()?,
+        "Downloaded media changed while hashing"
+    );
+    file.sync_all()?;
+    Ok(Original {
+        name: name.to_owned(),
+        sha256,
+    })
+}
+
+async fn prepare_instagram_previews(
+    config: &AppConfig,
+    root: &RootedFs,
+    staging: &Path,
+    originals: &Originals,
+) -> Result<(Vec<Preview>, String)> {
+    let files = originals
+        .files
+        .iter()
+        .map(|file| staging.join(&file.name))
+        .collect::<Vec<_>>();
+    let mut sidecars = Vec::new();
+    let mut author = None;
+    let mut timestamp = None;
+    for original in &originals.files {
+        let path = staging.join(format!("{}.json", original.name));
+        let Some(file) = root.open_bound_file(&path)? else {
+            continue;
+        };
+        let policy = file.access_policy()?;
+        ensure!(
+            policy.owner == unsafe { libc::geteuid() } && policy.link_count == 1,
+            "Instagram metadata sidecar is not exclusively owned by the bot user"
+        );
+        let entry = root.bind_entry(&path, false)?;
+        sidecars.push((entry, file.identity()));
+        if (author.is_none() || timestamp.is_none())
+            && let Ok(bytes) = file.read_limited(MAX_INSTAGRAM_METADATA)
+            && let Ok(metadata) = serde_json::from_slice::<serde_json::Value>(&bytes)
+        {
+            if author.is_none() {
+                author = metadata
+                    .get("username")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|username| {
+                        !username.is_empty()
+                            && username.len() <= 30
+                            && !username.starts_with('.')
+                            && username.bytes().all(|byte| {
+                                byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_')
+                            })
+                    })
+                    .map(str::to_owned);
+            }
+            if timestamp.is_none() {
+                timestamp = ["post_date", "date"].into_iter().find_map(|field| {
+                    metadata
+                        .get(field)
+                        .and_then(serde_json::Value::as_str)
+                        .and_then(instagram_filename_time)
+                });
+            }
+        }
+    }
+    let shortcode = originals
+        .url
+        .strip_prefix("https://www.instagram.com/p/")
+        .and_then(|path| path.strip_suffix('/'))
+        .filter(|code| {
+            !code.is_empty()
+                && code.len() <= 90
+                && code
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        })
+        .context("Invalid canonical Instagram post URL")?;
+    let username = author.as_deref().unwrap_or("instagram");
+    let prefix = match timestamp {
+        Some(time) => format!("{username}_{time}_{shortcode}"),
+        None => format!("{username}_{shortcode}"),
+    };
+    if sidecars.is_empty() {
+        return Ok((Vec::new(), prefix));
+    }
+
+    let avatar = if let Some(author) = author {
+        instagram_preview_avatar(config, &author).await
+    } else {
+        None
+    };
+    let output = staging.join(PREVIEW_DIR);
+    let output_identity = root
+        .create_dir(&output, 0o700)?
+        .context("Instagram preview directory already exists")?;
+    let result = crate::social_media::render_instagram_preview(
+        config,
+        staging,
+        &output,
+        &files,
+        avatar.as_ref().map(|(_, path)| path.as_path()),
+    )
+    .await;
+    // gallery-dl's sidecars may contain temporary CDN URLs. Only the rendered cards
+    // and their hashes belong in the published archive.
+    for (entry, identity) in sidecars {
+        root.remove_bound_file_if_identity(&entry, identity)?;
+    }
+    let result = match result {
+        Ok(()) => {
+            let worker_root = root.clone();
+            let worker_output = output.clone();
+            let original_count = originals.files.len();
+            tokio::task::spawn_blocking(move || {
+                collect_instagram_previews(&worker_root, &worker_output, original_count)
+            })
+            .await
+            .context("Instagram preview verification worker failed")?
+        }
+        Err(error) => Err(error),
+    };
+    match result {
+        Ok(previews) => Ok((previews, prefix)),
+        Err(_) => {
+            tracing::warn!(
+                "Instagram preview could not be generated; original files will still be delivered"
+            );
+            let output_entry = root.bind_entry(&output, false)?;
+            root.remove_bound_tree_if_identity(&output_entry, output_identity)?;
+            Ok((Vec::new(), prefix))
+        }
+    }
+}
+
+fn instagram_filename_time(text: &str) -> Option<String> {
+    let bytes = text.as_bytes().get(..19)?;
+    if bytes.iter().enumerate().any(|(index, byte)| match index {
+        4 | 7 => *byte != b'-',
+        10 => !matches!(byte, b'T' | b' '),
+        13 | 16 => *byte != b':',
+        _ => !byte.is_ascii_digit(),
+    }) {
+        return None;
+    }
+    Some(format!(
+        "{}{}{}-{}{}{}",
+        &text[..4],
+        &text[5..7],
+        &text[8..10],
+        &text[11..13],
+        &text[14..16],
+        &text[17..19]
+    ))
+}
+
+fn rename_instagram_attachment(
+    root: &RootedFs,
+    directory: &Path,
+    file: &mut Original,
+    prefix: &str,
+    ordinal: usize,
+    preview: bool,
+) -> Result<()> {
+    let extension = Path::new(&file.name)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .context("Instagram attachment filename is missing its extension")?;
+    let variant = if preview { "-preview" } else { "" };
+    let name = format!("{prefix}_{ordinal:03}{variant}.{extension}");
+    ensure!(
+        valid_name(&name),
+        "Invalid generated Instagram attachment filename"
+    );
+    let source = root.bind_entry(&directory.join(&file.name), false)?;
+    let identity = root
+        .bound_entry_identity(&source)?
+        .context("Instagram attachment is missing")?;
+    let target = root.bind_entry(&directory.join(&name), false)?;
+    root.rename_via_bound_parents_noreplace_if_identity(&source, &target, identity)?;
+    file.name = name;
+    Ok(())
+}
+
+async fn instagram_preview_avatar(
+    config: &AppConfig,
+    username: &str,
+) -> Option<(tempfile::TempDir, PathBuf)> {
+    let url = crate::social_media::canonicalize_url(&format!(
+        "https://www.instagram.com/{username}/avatar/"
+    ))?;
+    let directory = tempfile::tempdir().ok()?;
+    let files = tokio::time::timeout(
+        Duration::from_secs(15),
+        crate::social_media::download(config, &url, directory.path()),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let [file] = <[PathBuf; 1]>::try_from(files).ok()?;
+    Some((directory, file))
+}
+
+fn preview_file_extension(name: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|extension| matches!(extension, "heic" | "heif" | "jpg" | "jpeg"))
+}
+
+fn collect_instagram_previews(
+    root: &RootedFs,
+    directory: &Path,
+    original_count: usize,
+) -> Result<Vec<Preview>> {
+    let mut cards = BTreeMap::new();
+    for entry in std::fs::read_dir(directory)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name
+            .to_str()
+            .context("Invalid Instagram preview filename")?;
+        ensure!(
+            preview_file_extension(name),
+            "Invalid Instagram preview format"
+        );
+        let stem = Path::new(name)
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .context("Invalid Instagram preview filename")?;
+        let item = if stem == "post" {
+            None
+        } else {
+            let ordinal = stem
+                .strip_prefix("item-")
+                .filter(|number| {
+                    number.len() == 3 && number.bytes().all(|byte| byte.is_ascii_digit())
+                })
+                .context("Invalid Instagram preview item number")?;
+            let index = ordinal.parse::<usize>()?;
+            ensure!(
+                (1..=original_count).contains(&index),
+                "Invalid Instagram preview item number"
+            );
+            Some(index)
+        };
+        ensure!(
+            !cards.contains_key(&item),
+            "Duplicate Instagram preview output"
+        );
+        cards.insert(
+            item,
+            Preview {
+                file: verified_original(root, &entry.path(), name)?,
+                item,
+            },
+        );
+    }
+    ensure!(
+        cards.contains_key(&None),
+        "Instagram post preview is missing"
+    );
+    Ok(cards.into_values().collect())
 }
 
 fn private_directory_identity(root: &RootedFs, path: &Path) -> Result<EntryIdentity> {
@@ -376,8 +1040,9 @@ fn load_originals(
     file.validate_private_single_link(0o600)?;
     let originals: Originals = serde_json::from_slice(&file.read_limited(MAX_MANIFEST)?)
         .context("Saved social media manifest is invalid")?;
+    let is_album = originals.version == INSTAGRAM_ALBUM_MANIFEST_VERSION && is_instagram_post(url);
     ensure!(
-        originals.version == 1
+        (originals.version == SINGLE_REPLY_MANIFEST_VERSION || is_album)
             && originals.chat_id == task.chat_id
             && originals.message_id == task.message_id
             && originals.url == url
@@ -393,6 +1058,34 @@ fn load_originals(
                 && original.sha256.bytes().all(|byte| byte.is_ascii_hexdigit()),
             "Saved original-media manifest contains invalid file records"
         );
+    }
+    ensure!(
+        originals.previews.is_empty()
+            || (is_album
+                && originals.previews.len() <= originals.files.len() + 1
+                && originals.previews[0].item.is_none()
+                && originals
+                    .previews
+                    .windows(2)
+                    .all(|pair| pair[0].item < pair[1].item)
+                && originals.previews.iter().all(|preview| {
+                    preview
+                        .item
+                        .is_none_or(|item| (1..=originals.files.len()).contains(&item))
+                        && valid_name(&preview.file.name)
+                        && preview_file_extension(&preview.file.name)
+                        && names.insert(&preview.file.name)
+                        && preview.file.sha256.len() == 64
+                        && preview
+                            .file
+                            .sha256
+                            .bytes()
+                            .all(|byte| byte.is_ascii_hexdigit())
+                })),
+        "Saved Instagram preview manifest contains invalid file records"
+    );
+    if !originals.previews.is_empty() {
+        private_directory_identity(root, &archive.join(PREVIEW_DIR))?;
     }
     Ok(originals)
 }
@@ -443,25 +1136,6 @@ fn reply_random_id(task: &TaskRecord, index: usize, file: &Original) -> i64 {
     if id == 0 { 1 } else { id }
 }
 
-async fn send_reply(
-    config: &AppConfig,
-    task: &TaskRecord,
-    path: &Path,
-    original: &Original,
-    random_id: i64,
-) -> Result<()> {
-    send_verified_file_reply(
-        config,
-        task.chat_id,
-        task.message_id,
-        random_id,
-        path,
-        &original.name,
-        &original.sha256,
-    )
-    .await
-}
-
 /// Send an already-published file through the shared, identity-checked MTProto helper.
 /// Callers bind the recipient to its admitting bot and provide the persisted digest; the helper
 /// verifies the file bytes before Telegram delivery.
@@ -474,6 +1148,62 @@ pub(crate) async fn send_verified_file_reply(
     file_name: &str,
     expected_sha256: &str,
 ) -> Result<()> {
+    send_single_reply(
+        config,
+        chat_id,
+        reply_to_message_id,
+        ReplyFile {
+            random_id,
+            file_path: path,
+            file_name,
+            expected_sha256,
+        },
+        None,
+    )
+    .await
+}
+
+async fn send_single_reply(
+    config: &AppConfig,
+    chat_id: i64,
+    reply_to_message_id: i64,
+    file: ReplyFile<'_>,
+    image_document: Option<bool>,
+) -> Result<()> {
+    let (python, credentials_path) = reply_runtime(config)?;
+    let request = ReplyRequest {
+        bot_token: &config.telegram.token,
+        credentials_path: &credentials_path,
+        chat_id,
+        reply_to_message_id,
+        file,
+        image_document,
+    };
+    call_reply_helper(&python, &request, REPLY_TIMEOUT).await
+}
+
+async fn send_album_reply(
+    config: &AppConfig,
+    task: &TaskRecord,
+    files: Vec<ReplyFile<'_>>,
+) -> Result<()> {
+    let (python, credentials_path) = reply_runtime(config)?;
+    let timeout = REPLY_TIMEOUT * u32::try_from(files.len())?;
+    call_reply_helper(
+        &python,
+        &AlbumReplyRequest {
+            bot_token: &config.telegram.token,
+            credentials_path: &credentials_path,
+            chat_id: task.chat_id,
+            reply_to_message_id: task.message_id,
+            files,
+        },
+        timeout,
+    )
+    .await
+}
+
+fn reply_runtime(_config: &AppConfig) -> Result<(PathBuf, PathBuf)> {
     #[cfg(not(test))]
     let (python, credentials_path) = (
         crate::music_transfer::expected_python_path()?,
@@ -481,27 +1211,21 @@ pub(crate) async fn send_verified_file_reply(
     );
     #[cfg(test)]
     let (python, credentials_path) = (
-        config.music.helper_python.clone(),
-        config.music.credentials_path.clone(),
+        _config.music.helper_python.clone(),
+        _config.music.credentials_path.clone(),
     );
     ensure!(
         python.is_file(),
         "The private Telegram Python runtime is unavailable"
     );
-    let request = ReplyRequest {
-        bot_token: &config.telegram.token,
-        credentials_path: &credentials_path,
-        chat_id,
-        reply_to_message_id,
-        random_id,
-        file_path: path,
-        file_name,
-        expected_sha256,
-    };
-    call_reply_helper(&python, &request).await
+    Ok((python, credentials_path))
 }
 
-async fn call_reply_helper(python: &Path, request: &ReplyRequest<'_>) -> Result<()> {
+async fn call_reply_helper(
+    python: &Path,
+    request: &impl Serialize,
+    timeout: Duration,
+) -> Result<()> {
     let mut child = tokio::process::Command::new(python)
         .args(["-I", "-c", REPLY_HELPER])
         .stdin(Stdio::piped())
@@ -520,7 +1244,7 @@ async fn call_reply_helper(python: &Path, request: &ReplyRequest<'_>) -> Result<
         .context("Telegram sender stdout unavailable")?;
     let mut bytes = serde_json::to_vec(request)?;
     bytes.push(b'\n');
-    let response = tokio::time::timeout(REPLY_TIMEOUT, async {
+    let response = tokio::time::timeout(timeout, async {
         input.write_all(&bytes).await?;
         drop(input);
         let mut response = Vec::new();
@@ -546,6 +1270,7 @@ async fn call_reply_helper(python: &Path, request: &ReplyRequest<'_>) -> Result<
 #[derive(Debug, PartialEq, Eq)]
 enum ReplyRejection {
     TooLarge,
+    AlbumFileTooLarge(usize),
     DeliveryUnknown(ReplyFailureInfo),
     Other(&'static str, ReplyFailureInfo),
 }
@@ -645,10 +1370,19 @@ impl ReplyRejection {
         matches!(self, Self::DeliveryUnknown(_))
     }
 
+    fn is_final_send_random_id_duplicate(&self) -> bool {
+        matches!(
+            self,
+            Self::DeliveryUnknown(info)
+                if info.phase == Some("final send")
+                    && info.diagnostic == Some("duplicate random ID")
+        )
+    }
+
     fn failure_info(&self) -> Option<&ReplyFailureInfo> {
         match self {
             Self::DeliveryUnknown(info) | Self::Other(_, info) => Some(info),
-            Self::TooLarge => None,
+            Self::TooLarge | Self::AlbumFileTooLarge(_) => None,
         }
     }
 
@@ -677,7 +1411,7 @@ impl ReplyRejection {
 impl std::fmt::Display for ReplyRejection {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::TooLarge => {
+            Self::TooLarge | Self::AlbumFileTooLarge(_) => {
                 formatter.write_str("The original file exceeds this Telegram Bot's upload limit")
             }
             Self::DeliveryUnknown(info) => write!(
@@ -699,6 +1433,11 @@ impl std::fmt::Display for ReplyRejection {
 impl std::error::Error for ReplyRejection {}
 
 fn reply_error(response: &ReplyResponse) -> ReplyRejection {
+    if response.error.as_deref() == Some("file_too_large")
+        && let Some(index) = response.file_index
+    {
+        return ReplyRejection::AlbumFileTooLarge(index);
+    }
     let phase = response.phase.as_ref().and_then(serde_json::Value::as_str);
     reply_error_fields(
         response.error.as_deref(),
@@ -753,11 +1492,131 @@ fn unconfirmed_delivery_message(
     )
 }
 
+fn unconfirmed_instagram_delivery_message(
+    groups: usize,
+    count: usize,
+    info: Option<&ReplyFailureInfo>,
+    archive: &Path,
+) -> String {
+    let detail = info
+        .map(|info| format!("Telegram attachment: {}. ", info.safe_summary()))
+        .unwrap_or_default();
+    format!(
+        "{detail}Telegram did not confirm delivery of {count} file(s) in {groups} Instagram attachment group(s). {}",
+        retry_notice(archive)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::router::JobRequest;
     use crate::social_media::MAX_FILES;
+
+    #[test]
+    fn instagram_album_recovers_acknowledged_receipt_before_rename() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = RootedFs::new(directory.path()).unwrap();
+        let archive = root.logical_root_path();
+        let receipt = album_receipt_path(archive, 0);
+        let pending = receipt.with_extension("pending");
+        let proof = serde_json::to_vec(&AlbumReceipt {
+            members: vec![(0, 123), (1, 456)],
+        })
+        .unwrap();
+        root.create_new_bound_file(&pending, &proof, 0o600).unwrap();
+
+        assert!(!receipt.exists());
+        assert_eq!(
+            confirmed_album_members(&root, archive, &[123, 456]).unwrap(),
+            BTreeSet::from([0, 1]),
+        );
+        assert!(confirmed_album_members(&root, archive, &[123, 789]).is_err());
+    }
+
+    #[test]
+    fn instagram_album_ignores_truncated_draft_and_loads_later_receipt() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = RootedFs::new(directory.path()).unwrap();
+        let archive = root.logical_root_path();
+        let pending = album_receipt_path(archive, 0).with_extension("pending");
+        root.create_new_bound_file(&pending, br#"{"members":[[0,100],"#, 0o600)
+            .unwrap();
+
+        let later = album_receipt_path(archive, 10);
+        let proof = serde_json::to_vec(&AlbumReceipt {
+            members: vec![(10, 110), (11, 111)],
+        })
+        .unwrap();
+        root.create_new_bound_file(&later, &proof, 0o600).unwrap();
+
+        let random_ids = (100..112).collect::<Vec<_>>();
+        assert_eq!(
+            confirmed_album_members(&root, archive, &random_ids).unwrap(),
+            BTreeSet::from([10, 11]),
+        );
+        assert!(!pending.exists());
+        assert!(later.exists());
+    }
+
+    #[test]
+    fn instagram_single_attachment_enables_image_document_type() {
+        let mut request = ReplyRequest {
+            bot_token: "123:synthetic",
+            credentials_path: Path::new("/fixture/mtproto.json"),
+            chat_id: 100,
+            reply_to_message_id: 20,
+            file: ReplyFile {
+                random_id: 123,
+                file_path: Path::new("/fixture/post.jpg"),
+                file_name: "post.jpg",
+                expected_sha256: "fixture",
+            },
+            image_document: Some(true),
+        };
+        let photo = serde_json::to_value(&request).unwrap();
+        assert_eq!(photo["image_document"], true);
+        assert_eq!(photo["random_id"], 123);
+        assert_eq!(photo["file_name"], "post.jpg");
+        request.image_document = None;
+        let legacy = serde_json::to_value(&request).unwrap();
+        assert!(legacy.get("image_document").is_none());
+    }
+
+    #[test]
+    fn instagram_attachment_names_preserve_bytes_and_media_type() {
+        assert_eq!(
+            instagram_filename_time("2026-11-02 03:04:05"),
+            Some("20261102-030405".into())
+        );
+        assert_eq!(
+            instagram_filename_time("2026-11-02T03:04:05+00:00"),
+            Some("20261102-030405".into())
+        );
+        assert_eq!(instagram_filename_time("unknown"), None);
+        assert_eq!(instagram_filename_time("2026/11/02 03:04:05"), None);
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = RootedFs::new(directory.path()).unwrap();
+        let source = directory.path().join("001.jpg");
+        std::fs::write(&source, b"unchanged original").unwrap();
+        let mut original = verified_original(&root, &source, "001.jpg").unwrap();
+        rename_instagram_attachment(
+            &root,
+            directory.path(),
+            &mut original,
+            "author_20261102-030405_PostID",
+            1,
+            false,
+        )
+        .unwrap();
+        assert_eq!(original.name, "author_20261102-030405_PostID_001.jpg");
+        assert_eq!(
+            std::fs::read(directory.path().join(&original.name)).unwrap(),
+            b"unchanged original"
+        );
+        assert!(!source.exists());
+    }
 
     #[test]
     fn reply_diagnostics_are_allowlisted_and_keep_legacy_categories() {
@@ -775,6 +1634,7 @@ mod tests {
             error: Some("delivery_unknown".into()),
             phase: Some(serde_json::json!("final_send")),
             diagnostic: Some(serde_json::json!({"kind":"rpc_error", "rpc_code":500})),
+            file_index: None,
         };
         let rejection = reply_error(&response);
         assert!(rejection.is_delivery_unknown());
@@ -952,7 +1812,7 @@ mod tests {
                 JobRequest::Social { url: url.into() },
             );
             let originals = Originals {
-                version: 1,
+                version: SINGLE_REPLY_MANIFEST_VERSION,
                 chat_id: task.chat_id,
                 message_id: task.message_id,
                 url: url.into(),
@@ -962,6 +1822,7 @@ mod tests {
                         sha256: "a".repeat(64),
                     })
                     .collect(),
+                previews: Vec::new(),
             };
             let body = serde_json::to_vec(&originals).unwrap();
             root.create_new_bound_file(&archive.join(MANIFEST), &body, 0o600)

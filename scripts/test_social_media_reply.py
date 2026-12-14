@@ -46,7 +46,9 @@ class FakeClient:
     instances = []
     bindings = None
     send_error = None
+    send_multi_media_error = None
     upload_error = None
+    upload_media_error = None
     start_error = None
     migrations = []
     bot_id = 123456
@@ -60,6 +62,7 @@ class FakeClient:
         self.started = False
         self.start_attempts = 0
         self.disconnected = False
+        self.upload_media_count = 0
         type(self).instances.append(self)
 
     async def start(self, *, bot_token):
@@ -88,6 +91,24 @@ class FakeClient:
             if error is not None:
                 raise error
             return True
+        if type(request) is bindings.upload_media_request_type:
+            error = type(self).upload_media_error
+            if error is not None:
+                raise error
+            self.upload_media_count += 1
+            document_id = self.upload_media_count
+            return SimpleNamespace(
+                document=SimpleNamespace(
+                    id=document_id,
+                    access_hash=-document_id,
+                    file_reference=f"synthetic-file-reference-{document_id}".encode(),
+                )
+            )
+        if type(request) is bindings.send_multi_media_request_type:
+            error = type(self).send_multi_media_error
+            if error is not None:
+                raise error
+            return SimpleNamespace(updates=[])
         if type(request) is bindings.send_media_request_type:
             error = type(self).send_error
             if error is not None:
@@ -107,6 +128,11 @@ class FakeBindings:
         self.document_attribute_filename_type = _tl_class("DocumentAttributeFilename")
         self.input_reply_to_message_type = _tl_class("InputReplyToMessage")
         self.send_media_request_type = _tl_class("SendMediaRequest")
+        self.upload_media_request_type = _tl_class("UploadMediaRequest")
+        self.send_multi_media_request_type = _tl_class("SendMultiMediaRequest")
+        self.input_document_type = _tl_class("InputDocument")
+        self.input_media_document_type = _tl_class("InputMediaDocument")
+        self.input_single_media_type = _tl_class("InputSingleMedia")
         self.save_file_part_request_type = _tl_class("SaveFilePartRequest")
         self.save_big_file_part_request_type = _tl_class("SaveBigFilePartRequest")
         self.input_file_type = _tl_class("InputFile")
@@ -115,7 +141,9 @@ class FakeBindings:
         FakeClient.bindings = self
         FakeClient.instances = []
         FakeClient.send_error = None
+        FakeClient.send_multi_media_error = None
         FakeClient.upload_error = None
+        FakeClient.upload_media_error = None
         FakeClient.start_error = None
         FakeClient.migrations = []
 
@@ -129,6 +157,11 @@ class FakeBindings:
             document_attribute_filename_type=self.document_attribute_filename_type,
             input_reply_to_message_type=self.input_reply_to_message_type,
             send_media_request_type=self.send_media_request_type,
+            upload_media_request_type=self.upload_media_request_type,
+            send_multi_media_request_type=self.send_multi_media_request_type,
+            input_document_type=self.input_document_type,
+            input_media_document_type=self.input_media_document_type,
+            input_single_media_type=self.input_single_media_type,
             save_file_part_request_type=self.save_file_part_request_type,
             save_big_file_part_request_type=self.save_big_file_part_request_type,
             input_file_type=self.input_file_type,
@@ -181,6 +214,30 @@ class SocialMediaReplyTests(unittest.IsolatedAsyncioTestCase):
         }
         return reply.validate_request(value, self.home), value
 
+    def _album_request(self, payloads=(b"first media", b"second media"), file_names=None):
+        files = []
+        for index, payload in enumerate(payloads):
+            path = self.job_dir / f"original-{index}.mp4"
+            path.write_bytes(payload)
+            path.chmod(0o600)
+            file_name = file_names[index] if file_names is not None else path.name
+            files.append(
+                {
+                    "random_id": -987654321 - index,
+                    "file_path": str(path),
+                    "file_name": file_name,
+                    "expected_sha256": hashlib.sha256(payload).hexdigest(),
+                }
+            )
+        value = {
+            "bot_token": SYNTHETIC_BOT_TOKEN,
+            "credentials_path": str(self.credentials_path),
+            "chat_id": 123456,
+            "reply_to_message_id": 77,
+            "files": files,
+        }
+        return reply.validate_request(value, self.home), value
+
     async def test_uploads_as_document_and_replies_without_receiving_updates(self):
         request, _ = self._request()
 
@@ -211,6 +268,41 @@ class SocialMediaReplyTests(unittest.IsolatedAsyncioTestCase):
             1,
         )
 
+    async def test_legacy_single_image_keeps_document_mime(self):
+        for filename in ("profile.jpg", "story.png"):
+            with self.subTest(filename=filename):
+                request, _ = self._request(file_name=filename)
+                await reply.send_reply(
+                    request,
+                    {"api_id": 123, "api_hash": "test"},
+                    self.bindings.as_bindings(),
+                )
+                send = FakeClient.instances[-1].calls[-1]
+                self.assertEqual(send.media.mime_type, "application/octet-stream")
+                self.assertIs(send.media.force_file, True)
+
+    async def test_single_image_document_flag_enables_raster_mime(self):
+        for filename, expected_mime in (
+            ("profile.jpg", "image/jpeg"),
+            ("profile.jpeg", "image/jpeg"),
+            ("story.png", "image/png"),
+        ):
+            with self.subTest(filename=filename):
+                _, value = self._request(file_name=filename)
+                value["image_document"] = True
+                request = reply.validate_request(value, self.home)
+                self.assertIs(request.image_document, True)
+
+                await reply.send_reply(
+                    request,
+                    {"api_id": 123, "api_hash": "test"},
+                    self.bindings.as_bindings(),
+                )
+
+                send = FakeClient.instances[-1].calls[-1]
+                self.assertEqual(send.media.mime_type, expected_mime)
+                self.assertIs(send.media.force_file, True)
+
     async def test_pdf_filename_uses_pdf_mime_case_insensitively(self):
         request, _ = self._request(file_name="report.PDF")
 
@@ -240,6 +332,161 @@ class SocialMediaReplyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(send.media.mime_type, "text/html")
         self.assertIs(send.media.force_file, True)
         self.assertEqual(send.media.attributes[0].file_name, "article.HTML")
+
+    async def test_album_uploads_as_documents_then_sends_one_ordered_reply_group(self):
+        payloads = tuple(f"verified media {index}".encode() for index in range(10))
+        request, _ = self._album_request(
+            payloads,
+            (
+                "clip.mp4",
+                "caption.html",
+                "preview.PNG",
+                "preview.jpg",
+                "preview.jpeg",
+                "preview.HEIC",
+                "preview.heif",
+                "original.WEBP",
+                "original.avif",
+                "original.gif",
+            ),
+        )
+
+        await reply.send_reply(
+            request,
+            {"api_id": 123, "api_hash": "test"},
+            self.bindings.as_bindings(),
+        )
+
+        client = FakeClient.instances[-1]
+        self.assertEqual(client.start_attempts, 1)
+        self.assertTrue(client.disconnected)
+        self.assertEqual(
+            sum(type(call) is self.bindings.upload_media_request_type for call in client.calls),
+            len(request.files),
+        )
+        self.assertFalse(
+            any(type(call) is self.bindings.send_media_request_type for call in client.calls)
+        )
+        send = client.calls[-1]
+        self.assertIs(type(send), self.bindings.send_multi_media_request_type)
+        self.assertEqual(send.peer.user_id, request.chat_id)
+        self.assertEqual(send.reply_to.reply_to_msg_id, request.reply_to_message_id)
+        self.assertEqual(
+            [item.random_id for item in send.multi_media],
+            [item.random_id for item in request.files],
+        )
+        self.assertEqual(
+            [item.media.id.id for item in send.multi_media],
+            list(range(1, len(request.files) + 1)),
+        )
+        self.assertEqual(
+            [item.media.id.file_reference for item in send.multi_media],
+            [
+                f"synthetic-file-reference-{index}".encode()
+                for index in range(1, len(request.files) + 1)
+            ],
+        )
+        uploads = [
+            call for call in client.calls if type(call) is self.bindings.upload_media_request_type
+        ]
+        self.assertEqual(
+            [call.media.attributes[0].file_name for call in uploads],
+            [item.file_name for item in request.files],
+        )
+        self.assertEqual(
+            [call.media.mime_type for call in uploads],
+            [
+                "application/octet-stream",
+                "text/html",
+                "image/png",
+                "image/jpeg",
+                "image/jpeg",
+                "image/heic",
+                "image/heif",
+                "image/webp",
+                "image/avif",
+                "image/gif",
+            ],
+        )
+        self.assertTrue(all(call.media.force_file is True for call in uploads))
+        self.assertTrue(
+            all(
+                type(item.media) is self.bindings.input_media_document_type
+                for item in send.multi_media
+            )
+        )
+
+    async def test_album_hash_failure_prevents_group_send(self):
+        request, _ = self._album_request((b"first verified media", b"second media"))
+        second = request.files[1]
+        request = reply.ReplyAlbumRequest(
+            bot_token=request.bot_token,
+            credentials_path=request.credentials_path,
+            chat_id=request.chat_id,
+            reply_to_message_id=request.reply_to_message_id,
+            files=(request.files[0], reply.ReplyFileRequest(
+                random_id=second.random_id,
+                file_path=second.file_path,
+                file_name=second.file_name,
+                expected_sha256="0" * 64,
+            )),
+        )
+
+        with self.assertRaises(reply.ReplyError) as raised:
+            await reply.send_reply(
+                request,
+                {"api_id": 123, "api_hash": "test"},
+                self.bindings.as_bindings(),
+            )
+
+        self.assertEqual(raised.exception.category, "file_integrity_error")
+        client = FakeClient.instances[-1]
+        self.assertFalse(
+            any(type(call) is self.bindings.send_multi_media_request_type for call in client.calls)
+        )
+        self.assertFalse(
+            any(type(call) is self.bindings.send_media_request_type for call in client.calls)
+        )
+
+    async def test_album_too_large_failure_identifies_zero_based_file_index(self):
+        request, _ = self._album_request((b"one", b"second"))
+        with mock.patch.object(reply, "MAX_FILE_BYTES", 5):
+            with self.assertRaises(reply.ReplyError) as raised:
+                await reply.send_reply(
+                    request,
+                    {"api_id": 123, "api_hash": "test"},
+                    self.bindings.as_bindings(),
+                )
+
+        self.assertEqual(raised.exception.category, "file_too_large")
+        self.assertEqual(raised.exception.file_index, 1)
+        self.assertEqual(
+            reply._failure_response(raised.exception),
+            {"ok": False, "error": "file_too_large", "file_index": 1},
+        )
+        self.assertNotIn(
+            "file_index",
+            reply._failure_response(reply.ReplyError("file_too_large")),
+        )
+
+    async def test_album_final_send_failure_is_unknown_and_is_not_retried(self):
+        request, _ = self._album_request()
+        FakeClient.send_multi_media_error = RandomIdDuplicateError()
+
+        with self.assertRaises(reply.ReplyError) as raised:
+            await reply.send_reply(
+                request,
+                {"api_id": 123, "api_hash": "test"},
+                self.bindings.as_bindings(),
+            )
+
+        self.assertEqual(raised.exception.category, "delivery_unknown")
+        self.assertEqual(raised.exception.phase, "final_send")
+        client = FakeClient.instances[-1]
+        self.assertEqual(
+            sum(type(call) is self.bindings.send_multi_media_request_type for call in client.calls),
+            1,
+        )
 
     async def test_large_file_uses_big_parts_and_big_input_file(self):
         request, _ = self._request(b"this is over the patched test threshold")
@@ -417,6 +664,68 @@ class SocialMediaReplyTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(invalid=invalid):
                 with self.assertRaises(reply.ReplyError):
                     reply.validate_request(invalid, self.home)
+
+    def test_single_image_document_flag_is_optional_strict_and_rejects_extras(self):
+        _, value = self._request(file_name="preview.png")
+        self.assertIs(reply.validate_request(value, self.home).image_document, False)
+        self.assertIs(
+            reply.validate_request({**value, "image_document": False}, self.home).image_document,
+            False,
+        )
+
+        invalid_values = (
+            {**value, "image_document": 1},
+            {**value, "image_document": "true"},
+            {**value, "image_document": None},
+            {**value, "image_document": True, "unexpected": False},
+        )
+        for invalid in invalid_values:
+            with self.subTest(image_document=invalid.get("image_document")):
+                with self.assertRaises(reply.ReplyError):
+                    reply.validate_request(invalid, self.home)
+
+        _, album_value = self._album_request()
+        with self.assertRaises(reply.ReplyError):
+            reply.validate_request({**album_value, "image_document": True}, self.home)
+
+    def test_album_request_shape_is_strict_and_random_ids_are_unique(self):
+        _, value = self._album_request()
+        accepted = reply.validate_request(value, self.home)
+        self.assertIsInstance(accepted, reply.ReplyAlbumRequest)
+
+        invalid_values = (
+            {**value, "random_id": -1},
+            {**value, "files": value["files"][:1]},
+            {**value, "files": value["files"] * 6},
+            {
+                **value,
+                "files": [value["files"][0], {**value["files"][1], "unexpected": True}],
+            },
+            {
+                **value,
+                "files": [
+                    value["files"][0],
+                    {
+                        **value["files"][1],
+                        "random_id": value["files"][0]["random_id"],
+                    },
+                ],
+            },
+        )
+        for invalid in invalid_values:
+            with self.subTest(files=invalid.get("files")):
+                with self.assertRaises(reply.ReplyError):
+                    reply.validate_request(invalid, self.home)
+
+    def test_album_budget_scales_by_file_count_and_keeps_rpc_allowance(self):
+        with (
+            mock.patch.object(reply, "MAX_DEADLINE_SECONDS", 60),
+            mock.patch.object(reply, "RPC_TIMEOUT_SECONDS", 10),
+        ):
+            self.assertEqual(reply._album_work_budget_seconds(2), 140)
+            self.assertEqual(reply._album_work_budget_seconds(10), 620)
+            with self.assertRaises(reply.ReplyError):
+                reply._album_work_budget_seconds(1)
 
     def test_source_symlink_is_rejected(self):
         target = self.base / "target"
