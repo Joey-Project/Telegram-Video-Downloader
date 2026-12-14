@@ -1,0 +1,563 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+from scripts import instagram_post_preview as preview
+
+PNG = b"\x89PNG\r\n\x1a\nsynthetic-png"
+JPEG = b"\xff\xd8synthetic-jpeg\xff\xd9"
+HEIC = b"\x00\x00\x00\x18ftypheicsynthetic-heif"
+
+
+class InstagramPreviewTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.root = Path(self.temporary.name)
+        self.input_dir = self.root / "input"
+        self.output_dir = self.root / "output"
+        self.input_dir.mkdir(mode=0o700)
+        self.output_dir.mkdir(mode=0o700)
+        os.chmod(self.input_dir, 0o700)
+        os.chmod(self.output_dir, 0o700)
+
+    def tearDown(self) -> None:
+        self.temporary.cleanup()
+
+    def sidecar(self, filename: str, **fields: object) -> None:
+        value = {
+            "username": "creator",
+            "fullname": "Creator Name",
+            "description": "A full post caption",
+            "post_date": "2026-12-14T12:00:00+00:00",
+            "location_name": "London",
+            "post_url": "https://www.instagram.com/p/AbC123/",
+        }
+        value.update(fields)
+        path = self.input_dir / f"{filename}.json"
+        path.write_text(json.dumps(value, ensure_ascii=False), encoding="utf-8")
+        os.chmod(path, 0o600)
+
+    def test_post_metadata_extracts_supported_gallery_dl_fields(self) -> None:
+        metadata = preview.PostMetadata.from_mapping(
+            {
+                "username": "creator",
+                "fullname": "Creator Name",
+                "description": "Full caption\nsecond line",
+                "post_date": "2026-12-14T12:00:00+00:00",
+                "location_name": "London",
+                "post_url": "https://www.instagram.com/p/AbC123/",
+                "owner_profile_pic_url": "https://untrusted.example/avatar.jpg",
+            }
+        )
+
+        self.assertEqual(metadata.username, "creator")
+        self.assertEqual(metadata.fullname, "Creator Name")
+        self.assertEqual(metadata.caption, "Full caption\nsecond line")
+        self.assertEqual(metadata.published_at, "2026-12-14T12:00:00+00:00")
+        self.assertEqual(metadata.location, "London")
+        self.assertEqual(metadata.post_url, "https://www.instagram.com/p/AbC123/")
+        self.assertFalse(hasattr(metadata, "owner_profile_pic_url"))
+
+    def test_empty_time_and_location_are_omitted(self) -> None:
+        metadata = preview.PostMetadata.from_mapping(
+            {"username": "creator", "description": "Caption", "post_date": "", "location_name": " "}
+        )
+        markup = preview._card_html(metadata, None, None)
+
+        self.assertNotIn("Publication time unavailable", markup)
+        self.assertNotIn("Location not provided", markup)
+        self.assertNotIn("Published</span>", markup)
+        self.assertNotIn("Location</span>", markup)
+
+    def test_long_caption_is_kept_complete_and_escaped(self) -> None:
+        caption = "line one\n" + ("long caption 🌱 " * 900) + "<script>not markup</script>"
+        metadata = preview.PostMetadata.from_mapping({"description": caption})
+        markup = preview._card_html(metadata, None, None)
+
+        self.assertIn(preview.html.escape(caption, quote=True), markup)
+        self.assertNotIn("<script>", markup)
+        self.assertIn("line one", markup)
+
+    def test_caption_over_bound_is_rejected_without_truncation(self) -> None:
+        caption = "x" * (preview.MAX_CAPTION_BYTES + 1)
+        with self.assertRaises(preview.PreviewError):
+            preview.PostMetadata.from_mapping({"description": caption})
+
+    def test_untrusted_post_url_is_not_rendered_as_a_link(self) -> None:
+        metadata = preview.PostMetadata.from_mapping(
+            {"description": "Caption", "post_url": "https://attacker.example/"}
+        )
+        markup = preview._card_html(metadata, None, None)
+
+        self.assertNotIn("attacker.example", markup)
+        self.assertNotIn("<a ", markup)
+        self.assertIn("Source record", markup)
+
+    def test_shared_post_description_and_multi_captions_do_not_create_item_caption(self) -> None:
+        self.assertIsNone(
+            preview._caption_for_item(
+                {"description": "Post caption", "multi_captions": ["slide caption"]},
+                "Post caption",
+            )
+        )
+
+    def test_only_explicit_distinct_item_caption_fields_are_used(self) -> None:
+        self.assertIsNone(
+            preview._caption_for_item({"item_caption": "Same caption"}, "Same caption")
+        )
+        self.assertIsNone(
+            preview._caption_for_item({"description": "A repeated post caption"}, "Post caption")
+        )
+        self.assertEqual(
+            preview._caption_for_item({"media_caption": "Slide two"}, "Post caption"),
+            "Slide two",
+        )
+        self.assertEqual(
+            preview._caption_for_item({"item_caption": "Slide one"}, "Post caption"),
+            "Slide one",
+        )
+
+    def test_media_summary_counts_archived_photos_and_videos(self) -> None:
+        files = ["001.PNG", "002.jpg", "003.mp4"]
+        self.assertEqual(preview._media_summary(files), "3 items · 2 photos · 1 video")
+        self.assertEqual(preview._media_summary(["001.jpg"]), "1 item · 1 photo · 0 videos")
+
+    def test_sidecar_is_bounded_and_missing_sidecar_is_optional(self) -> None:
+        self.sidecar("001.jpg", description="caption")
+        descriptor = preview._open_private_directory(self.input_dir)
+        try:
+            value = preview._read_sidecar(descriptor, "001.jpg")
+            self.assertEqual(value["description"], "caption")
+            self.assertIsNone(preview._read_sidecar(descriptor, "002.jpg"))
+        finally:
+            os.close(descriptor)
+
+        oversized = self.input_dir / "003.jpg.json"
+        oversized.write_bytes(b"{" + b" " * preview.MAX_METADATA_BYTES + b"}")
+        os.chmod(oversized, 0o600)
+        descriptor = preview._open_private_directory(self.input_dir)
+        try:
+            with self.assertRaises(preview.PreviewError):
+                preview._read_sidecar(descriptor, "003.jpg")
+        finally:
+            os.close(descriptor)
+
+    def test_metadata_reads_only_exact_adjacent_basename_and_rejects_symlink(self) -> None:
+        self.sidecar("001.jpg", description="safe")
+        descriptor = preview._open_private_directory(self.input_dir)
+        try:
+            for bad_name in ("../001.jpg", "folder/001.jpg", r"..\001.jpg", ".hidden.jpg"):
+                with self.subTest(name=bad_name), self.assertRaises(preview.PreviewError):
+                    preview._valid_basename(bad_name)
+            self.assertEqual(preview._read_sidecar(descriptor, "001.jpg")["description"], "safe")
+        finally:
+            os.close(descriptor)
+
+        target = self.root / "secret.json"
+        target.write_text('{"description":"not adjacent"}', encoding="utf-8")
+        os.chmod(target, 0o600)
+        os.symlink(target, self.input_dir / "002.jpg.json")
+        descriptor = preview._open_private_directory(self.input_dir)
+        try:
+            with self.assertRaises(preview.PreviewError):
+                preview._read_sidecar(descriptor, "002.jpg")
+        finally:
+            os.close(descriptor)
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "FIFO fixtures require mkfifo")
+    def test_media_and_sidecar_opens_are_nonblocking_before_file_type_checks(self) -> None:
+        media_fifo = self.input_dir / "001.jpg"
+        sidecar_fifo = self.input_dir / "001.jpg.json"
+        os.mkfifo(media_fifo, 0o600)
+        os.mkfifo(sidecar_fifo, 0o600)
+        regular = self.root / "regular.json"
+        regular.write_text('{"description":"safe"}', encoding="utf-8")
+        os.chmod(regular, 0o600)
+        directory_fd = preview._open_private_directory(self.input_dir)
+        real_open = os.open
+        observed_flags: list[int] = []
+
+        def open_regular_for_probe(name: str, flags: int, *, dir_fd: int) -> int:
+            observed_flags.append(flags)
+            return real_open(regular, flags)
+
+        try:
+            with patch.object(preview.os, "open", side_effect=open_regular_for_probe):
+                media_fd, _ = preview._open_owned_file_at(directory_fd, "001.jpg", 1024)
+                os.close(media_fd)
+                metadata = preview._read_sidecar(directory_fd, "001.jpg")
+            self.assertEqual(metadata["description"], "safe")
+            self.assertEqual(len(observed_flags), 2)
+            for flags in observed_flags:
+                self.assertTrue(flags & os.O_NONBLOCK)
+                self.assertTrue(flags & os.O_NOFOLLOW)
+        finally:
+            os.close(directory_fd)
+
+    def test_heic_conversion_uses_requested_quality_and_validates_output(self) -> None:
+        def fake_sips(arguments: list[str], **_: object) -> SimpleNamespace:
+            self.assertIn("heic", arguments)
+            self.assertIn("88", arguments)
+            Path(arguments[-1]).write_bytes(HEIC)
+            return SimpleNamespace(returncode=0)
+
+        with patch.object(preview.subprocess, "run", side_effect=fake_sips):
+            converted = preview._convert_heic(PNG, Path("/usr/bin/sips"), self.root, "post")
+        self.assertEqual(converted, HEIC)
+        self.assertEqual(stat.S_IMODE((self.root / "post.capture.heic").stat().st_mode), 0o600)
+
+    def test_capture_uses_offline_two_x_context_and_selects_one_output_format(self) -> None:
+        observations: dict[str, object] = {}
+
+        class FakePage:
+            async def set_content(self, content: str, **_: object) -> None:
+                observations["content"] = content
+
+            async def wait_for_function(self, *_: object, **__: object) -> None:
+                return None
+
+            def locator(self, selector: str) -> FakePage:
+                observations["locator"] = selector
+                return self
+
+            async def screenshot(self, *, type: str, **_: object) -> bytes:
+                observations.setdefault("screenshots", []).append(type)
+                return PNG if type == "png" else JPEG
+
+        class FakeContext:
+            async def route(self, pattern: object, handler: object) -> None:
+                observations["route_pattern"] = pattern
+                observations["route_handler"] = handler
+
+            async def new_page(self) -> FakePage:
+                return FakePage()
+
+            async def close(self) -> None:
+                return None
+
+        class FakeCdp:
+            async def send(self, _: str) -> dict[str, object]:
+                return {"arguments": ["--mute-audio"]}
+
+        class FakeBrowser:
+            async def new_browser_cdp_session(self) -> FakeCdp:
+                return FakeCdp()
+
+            async def new_context(self, **kwargs: object) -> FakeContext:
+                observations["context"] = kwargs
+                return FakeContext()
+
+            async def close(self) -> None:
+                return None
+
+        class FakeChromium:
+            async def launch(self, **kwargs: object) -> FakeBrowser:
+                observations["launch"] = kwargs
+                return FakeBrowser()
+
+        class FakeManager:
+            async def __aenter__(self) -> SimpleNamespace:
+                return SimpleNamespace(chromium=FakeChromium())
+
+            async def __aexit__(self, *_: object) -> None:
+                return None
+
+        playwright_package = ModuleType("playwright")
+        playwright_package.__path__ = []  # type: ignore[attr-defined]
+        async_api = ModuleType("playwright.async_api")
+        async_api.async_playwright = FakeManager  # type: ignore[attr-defined]
+        metadata = preview.PostMetadata.from_mapping({"description": "caption"})
+        card = preview.PreviewCard("post", preview._card_html(metadata, None, None))
+        with (
+            patch.dict(
+                sys.modules,
+                {"playwright": playwright_package, "playwright.async_api": async_api},
+            ),
+            patch.object(preview, "_convert_heic", return_value=HEIC),
+        ):
+            rendered = asyncio.run(
+                preview._capture_cards([card], Path("/fake/chrome"), self.root, Path("/fake/sips"))
+            )
+
+        self.assertEqual([entry.filename for entry in rendered], ["post.heic"])
+        self.assertEqual(observations["screenshots"], ["png"])
+        self.assertEqual(observations["locator"], ".sheet")
+        self.assertIn("device_scale_factor", observations["context"])
+        self.assertEqual(observations["context"]["device_scale_factor"], 2)
+        self.assertTrue(observations["context"]["offline"])
+        self.assertFalse(observations["context"]["java_script_enabled"])
+        self.assertIn("--disable-background-networking", observations["launch"]["args"])
+
+    def test_capture_falls_back_to_high_quality_jpeg_without_sending_png(self) -> None:
+        observations: list[tuple[str, object]] = []
+
+        class FakePage:
+            async def set_content(self, *_: object, **__: object) -> None:
+                return None
+
+            async def wait_for_function(self, *_: object, **__: object) -> None:
+                return None
+
+            def locator(self, _: str) -> FakePage:
+                return self
+
+            async def screenshot(self, *, type: str, **kwargs: object) -> bytes:
+                observations.append((type, kwargs.get("quality")))
+                return PNG if type == "png" else JPEG
+
+        class FakeContext:
+            async def route(self, *_: object) -> None:
+                return None
+
+            async def new_page(self) -> FakePage:
+                return FakePage()
+
+            async def close(self) -> None:
+                return None
+
+        class FakeCdp:
+            async def send(self, _: str) -> dict[str, object]:
+                return {"arguments": ["--mute-audio"]}
+
+        class FakeBrowser:
+            async def new_browser_cdp_session(self) -> FakeCdp:
+                return FakeCdp()
+
+            async def new_context(self, **_: object) -> FakeContext:
+                return FakeContext()
+
+            async def close(self) -> None:
+                return None
+
+        class FakeChromium:
+            async def launch(self, **_: object) -> FakeBrowser:
+                return FakeBrowser()
+
+        class FakeManager:
+            async def __aenter__(self) -> SimpleNamespace:
+                return SimpleNamespace(chromium=FakeChromium())
+
+            async def __aexit__(self, *_: object) -> None:
+                return None
+
+        playwright_package = ModuleType("playwright")
+        playwright_package.__path__ = []  # type: ignore[attr-defined]
+        async_api = ModuleType("playwright.async_api")
+        async_api.async_playwright = FakeManager  # type: ignore[attr-defined]
+        card = preview.PreviewCard("post", "<html><body>local</body></html>")
+        with (
+            patch.dict(
+                sys.modules,
+                {"playwright": playwright_package, "playwright.async_api": async_api},
+            ),
+            patch.object(preview, "_convert_heic", return_value=None),
+        ):
+            rendered = asyncio.run(
+                preview._capture_cards([card], Path("/fake/chrome"), self.root, None)
+            )
+
+        self.assertEqual([entry.filename for entry in rendered], ["post.jpg"])
+        self.assertEqual(observations, [("png", None), ("jpeg", 94)])
+
+    def test_publish_outputs_leaves_only_private_deterministic_files(self) -> None:
+        staging = self.output_dir / "stage"
+        staging.mkdir(mode=0o700)
+        os.chmod(staging, 0o700)
+        output_fd = preview._open_private_directory(self.output_dir)
+        try:
+            preview._publish_outputs(
+                output_fd,
+                staging,
+                [
+                    preview.RenderedCard("post.jpg", JPEG),
+                    preview.RenderedCard("item-001.jpg", JPEG),
+                ],
+            )
+            self.assertEqual(
+                set(os.listdir(self.output_dir)), {"stage", "post.jpg", "item-001.jpg"}
+            )
+            for name in ("post.jpg", "item-001.jpg"):
+                info = (self.output_dir / name).stat()
+                self.assertEqual(stat.S_IMODE(info.st_mode), 0o600)
+            preview._publish_outputs(output_fd, staging, [preview.RenderedCard("post.heic", HEIC)])
+            self.assertEqual(set(os.listdir(self.output_dir)), {"stage", "post.heic"})
+        finally:
+            os.close(output_fd)
+
+    def test_render_previews_creates_post_card_and_only_distinct_item_cards(self) -> None:
+        (self.input_dir / "001.jpg").write_bytes(b"synthetic media")
+        (self.input_dir / "002.jpg").write_bytes(b"synthetic media")
+        os.chmod(self.input_dir / "001.jpg", 0o600)
+        os.chmod(self.input_dir / "002.jpg", 0o600)
+        self.sidecar("001.jpg", item_caption="Slide-specific caption")
+        self.sidecar("002.jpg")
+        chrome = self.root / "chrome"
+        ffmpeg = self.root / "ffmpeg"
+        chrome.touch(mode=0o700)
+        ffmpeg.touch(mode=0o700)
+        os.chmod(chrome, 0o700)
+        os.chmod(ffmpeg, 0o700)
+        capture = AsyncMock(
+            return_value=[
+                preview.RenderedCard("post.jpg", JPEG),
+                preview.RenderedCard("item-001.jpg", JPEG),
+            ]
+        )
+        with (
+            patch.object(preview, "_media_frame", return_value=PNG),
+            patch.object(preview, "_avatar_frame", return_value=None),
+            patch.object(preview, "_capture_cards", new=capture),
+        ):
+            names = preview.render_previews(
+                self.input_dir,
+                self.output_dir,
+                ["001.jpg", "002.jpg"],
+                chrome,
+                ffmpeg,
+                sips=None,
+            )
+
+        self.assertEqual(names, ["post.jpg", "item-001.jpg"])
+        cards = capture.await_args.args[0]
+        self.assertEqual([card.stem for card in cards], ["post", "item-001"])
+        self.assertIn("Slide-specific caption", cards[1].html)
+        self.assertNotIn("item-002", "\n".join(card.stem for card in cards))
+        self.assertTrue((self.output_dir / "post.jpg").is_file())
+
+    def test_render_previews_does_not_infer_item_caption_from_description(self) -> None:
+        (self.input_dir / "001.jpg").write_bytes(b"synthetic media")
+        os.chmod(self.input_dir / "001.jpg", 0o600)
+        self.sidecar("001.jpg", description="Post caption", multi_captions=["not normalized"])
+        chrome = self.root / "chrome"
+        ffmpeg = self.root / "ffmpeg"
+        chrome.touch(mode=0o700)
+        ffmpeg.touch(mode=0o700)
+        os.chmod(chrome, 0o700)
+        os.chmod(ffmpeg, 0o700)
+        capture = AsyncMock(return_value=[preview.RenderedCard("post.jpg", JPEG)])
+        with (
+            patch.object(preview, "_media_frame", return_value=PNG),
+            patch.object(preview, "_avatar_frame", return_value=None),
+            patch.object(preview, "_capture_cards", new=capture),
+        ):
+            names = preview.render_previews(
+                self.input_dir,
+                self.output_dir,
+                ["001.jpg"],
+                chrome,
+                ffmpeg,
+                sips=None,
+            )
+
+        self.assertEqual(names, ["post.jpg"])
+        self.assertEqual([card.stem for card in capture.await_args.args[0]], ["post"])
+
+    @unittest.skipUnless(
+        os.environ.get("RUN_INSTAGRAM_PREVIEW_SMOKE") == "1",
+        "set RUN_INSTAGRAM_PREVIEW_SMOKE=1 for the local Chrome/FFmpeg smoke",
+    )
+    def test_real_chrome_ffmpeg_and_heic_smoke(self) -> None:
+        try:
+            __import__("playwright.async_api")
+        except ImportError:
+            self.skipTest("Playwright is not installed in this Python environment")
+        chrome = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+        ffmpeg_text = shutil.which("ffmpeg")
+        sips = Path("/usr/bin/sips")
+        if not chrome.is_file() or ffmpeg_text is None or not sips.is_file():
+            self.skipTest("local Chrome, FFmpeg, or sips is unavailable")
+        ffmpeg = Path(ffmpeg_text)
+        image = self.input_dir / "001.png"
+        video = self.input_dir / "002.mp4"
+        subprocess.run(
+            [
+                str(ffmpeg),
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=green:s=640x480:r=1:d=1",
+                "-frames:v",
+                "1",
+                "-an",
+                "-y",
+                str(image),
+            ],
+            check=True,
+            timeout=20,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        subprocess.run(
+            [
+                str(ffmpeg),
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=blue:s=480x640:r=1:d=1",
+                "-t",
+                "1",
+                "-an",
+                "-c:v",
+                "mpeg4",
+                "-pix_fmt",
+                "yuv420p",
+                "-y",
+                str(video),
+            ],
+            check=True,
+            timeout=20,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        for path in (image, video):
+            os.chmod(path, 0o600)
+        self.sidecar("001.png", count=2)
+        self.sidecar("002.mp4", count=2, media_caption="A genuine second-frame caption")
+
+        names = preview.render_previews(
+            self.input_dir,
+            self.output_dir,
+            ["001.png", "002.mp4"],
+            chrome,
+            ffmpeg,
+            sips=sips,
+        )
+
+        self.assertEqual(names, ["post.heic", "item-002.heic"])
+        self.assertFalse((self.output_dir / "post.jpg").exists())
+        self.assertFalse((self.output_dir / "post.png").exists())
+        self.assertFalse((self.output_dir / "item-002.jpg").exists())
+        for name in names:
+            output = self.output_dir / name
+            self.assertEqual(stat.S_IMODE(output.stat().st_mode), 0o600)
+            details = subprocess.run(
+                [str(sips), "-g", "pixelWidth", "-g", "pixelHeight", str(output)],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            ).stdout
+            self.assertIn("pixelWidth: 1440", details)
+
+
+if __name__ == "__main__":
+    unittest.main()

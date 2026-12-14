@@ -1,0 +1,818 @@
+#!/usr/bin/env python3
+"""Render bounded, offline Instagram post previews from private local inputs."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import base64
+import html
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+MAX_METADATA_BYTES = 256 * 1024
+MAX_MEDIA_BYTES = 2_097_152_000
+MAX_AVATAR_BYTES = 5 * 1024 * 1024
+MAX_FRAME_BYTES = 8 * 1024 * 1024
+MAX_CARD_BYTES = 24 * 1024 * 1024
+MAX_CAPTION_BYTES = 32 * 1024
+MAX_FIELD_BYTES = 4 * 1024
+MAX_FILES = 100
+CSS_WIDTH = 720
+FFMPEG_TIMEOUT_SECONDS = 12
+SIPS_TIMEOUT_SECONDS = 12
+PAGE_TIMEOUT_MS = 30_000
+SIPS_PATH = Path("/usr/bin/sips")
+MEDIA_EXTENSIONS = frozenset(
+    {"avif", "gif", "jpeg", "jpg", "mkv", "mov", "mp4", "png", "webm", "webp"}
+)
+PHOTO_EXTENSIONS = frozenset({"avif", "gif", "jpeg", "jpg", "png", "webp"})
+VIDEO_EXTENSIONS = frozenset({"mkv", "mov", "mp4", "webm"})
+_ITEM_NAME = re.compile(r"item-[0-9]{3,3}\.(?:heic|jpg)\Z")
+
+
+class PreviewError(ValueError):
+    """A fixed, non-sensitive preview validation error."""
+
+
+@dataclass(frozen=True)
+class PostMetadata:
+    username: str | None
+    fullname: str | None
+    caption: str
+    published_at: str | None
+    location: str | None
+    post_url: str | None
+
+    @classmethod
+    def from_mapping(cls, value: dict[str, Any]) -> PostMetadata:
+        caption = _text(value.get("description"), MAX_CAPTION_BYTES) or ""
+        return cls(
+            username=_text(value.get("username"), MAX_FIELD_BYTES),
+            fullname=_text(value.get("fullname"), MAX_FIELD_BYTES),
+            caption=caption,
+            published_at=_text(value.get("post_date") or value.get("date"), MAX_FIELD_BYTES),
+            location=_text(value.get("location_name"), MAX_FIELD_BYTES),
+            post_url=_instagram_post_url(value.get("post_url")),
+        )
+
+
+@dataclass(frozen=True)
+class PreviewCard:
+    stem: str
+    html: str
+
+
+@dataclass(frozen=True)
+class RenderedCard:
+    filename: str
+    data: bytes
+
+
+def _text(value: object, limit: int) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        return None
+    encoded = value.encode("utf-8", errors="strict")
+    if len(encoded) > limit:
+        raise PreviewError("metadata text exceeds its size limit")
+    # Keep caption line breaks and tabs while removing terminal and markup controls.
+    cleaned = "".join(
+        character for character in value if character in "\n\r\t" or ord(character) >= 0x20
+    ).strip()
+    return cleaned or None
+
+
+def _instagram_post_url(value: object) -> str | None:
+    text = _text(value, MAX_FIELD_BYTES)
+    if text is None:
+        return None
+    if not text.startswith("https://www.instagram.com/"):
+        return None
+    if any(character in text for character in "\r\n\0"):
+        return None
+    return text
+
+
+def _valid_basename(value: object) -> str:
+    if not isinstance(value, str) or not value or value.startswith("."):
+        raise PreviewError("invalid media filename")
+    if "/" in value or "\\" in value or any(ord(char) < 0x20 for char in value):
+        raise PreviewError("invalid media filename")
+    if len(value.encode("utf-8")) > 255:
+        raise PreviewError("invalid media filename")
+    if Path(value).suffix.lower().lstrip(".") not in MEDIA_EXTENSIONS:
+        raise PreviewError("unsupported media filename")
+    return value
+
+
+def _open_private_directory(path: Path) -> int:
+    if not path.is_absolute() or ".." in path.parts:
+        raise PreviewError("invalid private directory")
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
+    flags |= getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(path, flags)
+    except OSError:
+        raise PreviewError("private directory is unavailable") from None
+    info = os.fstat(descriptor)
+    if (
+        not stat.S_ISDIR(info.st_mode)
+        or info.st_uid != os.getuid()
+        or stat.S_IMODE(info.st_mode) != 0o700
+    ):
+        os.close(descriptor)
+        raise PreviewError("private directory permissions are invalid")
+    return descriptor
+
+
+def _open_owned_file_at(directory_fd: int, name: str, maximum: int) -> tuple[int, os.stat_result]:
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    try:
+        descriptor = os.open(name, flags, dir_fd=directory_fd)
+    except OSError:
+        raise PreviewError("local input is unavailable") from None
+    info = os.fstat(descriptor)
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or info.st_uid != os.getuid()
+        or info.st_nlink != 1
+        or info.st_size < 1
+        or info.st_size > maximum
+    ):
+        os.close(descriptor)
+        raise PreviewError("local input failed validation")
+    return descriptor, info
+
+
+def _read_sidecar(directory_fd: int, media_name: str) -> dict[str, Any] | None:
+    sidecar_name = f"{media_name}.json"
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    try:
+        descriptor = os.open(sidecar_name, flags, dir_fd=directory_fd)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise PreviewError("local metadata is unavailable") from None
+    try:
+        info = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.getuid()
+            or info.st_nlink != 1
+            or info.st_size < 1
+            or info.st_size > MAX_METADATA_BYTES
+        ):
+            raise PreviewError("local metadata failed validation")
+        chunks = bytearray()
+        while len(chunks) <= MAX_METADATA_BYTES:
+            part = os.read(descriptor, min(16 * 1024, MAX_METADATA_BYTES + 1 - len(chunks)))
+            if not part:
+                break
+            chunks.extend(part)
+        if len(chunks) > MAX_METADATA_BYTES or len(chunks) != info.st_size:
+            raise PreviewError("local metadata exceeds its size limit")
+        after = os.fstat(descriptor)
+        if (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns) != (
+            after.st_dev,
+            after.st_ino,
+            after.st_size,
+            after.st_mtime_ns,
+        ):
+            raise PreviewError("local metadata changed while reading")
+        try:
+            result = json.loads(chunks)
+        except (ValueError, RecursionError):
+            raise PreviewError("local metadata is invalid") from None
+        if not isinstance(result, dict):
+            raise PreviewError("local metadata is invalid")
+        return result
+    finally:
+        os.close(descriptor)
+
+
+def _caption_for_item(metadata: dict[str, Any], post_caption: str) -> str | None:
+    # gallery-dl 1.32.21 exposes the post caption as `description` on every child.
+    # Only explicitly item-scoped fields are eligible; `description` and
+    # `multi_captions` are deliberately not treated as per-image captions.
+    for key in ("item_caption", "media_caption"):
+        candidate = _text(metadata.get(key), MAX_CAPTION_BYTES)
+        if candidate and candidate != post_caption:
+            return candidate
+    return None
+
+
+def _data_uri(png: bytes | None) -> str | None:
+    if png is None:
+        return None
+    if not png.startswith(b"\x89PNG\r\n\x1a\n") or len(png) > MAX_FRAME_BYTES:
+        return None
+    encoded = base64.b64encode(png).decode("ascii")
+    return f"data:image/png;base64,{encoded}"
+
+
+def _escape(value: str | None, fallback: str = "") -> str:
+    return html.escape(value or fallback, quote=True)
+
+
+def _identity_html(metadata: PostMetadata, avatar_uri: str | None) -> str:
+    if avatar_uri:
+        avatar = f'<img class="avatar" src="{html.escape(avatar_uri, quote=True)}" alt="">'
+    else:
+        avatar = '<div class="avatar avatar-empty" aria-hidden="true"></div>'
+    name = _escape(metadata.fullname or metadata.username, "Instagram creator")
+    handle = _escape(f"@{metadata.username}" if metadata.username else None, "Creator")
+    return (
+        '<header class="identity">'
+        f'{avatar}<div><div class="name">{name}</div>'
+        f'<div class="handle">{handle}</div></div></header>'
+    )
+
+
+def _card_html(
+    metadata: PostMetadata,
+    hero_uri: str | None,
+    avatar_uri: str | None,
+    *,
+    item_caption: str | None = None,
+    ordinal: int | None = None,
+    media_summary: str | None = None,
+) -> str:
+    if ordinal is None:
+        title = "POST RECORD"
+        caption_label = "Original post caption"
+    else:
+        title = f"IMAGE {ordinal:03} · CAPTION RECORD"
+        caption_label = "Image caption"
+    metadata_rows = []
+    if metadata.published_at:
+        metadata_rows.append(
+            '<div class="datum"><span class="label">Published</span>'
+            f'<span class="value">{_escape(metadata.published_at)}</span></div>'
+        )
+    if metadata.location:
+        metadata_rows.append(
+            '<div class="datum"><span class="label">Location</span>'
+            f'<span class="value">{_escape(metadata.location)}</span></div>'
+        )
+    metadata_html = (
+        f'<section class="metadata">{"".join(metadata_rows)}</section>' if metadata_rows else ""
+    )
+    facts_html = f'<div class="facts">{_escape(media_summary)}</div>' if media_summary else ""
+    hero = (
+        f'<img class="hero" src="{html.escape(hero_uri, quote=True)}" alt="">'
+        if hero_uri
+        else '<div class="hero unavailable">Local media preview unavailable</div>'
+    )
+    caption = metadata.caption if ordinal is None else (item_caption or "")
+    caption_html = _escape(caption, "No caption was provided in the source metadata.")
+    source = _escape(metadata.post_url, "Instagram post")
+    return f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width={CSS_WIDTH}">
+<style>
+*{{box-sizing:border-box}} body{{margin:0;width:{CSS_WIDTH}px;background:#e9e4da;color:#202b30;
+font-family:-apple-system,BlinkMacSystemFont,"Avenir Next","Helvetica Neue",Arial,sans-serif}}
+.sheet{{width:{CSS_WIDTH}px;padding:28px;background:#f7f5ef;border:1px solid #d5cec1}}
+.eyebrow{{font-size:12px;letter-spacing:2.2px;text-transform:uppercase;color:#687b76;
+font-weight:700;padding-bottom:18px;border-bottom:1px solid #d9d4ca}}
+.identity{{display:flex;align-items:center;gap:14px;padding:22px 0 18px}}
+.avatar{{width:58px;height:58px;flex:0 0 58px;border-radius:50%;object-fit:cover;
+background:#d8dfd6}}
+.avatar-empty{{border:1px solid #c2c9bf}}
+.name{{font-size:21px;line-height:1.2;font-weight:700}}
+.handle{{margin-top:4px;color:#687b76;font-size:15px}}
+.metadata{{display:flex;gap:20px;padding:14px 0 18px;border-top:1px solid #e2ddd3}}
+.datum{{min-width:0;flex:1}}
+.label{{display:block;color:#71817b;font-size:10px;letter-spacing:1.5px;
+text-transform:uppercase;font-weight:700;margin-bottom:5px}}
+.value{{font-size:14px;line-height:1.35;overflow-wrap:anywhere}}
+.facts{{padding:0 0 16px;color:#52635d;font-size:13px;font-weight:650;letter-spacing:.2px}}
+.hero-wrap{{width:100%;min-height:120px;max-height:640px;background:#d8d4ca;display:flex;
+align-items:center;justify-content:center;overflow:hidden}}
+.hero{{display:block;max-width:100%;max-height:640px;
+width:auto;height:auto;object-fit:contain}}
+.unavailable{{width:100%;padding:50px 20px;text-align:center;color:#58645e}}
+.caption-block{{padding:22px 2px 18px}} .caption-label{{font-size:11px;letter-spacing:1.7px;
+text-transform:uppercase;color:#71817b;font-weight:700;margin-bottom:12px}}
+.caption{{font-size:16px;line-height:1.58;white-space:pre-wrap;overflow-wrap:anywhere}}
+.source{{margin-top:12px;padding-top:14px;border-top:1px solid #e2ddd3;color:#75817d;
+font-size:11px;line-height:1.4;overflow-wrap:anywhere}}
+</style></head><body><main class="sheet">
+<div class="eyebrow">{_escape(title)}</div>
+{_identity_html(metadata, avatar_uri)}
+{metadata_html}
+{facts_html}
+<div class="hero-wrap">{hero}</div>
+<section class="caption-block"><div class="caption-label">{_escape(caption_label)}</div>
+<div class="caption">{caption_html}</div></section>
+<footer class="source">Source record · {source}</footer>
+</main></body></html>"""
+
+
+def _frame_from_descriptor(
+    ffmpeg: Path,
+    descriptor: int,
+    size: int,
+    destination: Path,
+) -> bytes | None:
+    if size < 1 or size > MAX_MEDIA_BYTES:
+        return None
+    input_path = f"/dev/fd/{descriptor}"
+    command = [
+        str(ffmpeg),
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-nostdin",
+        "-protocol_whitelist",
+        "file,pipe",
+        "-max_alloc",
+        str(128 * 1024 * 1024),
+        "-max_pixels",
+        "40000000",
+        "-ss",
+        "0",
+        "-t",
+        "1",
+        "-i",
+        input_path,
+        "-map",
+        "0:v:0",
+        "-frames:v",
+        "1",
+        "-an",
+        "-sn",
+        "-dn",
+        "-vf",
+        "scale=1280:1280:force_original_aspect_ratio=decrease",
+        "-threads",
+        "1",
+        "-filter_threads",
+        "1",
+        "-c:v",
+        "png",
+        "-compression_level",
+        "6",
+        "-fs",
+        str(MAX_FRAME_BYTES),
+        "-f",
+        "image2",
+        str(destination),
+    ]
+    try:
+        result = subprocess.run(
+            command,
+            pass_fds=(descriptor,),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=FFMPEG_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode != 0:
+        return None
+    try:
+        info = destination.stat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_FRAME_BYTES:
+            return None
+        os.chmod(destination, 0o600)
+        data = destination.read_bytes()
+    except OSError:
+        return None
+    return data if data.startswith(b"\x89PNG\r\n\x1a\n") else None
+
+
+def _media_frame(
+    ffmpeg: Path,
+    input_fd: int,
+    filename: str,
+    temporary_dir: Path,
+    ordinal: int,
+) -> bytes | None:
+    name = _valid_basename(filename)
+    descriptor, info = _open_owned_file_at(input_fd, name, MAX_MEDIA_BYTES)
+    destination = temporary_dir / f"frame-{ordinal:03}.png"
+    try:
+        return _frame_from_descriptor(ffmpeg, descriptor, info.st_size, destination)
+    finally:
+        os.close(descriptor)
+
+
+def _avatar_frame(ffmpeg: Path, avatar: Path | None, temporary_dir: Path) -> bytes | None:
+    if avatar is None:
+        return None
+    if not avatar.is_absolute() or ".." in avatar.parts:
+        return None
+    extension = avatar.suffix.lower().lstrip(".")
+    if extension not in {"avif", "gif", "jpeg", "jpg", "png", "webp"}:
+        return None
+    try:
+        parent_fd = _open_private_directory(avatar.parent)
+    except PreviewError:
+        return None
+    try:
+        descriptor, info = _open_owned_file_at(parent_fd, avatar.name, MAX_AVATAR_BYTES)
+        try:
+            return _frame_from_descriptor(
+                ffmpeg, descriptor, info.st_size, temporary_dir / "avatar.png"
+            )
+        finally:
+            os.close(descriptor)
+    except PreviewError:
+        return None
+    finally:
+        os.close(parent_fd)
+
+
+def _is_heif(data: bytes) -> bool:
+    return (
+        len(data) >= 12
+        and data[4:8] == b"ftyp"
+        and data[8:12]
+        in {
+            b"heic",
+            b"heix",
+            b"hevc",
+            b"hevx",
+            b"mif1",
+        }
+    )
+
+
+def _convert_heic(png: bytes, sips: Path | None, temporary_dir: Path, stem: str) -> bytes | None:
+    if sips is None or not png.startswith(b"\x89PNG\r\n\x1a\n"):
+        return None
+    source = temporary_dir / f"{stem}.capture.png"
+    destination = temporary_dir / f"{stem}.capture.heic"
+    try:
+        source.write_bytes(png)
+        os.chmod(source, 0o600)
+        result = subprocess.run(
+            [
+                str(sips),
+                "-s",
+                "format",
+                "heic",
+                "-s",
+                "formatOptions",
+                "88",
+                str(source),
+                "--out",
+                str(destination),
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=SIPS_TIMEOUT_SECONDS,
+            check=False,
+        )
+        if result.returncode != 0:
+            return None
+        info = destination.stat()
+        if not stat.S_ISREG(info.st_mode) or not 1 <= info.st_size <= MAX_CARD_BYTES:
+            return None
+        os.chmod(destination, 0o600)
+        data = destination.read_bytes()
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return data if _is_heif(data) else None
+
+
+def _jpeg_name(stem: str) -> str:
+    return f"{stem}.jpg"
+
+
+def _output_name(stem: str, extension: str) -> str:
+    if stem == "post":
+        return f"post.{extension}"
+    if re.fullmatch(r"item-[0-9]{3,3}", stem) is None:
+        raise PreviewError("invalid preview label")
+    return f"{stem}.{extension}"
+
+
+async def _capture_cards(
+    cards: list[PreviewCard], chrome: Path, temporary_dir: Path, sips: Path | None
+) -> list[RenderedCard]:
+    try:
+        from playwright.async_api import async_playwright
+    except Exception:
+        raise PreviewError("preview renderer is unavailable") from None
+
+    async with async_playwright() as playwright:
+        try:
+            browser = await playwright.chromium.launch(
+                executable_path=str(chrome),
+                headless=True,
+                args=["--mute-audio", "--disable-background-networking", "--disable-gpu"],
+            )
+        except Exception:
+            raise PreviewError("preview browser is unavailable") from None
+        try:
+            cdp = await browser.new_browser_cdp_session()
+            arguments = (await cdp.send("Browser.getBrowserCommandLine"))["arguments"]
+            if "--mute-audio" not in arguments:
+                raise PreviewError("browser audio mute could not be verified")
+            context = await browser.new_context(
+                viewport={"width": CSS_WIDTH, "height": 1200},
+                device_scale_factor=2,
+                java_script_enabled=False,
+                offline=True,
+                service_workers="block",
+            )
+
+            async def deny_external(route: Any) -> None:
+                try:
+                    if route.request.url.startswith("data:"):
+                        await route.continue_()
+                    else:
+                        await route.abort()
+                except Exception:
+                    return
+
+            await context.route(re.compile(r"^(?!data:)"), deny_external)
+            page = await context.new_page()
+            rendered: list[RenderedCard] = []
+            for card in cards:
+                try:
+                    await page.set_content(card.html, wait_until="load", timeout=PAGE_TIMEOUT_MS)
+                    await page.wait_for_function(
+                        "Array.from(document.images)"
+                        ".every(image => image.complete && image.naturalWidth > 0)",
+                        timeout=PAGE_TIMEOUT_MS,
+                    )
+                    card_element = page.locator(".sheet")
+                    png = await card_element.screenshot(type="png", animations="disabled")
+                    if not isinstance(png, bytes) or not png.startswith(b"\x89PNG\r\n\x1a\n"):
+                        raise PreviewError("browser returned an invalid preview image")
+                    heic = await asyncio.to_thread(
+                        _convert_heic, png, sips, temporary_dir, card.stem
+                    )
+                    if heic is not None:
+                        rendered.append(RenderedCard(_output_name(card.stem, "heic"), heic))
+                        continue
+                    jpeg = await card_element.screenshot(
+                        type="jpeg", quality=94, animations="disabled"
+                    )
+                    if not isinstance(jpeg, bytes) or not jpeg.startswith(b"\xff\xd8"):
+                        raise PreviewError("browser returned an invalid preview image")
+                    if len(jpeg) > MAX_CARD_BYTES:
+                        raise PreviewError("preview image exceeds its size limit")
+                    rendered.append(RenderedCard(_jpeg_name(card.stem), jpeg))
+                except PreviewError:
+                    raise
+                except Exception:
+                    raise PreviewError("preview rendering failed") from None
+            await context.close()
+            return rendered
+        finally:
+            await browser.close()
+
+
+def _validate_output_contents(
+    directory_fd: int, allowed_private_directory: str | None = None
+) -> list[str]:
+    names = os.listdir(directory_fd)
+    for name in names:
+        if name == allowed_private_directory:
+            info = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+            if (
+                not stat.S_ISDIR(info.st_mode)
+                or info.st_uid != os.getuid()
+                or stat.S_IMODE(info.st_mode) != 0o700
+            ):
+                raise PreviewError("preview work directory failed validation")
+            continue
+        if name not in {"post.heic", "post.jpg"} and _ITEM_NAME.fullmatch(name) is None:
+            raise PreviewError("preview output directory contains an unexpected entry")
+        info = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.getuid()
+            or info.st_nlink != 1
+            or stat.S_IMODE(info.st_mode) != 0o600
+        ):
+            raise PreviewError("existing preview output failed validation")
+    return names
+
+
+def _publish_outputs(directory_fd: int, temporary_dir: Path, rendered: list[RenderedCard]) -> None:
+    existing = _validate_output_contents(directory_fd, temporary_dir.name)
+    staging_fd = _open_private_directory(temporary_dir)
+    try:
+        if os.fstat(staging_fd).st_dev != os.fstat(directory_fd).st_dev:
+            raise PreviewError("preview work directory is on another volume")
+        new_names = {card.filename for card in rendered}
+        for index, card in enumerate(rendered):
+            if (
+                not card.filename.endswith((".heic", ".jpg"))
+                or len(card.data) > MAX_CARD_BYTES
+                or not card.data
+            ):
+                raise PreviewError("rendered preview failed validation")
+            if card.filename.endswith(".heic") and not _is_heif(card.data):
+                raise PreviewError("rendered preview failed validation")
+            if card.filename.endswith(".jpg") and not card.data.startswith(b"\xff\xd8"):
+                raise PreviewError("rendered preview failed validation")
+            temporary_name = f"publish-{index:03}.tmp"
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+            descriptor = os.open(temporary_name, flags, 0o600, dir_fd=staging_fd)
+            try:
+                view = memoryview(card.data)
+                while view:
+                    view = view[os.write(descriptor, view) :]
+                os.fchmod(descriptor, 0o600)
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+            os.replace(
+                temporary_name, card.filename, src_dir_fd=staging_fd, dst_dir_fd=directory_fd
+            )
+        for name in existing:
+            if name != temporary_dir.name and name not in new_names:
+                os.unlink(name, dir_fd=directory_fd)
+        os.fsync(directory_fd)
+    finally:
+        os.close(staging_fd)
+
+
+def _sips_executable() -> Path | None:
+    if sys.platform != "darwin" or not SIPS_PATH.is_file() or not os.access(SIPS_PATH, os.X_OK):
+        return None
+    return SIPS_PATH
+
+
+def _resolve_executable(path: Path, *, allow_path_lookup: bool) -> Path:
+    candidate = path
+    if not candidate.is_absolute():
+        if (
+            not allow_path_lookup
+            or candidate.name != str(candidate)
+            or str(candidate) in {"", ".", ".."}
+        ):
+            raise PreviewError("renderer paths must be absolute")
+        found = shutil.which(str(candidate))
+        if found is None:
+            raise PreviewError("preview decoder is unavailable")
+        candidate = Path(found)
+    try:
+        resolved = candidate.resolve(strict=True)
+        info = resolved.stat()
+    except OSError:
+        raise PreviewError("preview executable is unavailable") from None
+    if not stat.S_ISREG(info.st_mode) or not os.access(resolved, os.X_OK):
+        raise PreviewError("preview executable is unavailable")
+    return resolved
+
+
+def _media_summary(files: list[str]) -> str:
+    photos = 0
+    videos = 0
+    for filename in files:
+        extension = Path(filename).suffix.lower().lstrip(".")
+        photos += int(extension in PHOTO_EXTENSIONS)
+        videos += int(extension in VIDEO_EXTENSIONS)
+    total = photos + videos
+    item_label = "item" if total == 1 else "items"
+    photo_label = "photo" if photos == 1 else "photos"
+    video_label = "video" if videos == 1 else "videos"
+    return f"{total} {item_label} · {photos} {photo_label} · {videos} {video_label}"
+
+
+def render_previews(
+    input_dir: Path,
+    output_dir: Path,
+    files: list[str],
+    chrome: Path,
+    ffmpeg: Path,
+    *,
+    avatar: Path | None = None,
+    sips: Path | None = None,
+) -> list[str]:
+    if not 1 <= len(files) <= MAX_FILES:
+        raise PreviewError("invalid preview file count")
+    safe_files = [_valid_basename(name) for name in files]
+    if len(set(safe_files)) != len(safe_files):
+        raise PreviewError("duplicate preview filename")
+    chrome = _resolve_executable(chrome, allow_path_lookup=False)
+    ffmpeg = _resolve_executable(ffmpeg, allow_path_lookup=True)
+
+    input_fd = _open_private_directory(input_dir)
+    output_fd: int | None = None
+    temporary: tempfile.TemporaryDirectory[str] | None = None
+    try:
+        output_fd = _open_private_directory(output_dir)
+        _validate_output_contents(output_fd)
+        temporary = tempfile.TemporaryDirectory(prefix="instagram-preview-", dir=output_dir)
+        temporary_dir = Path(temporary.name)
+        metadata_rows = [_read_sidecar(input_fd, name) for name in safe_files]
+        source_metadata = next((row for row in metadata_rows if row is not None), None)
+        if source_metadata is None:
+            raise PreviewError("Instagram post metadata is unavailable")
+        metadata = PostMetadata.from_mapping(source_metadata)
+        media_summary = _media_summary(safe_files)
+
+        hero_frame = _media_frame(ffmpeg, input_fd, safe_files[0], temporary_dir, 0)
+        avatar_frame = _avatar_frame(ffmpeg, avatar, temporary_dir)
+        hero_uri = _data_uri(hero_frame)
+        avatar_uri = _data_uri(avatar_frame)
+        cards = [
+            PreviewCard(
+                "post",
+                _card_html(metadata, hero_uri, avatar_uri, media_summary=media_summary),
+            )
+        ]
+        for ordinal, row in enumerate(metadata_rows, 1):
+            if row is None:
+                continue
+            item_caption = _caption_for_item(row, metadata.caption)
+            if item_caption is None:
+                continue
+            frame = (
+                hero_frame
+                if ordinal == 1
+                else _media_frame(ffmpeg, input_fd, safe_files[ordinal - 1], temporary_dir, ordinal)
+            )
+            cards.append(
+                PreviewCard(
+                    f"item-{ordinal:03}",
+                    _card_html(
+                        metadata,
+                        _data_uri(frame),
+                        avatar_uri,
+                        item_caption=item_caption,
+                        ordinal=ordinal,
+                        media_summary=media_summary,
+                    ),
+                )
+            )
+        rendered = asyncio.run(
+            _capture_cards(
+                cards, chrome, temporary_dir, sips if sips is not None else _sips_executable()
+            )
+        )
+        _publish_outputs(output_fd, temporary_dir, rendered)
+        return [card.filename for card in rendered]
+    finally:
+        if temporary is not None:
+            temporary.cleanup()
+        os.close(input_fd)
+        if output_fd is not None:
+            os.close(output_fd)
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--chrome", type=Path, required=True)
+    parser.add_argument("--ffmpeg", type=Path, required=True)
+    parser.add_argument("--input-dir", type=Path, required=True)
+    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--files", nargs="+", required=True)
+    parser.add_argument("--avatar", type=Path)
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    try:
+        args = parse_args(argv)
+        render_previews(
+            args.input_dir,
+            args.output_dir,
+            args.files,
+            args.chrome,
+            args.ffmpeg,
+            avatar=args.avatar,
+        )
+        return 0
+    except PreviewError:
+        sys.stderr.write("Instagram preview generation failed\n")
+        return 1
+    except Exception:
+        # Do not surface metadata, local paths, provider URLs, or media errors.
+        sys.stderr.write("Instagram preview generation failed\n")
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

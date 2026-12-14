@@ -627,6 +627,7 @@ def restore(
     filename: str,
     simulate: bool = False,
     requested_profile_path: str | None = None,
+    write_metadata: bool = False,
 ) -> int:
     """Run gallery-dl against the newest verified private backup copy."""
     try:
@@ -692,6 +693,8 @@ def restore(
             f"--cookies-from-browser=chrome/instagram.com:{profile}",
             f"--cache-file={cache_path}",
         ]
+        if write_metadata:
+            gallery_argv.append("--write-metadata")
         if simulate:
             gallery_argv.append("--simulate")
         gallery_argv.extend(("--", url))
@@ -720,6 +723,7 @@ def _build_parser() -> argparse.ArgumentParser:
     restore_parser.add_argument("--filename", required=True)
     restore_parser.add_argument("--simulate", action="store_true")
     restore_parser.add_argument("--profile-path")
+    restore_parser.add_argument("--write-metadata", action="store_true")
     return parser
 
 
@@ -759,6 +763,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.filename,
         args.simulate,
         args.profile_path,
+        args.write_metadata,
     )
 
 

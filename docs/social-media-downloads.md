@@ -37,4 +37,8 @@ ig_python="$HOME/.local/share/uv/tools/gallery-dl/bin/python"
 
 ## 存储和重试
 
-每个任务将完整原始文件发布到所选下载位置下的 .telegram-video-downloader-social/TASK_ID。上传失败时，可从 /queue 重试，同一 Bot 上的任务会复用已验证的文件和逐文件发送回执。超过上传上限的文件会留在 Mac，其余文件会继续发送。未完成的任务保留在原媒体库。下载失败或中断时，片段留在本媒体库根目录的 .telegram-video-downloader-social-staging 中。File Manager 的 Video staging 清理目前只处理它能识别的常规视频任务。
+每个任务将完整原始文件发布到所选下载位置下的 .telegram-video-downloader-social/TASK_ID。Instagram 帖子以附件组回复，每组最多 10 个，预览卡也计入这个上限。原媒体保留帖子顺序、格式和字节。新下载的帖子用可取得的用户名、发布时间、帖子短码及序号命名。上传失败时，可从 /queue 重试，同一 Bot 上的任务会复用已经验证的文件及已确认的发送回执。升级前已归档的任务继续沿用原来的逐文件回复流程。超过上传上限的文件会留在 Mac，其余文件会继续发送。未完成的任务保留在原媒体库。下载失败或中断时，片段留在本媒体库根目录的 .telegram-video-downloader-social-staging 中。File Manager 的 Video staging 清理目前只处理它能识别的常规视频任务。
+
+新下载的 Instagram 帖子还会尽量生成高清预览卡，展示原帖封面、头像、用户名、地点、发布时间和图片／视频数量，并展开完整帖文。缺失的字段会略去。提取器提供独立媒体配字时，对应图片后的预览卡也会保留该配字。预览优先生成 HEIC，编码不可用时使用高质量 JPEG，作为可保存的图像文件放在回复里，也保存在任务的 .instagram-previews 子目录中。
+
+卡片使用项目环境中已安装的 Playwright 离线渲染。首次配置可在项目目录运行 `uv sync --locked --no-dev`。

@@ -361,11 +361,82 @@ class InstagramSessionTests(unittest.TestCase):
 
         self.assertEqual(code, 0)
         self.assertTrue(runner_calls)
+        self.assertNotIn("--write-metadata", runner_calls[0][0])
         self.assertTrue(all(not profile.exists() for profile in observed_profiles))
         self.assertEqual(self._file_state(primary_db), primary_before)
         self.assertEqual(self._file_state(backup), backup_before)
         self.assertEqual(self._file_state(self.config_path), self.config_before)
         self.assertFalse(destination.exists())
+
+    def test_authenticated_post_restore_can_opt_into_metadata(self) -> None:
+        self._set_cookies(self.primary_profile, [self._live_cookie()])
+        self.assertEqual(self._backup("primary"), 0)
+        runner_calls: list[tuple[list[str], Path]] = []
+
+        def mock_gallery_dl(argv: list[str], profile: Path) -> int:
+            runner_calls.append((argv, Path(profile)))
+            return 0
+
+        with mock.patch.object(
+            instagram_session,
+            "decoded_cookies",
+            side_effect=self._successful_decode,
+        ), mock.patch.object(
+            instagram_session,
+            "run_gallery_dl",
+            side_effect=mock_gallery_dl,
+        ):
+            code = self._run_cli(
+                [
+                    "restore",
+                    "primary",
+                    "https://www.instagram.com/p/SYNTHETIC/",
+                    "--directory",
+                    str(self.root / "downloads"),
+                    "--range",
+                    "1-65",
+                    "--filename",
+                    "{num:0>3}.{extension}",
+                    "--profile-path",
+                    str(self.primary_profile.resolve()),
+                    "--write-metadata",
+                ]
+            )
+
+        self.assertEqual(code, 0)
+        self.assertEqual(len(runner_calls), 1)
+        self.assertIn("--write-metadata", runner_calls[0][0])
+        self.assertFalse(runner_calls[0][1].exists())
+
+    def test_authenticated_non_post_restore_does_not_enable_metadata(self) -> None:
+        self._set_cookies(self.primary_profile, [self._live_cookie()])
+        self.assertEqual(self._backup("primary"), 0)
+        runner = mock.Mock(return_value=0)
+        with mock.patch.object(
+            instagram_session,
+            "decoded_cookies",
+            side_effect=self._successful_decode,
+        ), mock.patch.object(instagram_session, "run_gallery_dl", runner):
+            self.assertEqual(
+                self._run_cli(
+                    [
+                        "restore",
+                        "primary",
+                        "https://www.instagram.com/reel/SYNTHETIC/",
+                        "--directory",
+                        str(self.root / "downloads"),
+                        "--range",
+                        "1-65",
+                        "--filename",
+                        "{num:0>3}.{extension}",
+                        "--profile-path",
+                        str(self.primary_profile.resolve()),
+                    ]
+                ),
+                0,
+            )
+        runner.assert_called_once()
+        self.assertNotIn("--write-metadata", runner.call_args.args[0])
 
     def test_restore_accepts_story_collection_shared_link_and_avatar_routes(self) -> None:
         self._set_cookies(self.primary_profile, [self._live_cookie()])
