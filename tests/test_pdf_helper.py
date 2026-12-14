@@ -519,6 +519,24 @@ class PdfHelperTests(unittest.TestCase):
                 tmp_path / "20260516-123000-Title-2.pdf",
             )
 
+    def test_reserved_pdf_path_limits_multibyte_names_including_the_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            output_dir = Path(directory)
+            first = reserve_unique_pdf_path(output_dir, "很长的标题" * 32, "https://example.com")
+            try:
+                second = reserve_unique_pdf_path(output_dir, "很长的标题" * 32, "https://example.com")
+                try:
+                    self.assertTrue(second.lock_path.exists())
+                    self.assertNotEqual(first.path, second.path)
+                    self.assertLessEqual(
+                        len(os.fsencode(second.lock_path.name)),
+                        os.pathconf(output_dir, "PC_NAME_MAX"),
+                    )
+                finally:
+                    second.release()
+            finally:
+                first.release()
+
     def test_reserved_pdf_path_skips_existing_lock(self) -> None:
         now = datetime(2026, 5, 16, 12, 30, 0)
         with tempfile.TemporaryDirectory() as tmp:

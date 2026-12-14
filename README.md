@@ -72,6 +72,7 @@ A partial batch can be resumed with the same preview rather than starting again.
 - 普通 HTTPS 微信公众号文章链接会保存为单个离线 HTML。图片内嵌，支持点击查看原尺寸和横向浏览文中的滚动卡片，页首保留微信公众号原文入口。
 - `/html URL` 用本机 Chrome 和固定版本的 SingleFile 保存单页快照，将可取得的图片、样式和字体放进一个 HTML 文件。网页脚本只在抓取时执行。保存后的文件可以滚动和缩放，依赖原站脚本的交互可能失效。
 - `/pdf URL` 调用 uv 管理的 Python Playwright helper，使用系统 Chrome 打印 PDF，也可以用于微信公众号文章。已入队的 PDF 任务恢复时仍保存为 PDF。在配置的所有者私聊中，新提交的文档任务保存并校验完成后，Bot 会用 HTML 或 PDF 文件回复提交链接的那条消息。Telegram 未确认附件送达时，完成消息会说明情况，文件仍保存在本机。
+- 启用本地知乎++ 桥接后，所有者私聊中的知乎文章和回答可从已登录的本机客户端取得正文和配图，并离线排版成 PDF。已有正文导出也可以用同一工具生成 PDF。 [知乎 PDF 配置与使用](docs/zhihu-structured-pdf.md)
 - 全局并发由配置控制，超出的任务会排队。
 - 外部命令会流式采集 stdout/stderr，并监控输出目录文件大小；长时间无输出且无文件增长会自动失败，避免任务一直停在 `Started`。
 - 任务开始后会发送一条状态消息，后续下载/混流进度会尽量通过 Telegram edit message 在同一条消息中刷新；视频 plan/metadata 解析完成后，同一条消息会持续显示已选媒体的预估大小、分辨率、帧率、视频/音频编码和全集条目数。上游未提供大小时会明确显示 `unknown`，混合已知与未知流时显示 `at least`，不会用码率伪造精确文件大小。
