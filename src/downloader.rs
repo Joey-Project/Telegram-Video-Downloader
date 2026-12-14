@@ -45561,7 +45561,7 @@ mv video.original video.m4s || exit 46
     fn local_zhihu_provider_requires_owner_gate_embedded_helper_config_and_supported_url() {
         let mut config = test_config();
         config.pdf.zhihu_local = Some(crate::config::ZhihuLocalConfig {
-            port: 18765,
+            socket_path: PathBuf::from("/private/zhihu-local.sock"),
             token_file: PathBuf::from("/private/token"),
         });
         let article = "https://zhuanlan.zhihu.com/p/123?tracking=1";
@@ -45578,7 +45578,7 @@ mv video.original video.m4s || exit 46
         config.pdf.zhihu_local = None;
         assert!(!uses_zhihu_local_pdf(&config, article, true));
         config.pdf.zhihu_local = Some(crate::config::ZhihuLocalConfig {
-            port: 18765,
+            socket_path: PathBuf::from("/private/zhihu-local.sock"),
             token_file: PathBuf::from("/private/token"),
         });
         config.tools.pdf_helper = PathBuf::from("custom/pdf_helper.py");

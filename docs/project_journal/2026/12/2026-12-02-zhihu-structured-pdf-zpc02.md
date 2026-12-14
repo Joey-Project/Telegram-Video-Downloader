@@ -17,7 +17,8 @@ superseded_by: ""
 - A local PDF tool reads a versioned answer or article export, or Markdown
   exported by Zhihu++.
 - Configured owner-only Telegram PDF jobs resolve individual Zhihu articles and
-  answers through a separately licensed Zhihu++ macOS app on loopback. The app
+  answers through a separately licensed Zhihu++ macOS app on a Unix socket.
+  The Bot verifies the connected peer's user ID before sending credentials. The app
   supplies content, metadata, and raster image bytes in a single response.
   The Downloader renders the response offline and identifies unavailable images.
 - The production Bot builds this integration from the tracked source. The

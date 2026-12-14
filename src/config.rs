@@ -133,8 +133,8 @@ pub struct PdfConfig {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ZhihuLocalConfig {
-    #[serde(default = "default_zhihu_local_port")]
-    pub port: u16,
+    #[serde(default)]
+    pub socket_path: PathBuf,
     pub token_file: PathBuf,
 }
 
@@ -340,11 +340,11 @@ impl AppConfig {
         self.tools.gallery_dl = expand_home_path(&self.tools.gallery_dl);
         let project_dir = self.project_dir.clone();
         if let Some(zhihu_local) = &mut self.pdf.zhihu_local {
-            let token_file = expand_home_path(&zhihu_local.token_file);
-            zhihu_local.token_file = if token_file.is_absolute() {
-                token_file
+            zhihu_local.token_file = project_dir.join(expand_home_path(&zhihu_local.token_file));
+            zhihu_local.socket_path = if zhihu_local.socket_path.as_os_str().is_empty() {
+                zhihu_local.token_file.with_file_name("zhihu-local.sock")
             } else {
-                project_dir.join(token_file)
+                project_dir.join(expand_home_path(&zhihu_local.socket_path))
             };
         }
         self.tools.instagram_session_python = self
@@ -469,9 +469,9 @@ impl AppConfig {
             .pdf
             .zhihu_local
             .as_ref()
-            .is_some_and(|provider| provider.port == 0)
+            .is_some_and(|provider| provider.socket_path == provider.token_file)
         {
-            bail!("pdf.zhihu_local.port must be between 1 and 65535");
+            bail!("pdf.zhihu_local.socket_path must differ from the token file");
         }
         if self.music.enabled {
             if !(1..=512 * 1024 * 1024).contains(&self.music.max_file_bytes) {
@@ -1164,10 +1164,6 @@ fn default_auto_pdf_domains() -> Vec<String> {
     vec!["mp.weixin.qq.com".to_string(), "zhihu.com".to_string()]
 }
 
-fn default_zhihu_local_port() -> u16 {
-    18765
-}
-
 fn default_subtitle_languages() -> Vec<String> {
     ["zh-Hans", "zh-Hant", "zh", "zh-CN", "zh-TW", "en", "ja"]
         .into_iter()
@@ -1401,6 +1397,7 @@ mod tests {
             allow_all_chats = true
 
             [pdf.zhihu_local]
+            port = 18765
             token_file = "secrets/zhihu-token"
             "#,
             PathBuf::from("/tmp/project"),
@@ -1408,7 +1405,10 @@ mod tests {
         .expect("local provider config should parse");
 
         let provider = config.pdf.zhihu_local.expect("provider should be enabled");
-        assert_eq!(provider.port, 18765);
+        assert_eq!(
+            provider.socket_path,
+            PathBuf::from("/tmp/project/secrets/zhihu-local.sock")
+        );
         assert_eq!(
             provider.token_file,
             PathBuf::from("/tmp/project/secrets/zhihu-token")
@@ -1416,7 +1416,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_invalid_zhihu_local_provider_port_and_missing_token_path() {
+    fn rejects_a_shared_zhihu_socket_and_token_path_or_missing_token_path() {
         let base = r#"
             [telegram]
             token = "token"
@@ -1428,12 +1428,16 @@ mod tests {
             .expect_err("enabled provider must name its token file");
         assert!(format!("{missing_token:#}").contains("token_file"));
 
-        let port_zero = AppConfig::from_toml_str(
-            &format!("{base}\nport = 0\ntoken_file = \"token\"\n"),
+        let shared_path = AppConfig::from_toml_str(
+            &format!("{base}\nsocket_path = \"token\"\ntoken_file = \"token\"\n"),
             PathBuf::from("/tmp/project"),
         )
-        .expect_err("port zero must be rejected");
-        assert!(port_zero.to_string().contains("pdf.zhihu_local.port"));
+        .expect_err("the socket and token must have separate paths");
+        assert!(
+            shared_path
+                .to_string()
+                .contains("pdf.zhihu_local.socket_path")
+        );
     }
 
     #[cfg(unix)]

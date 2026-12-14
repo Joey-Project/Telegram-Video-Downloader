@@ -4,17 +4,16 @@
 
 ## Bot 的可选本地桥接
 
-启用后，已配置的私聊 owner 发送知乎文章或回答链接时，Bot 会调用本机知乎++，从 `127.0.0.1` 读取完整正文、元数据和图片字节，并离线生成 PDF。这个入口同时适用于 `/pdf` 和配置了 `zhihu.com` 的自动保存。其他网站、知乎问题页和自定义 PDF helper 继续走现有捕获路径。知乎++ 返回登录、权限、限流或服务错误时，Bot 会显示对应错误。
+启用后，已配置的私聊 owner 发送知乎文章或回答链接时，Bot 会通过 Unix socket 调用本机知乎++，读取完整正文、元数据和图片字节，并离线生成 PDF。这个入口同时适用于 `/pdf` 和配置了 `zhihu.com` 的自动保存。其他网站、知乎问题页和自定义 PDF helper 继续走现有捕获路径。知乎++ 返回登录、权限、限流或服务错误时，Bot 会显示对应错误。
 
 在 `config.toml` 中显式添加：
 
 ```toml
 [pdf.zhihu_local]
-port = 18765
 token_file = "~/.config/telegram-video-downloader/zhihu-local-token"
 ```
 
-`token_file` 必须是当前用户拥有、权限恰为 `0600` 的普通文件，路径各级应使用实际目录和文件。内容为 64 个小写十六进制字符，可有一个末尾换行。设置后需要重启 Bot 才会生效。Bot 直接访问 `http://127.0.0.1:<port>/v1/resolve`，最大响应为 64 MiB，超时为 45 秒。知乎++ 返回的 `source_url` 必须与请求的文章或回答匹配。`author_url` 和 `question_url` 可选，渲染时只显示 HTTPS 知乎链接。无法嵌入的图片会以 `Image unavailable` 占位说明标出。
+`token_file` 必须是当前用户拥有、权限恰为 `0600` 的普通文件，路径各级应使用实际目录和文件。内容为 64 个小写十六进制字符，可有一个末尾换行。可用 `socket_path` 指定知乎++ 的监听路径，默认使用令牌文件同目录的 `zhihu-local.sock`。请先运行支持 Unix socket 的知乎++，再重启 Bot。Bot 在发送令牌前会在同一连接上核对服务端的 macOS 用户身份。最大响应为 64 MiB，超时为 45 秒。知乎++ 返回的 `source_url` 必须与请求的文章或回答匹配。`author_url` 和 `question_url` 可选，渲染时只显示 HTTPS 知乎链接。无法嵌入的图片会以 `Image unavailable` 占位说明标出。
 
 可在已配置本地应用和 token 文件的 Mac 上单独检查桥接与渲染，不需要 Telegram 消息：
 
