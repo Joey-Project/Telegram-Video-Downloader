@@ -19,6 +19,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use url::Url;
 
+mod preview_retry;
+pub(crate) use preview_retry::{refresh_instagram_preview, send_preview_diagnostics};
+
 pub(crate) const STAGING_DIR: &str = ".telegram-video-downloader-social-staging";
 const ARCHIVE_DIR: &str = ".telegram-video-downloader-social";
 const MANIFEST: &str = ".telegram-video-downloader-social-originals.json";
@@ -47,6 +50,8 @@ struct Originals {
     files: Vec<Original>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     previews: Vec<Preview>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    preview_diagnostics: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -771,6 +776,7 @@ async fn download_and_publish(
         url: url.to_owned(),
         files: Vec::new(),
         previews: Vec::new(),
+        preview_diagnostics: Vec::new(),
     };
     // Hashes bind the file bytes to the retry and to the subsequent MTProto upload.
     let mut originals = tokio::task::spawn_blocking(move || {
@@ -863,7 +869,7 @@ async fn download_and_publish(
     }
 
     if originals.version == INSTAGRAM_ALBUM_MANIFEST_VERSION {
-        let (mut previews, prefixes) = if let Some(plan) = story_plan {
+        let (mut previews, prefixes, diagnostics) = if let Some(plan) = story_plan {
             prepare_instagram_previews_with_plan(config, root, &staging, &originals, plan).await?
         } else {
             prepare_instagram_previews(config, root, &staging, &originals).await?
@@ -886,6 +892,7 @@ async fn download_and_publish(
             )?;
         }
         originals.previews = previews;
+        originals.preview_diagnostics = diagnostics;
     }
     // Keep the task's source link in the manifest so retry can load this archive
     // without resolving the share again, even if the redirect has expired.
@@ -991,6 +998,7 @@ async fn recover_ready_story(
         url: url.to_owned(),
         files,
         previews: Vec::new(),
+        preview_diagnostics: vec!["render_interrupted".into()],
     };
 
     for original in &originals.files {
@@ -1128,7 +1136,7 @@ async fn prepare_instagram_previews(
     root: &RootedFs,
     staging: &Path,
     originals: &Originals,
-) -> Result<(Vec<Preview>, Vec<String>)> {
+) -> Result<(Vec<Preview>, Vec<String>, Vec<String>)> {
     let plan = instagram_preview_plan(root, staging, originals)?;
     prepare_instagram_previews_with_plan(config, root, staging, originals, plan).await
 }
@@ -1179,7 +1187,7 @@ async fn prepare_instagram_previews_with_plan(
     staging: &Path,
     originals: &Originals,
     plan: InstagramPreviewPlan,
-) -> Result<(Vec<Preview>, Vec<String>)> {
+) -> Result<(Vec<Preview>, Vec<String>, Vec<String>)> {
     let story = is_instagram_story(&originals.url);
     let files = originals
         .files
@@ -1187,7 +1195,8 @@ async fn prepare_instagram_previews_with_plan(
         .map(|file| staging.join(&file.name))
         .collect::<Vec<_>>();
     let mut sidecars = Vec::new();
-    for original in &originals.files {
+    let mut metadata = Vec::new();
+    for (index, original) in originals.files.iter().enumerate() {
         let path = staging.join(format!("{}.json", original.name));
         let Some(file) = root.open_bound_file(&path)? else {
             continue;
@@ -1199,6 +1208,16 @@ async fn prepare_instagram_previews_with_plan(
         );
         let entry = root.bind_entry(&path, false)?;
         sidecars.push((entry, file.identity()));
+        if let Some(row) = file
+            .read_limited(MAX_INSTAGRAM_METADATA)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        {
+            metadata.push((
+                index + 1,
+                preview_retry::preview_metadata(&row, &originals.url),
+            ));
+        }
     }
     let InstagramPreviewPlan {
         prefixes,
@@ -1206,13 +1225,24 @@ async fn prepare_instagram_previews_with_plan(
         owner_avatar_url,
     } = plan;
     if sidecars.is_empty() && !story {
-        return Ok((Vec::new(), prefixes));
+        return Ok((Vec::new(), prefixes, vec!["metadata_unavailable".into()]));
     }
 
-    let avatar = if let Some(author) = author.as_deref() {
-        instagram_preview_avatar(config, author, owner_avatar_url.as_deref()).await
-    } else {
-        None
+    let mut diagnostics = Vec::new();
+    if preview_retry::save_preview_metadata(root, staging, metadata).is_err() {
+        tracing::warn!("Instagram preview metadata could not be retained for refresh");
+        diagnostics.push("metadata_save_failed".into());
+    }
+    let avatar = match author.as_deref() {
+        Some(author) => instagram_preview_avatar(config, author, owner_avatar_url.as_deref()).await,
+        None => Err("avatar_identity_unavailable"),
+    };
+    let avatar = match avatar {
+        Ok(avatar) => Some(avatar),
+        Err(issue) => {
+            diagnostics.push(issue.into());
+            None
+        }
     };
     let output = staging.join(PREVIEW_DIR);
     let output_identity = match root.entry_identity_if_parent_exists(&output)? {
@@ -1233,38 +1263,44 @@ async fn prepare_instagram_previews_with_plan(
         staging,
         &output,
         &files,
-        avatar.as_ref().map(|(_, path)| path.as_path()),
-        story,
-        author.as_deref(),
+        crate::social_media::InstagramPreviewOptions {
+            avatar: avatar.as_ref().map(|(_, path)| path.as_path()),
+            story,
+            story_username: author.as_deref(),
+            ..Default::default()
+        },
     )
     .await;
-    // gallery-dl's sidecars may contain temporary CDN URLs. Only the rendered cards
-    // and their hashes belong in the published archive.
+    // Raw gallery-dl sidecars can contain temporary CDN URLs. The separate
+    // refresh inputs retain only the fields displayed on the card.
     for (entry, identity) in sidecars {
         root.remove_bound_file_if_identity(&entry, identity)?;
     }
-    let result = match result {
-        Ok(()) => {
-            let worker_root = root.clone();
-            let worker_output = output.clone();
-            let original_count = originals.files.len();
-            tokio::task::spawn_blocking(move || {
-                collect_instagram_previews(&worker_root, &worker_output, original_count, story)
-            })
-            .await
-            .context("Instagram preview verification worker failed")?
-        }
-        Err(error) => Err(error),
+    diagnostics.extend(result.diagnostics.into_iter().map(str::to_owned));
+    let result = if result.success {
+        let worker_root = root.clone();
+        let worker_output = output.clone();
+        let original_count = originals.files.len();
+        tokio::task::spawn_blocking(move || {
+            collect_instagram_previews(&worker_root, &worker_output, original_count, story)
+        })
+        .await
+        .context("Instagram preview verification worker failed")?
+    } else {
+        Err(anyhow!("Instagram preview rendering failed"))
     };
     match result {
-        Ok(previews) => Ok((previews, prefixes)),
+        Ok(previews) => Ok((previews, prefixes, diagnostics)),
         Err(_) => {
             tracing::warn!(
                 "Instagram preview could not be generated; original files will still be delivered"
             );
             let output_entry = root.bind_entry(&output, false)?;
             root.remove_bound_tree_if_identity(&output_entry, output_identity)?;
-            Ok((Vec::new(), prefixes))
+            if !diagnostics.iter().any(|issue| issue == "render_failed") {
+                diagnostics.push("render_failed".into());
+            }
+            Ok((Vec::new(), prefixes, diagnostics))
         }
     }
 }
@@ -1508,20 +1544,21 @@ async fn instagram_preview_avatar(
     config: &AppConfig,
     username: &str,
     owner_avatar_url: Option<&str>,
-) -> Option<(tempfile::TempDir, PathBuf)> {
+) -> std::result::Result<(tempfile::TempDir, PathBuf), &'static str> {
     if let Some(url) = owner_avatar_url.and_then(trusted_instagram_avatar_url)
         && let Some(avatar) = download_instagram_avatar_from_cdn(url).await
         && instagram_avatar_can_decode(config, &avatar.1).await
     {
-        return Some(avatar);
+        return Ok(avatar);
     }
     if !valid_instagram_username(username) {
-        return None;
+        return Err("avatar_identity_unavailable");
     }
     let url = crate::social_media::canonicalize_url(&format!(
         "https://www.instagram.com/{username}/avatar/"
-    ))?;
-    let directory = private_instagram_avatar_directory().ok()?;
+    ))
+    .ok_or("avatar_identity_unavailable")?;
+    let directory = private_instagram_avatar_directory().map_err(|_| "avatar_lookup_failed")?;
     let result = tokio::time::timeout(INSTAGRAM_AVATAR_TIMEOUT, async {
         let files = crate::social_media::download(config, &url, directory.path())
             .await
@@ -1531,10 +1568,14 @@ async fn instagram_preview_avatar(
     })
     .await;
     match result {
-        Ok(Some(file)) => Some((directory, file)),
+        Ok(Some(file)) => Ok((directory, file)),
         Ok(None) | Err(_) => {
             tracing::warn!("Instagram preview avatar lookup did not finish successfully");
-            None
+            if result.is_err() {
+                Err("avatar_lookup_timeout")
+            } else {
+                Err("avatar_lookup_failed")
+            }
         }
     }
 }
@@ -2428,6 +2469,7 @@ mod tests {
                 })
                 .collect(),
             previews: Vec::new(),
+            preview_diagnostics: Vec::new(),
         };
         let photo = InstagramNamingMetadata::from_sidecar(
             &serde_json::json!({
@@ -2531,10 +2573,12 @@ printf 'synthetic card' > "$output/item-001.jpg"
             url: "https://www.instagram.com/s/aGlnaGxpZ2h0MTIz?story_media_id=456".into(),
             files: vec![verified_original(&root, &media, "001.jpg").unwrap()],
             previews: Vec::new(),
+            preview_diagnostics: Vec::new(),
         };
-        let (previews, prefixes) = prepare_instagram_previews(&config, &root, &staging, &originals)
-            .await
-            .unwrap();
+        let (previews, prefixes, _) =
+            prepare_instagram_previews(&config, &root, &staging, &originals)
+                .await
+                .unwrap();
         assert_eq!(prefixes, ["instagram_20261215-120203_story_456"]);
         assert_eq!(previews.len(), 1);
         assert_eq!(previews[0].item, Some(1));
@@ -2669,6 +2713,7 @@ printf 'synthetic card' > "$output/item-001.jpg"
                     item: Some(2),
                 },
             ],
+            preview_diagnostics: Vec::new(),
         };
         root.create_new_bound_file(
             &archive.join(MANIFEST),
@@ -2940,6 +2985,7 @@ printf 'synthetic card' > "$output/item-001.jpg"
                     })
                     .collect(),
                 previews: Vec::new(),
+                preview_diagnostics: Vec::new(),
             };
             let body = serde_json::to_vec(&originals).unwrap();
             root.create_new_bound_file(&archive.join(MANIFEST), &body, 0o600)

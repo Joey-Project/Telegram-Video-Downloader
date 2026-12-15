@@ -14,6 +14,7 @@ superseded_by: ""
 
 - Route supported Instagram and X links through the persistent queue. Only the configured private owner can submit a social reply task.
 - Accept Instagram post and Reel share links and resolve them on the Mac. Keep the submitted share link in the verified archive so attachment retries can proceed after the redirect expires.
+- Attach bounded preview diagnostics to degraded Instagram downloads. Let the private owner render fresh cards from verified archived originals through `/preview`. Keep only display metadata for future rendering.
 - Allow a dedicated, owner-private social archive directory in the downloads configuration. Stage social downloads inside that archive and retain their completed task records in the queue history.
 - Run gallery-dl for Instagram with the Mac's preferred browser profile and account-specific fallback. Run yt-dlp for X status videos. Preserve downloaded bytes and keep interrupted staging for recovery.
 - Atomically publish original files into the selected library and reply directly to the submitting Telegram message as the existing Bot over MTProto. Bind each task to its originating Bot ID, keep its originals outside ordinary file moves, record a receipt or size-limit disposition per attachment and reuse published files and stable MTProto random IDs on retry.

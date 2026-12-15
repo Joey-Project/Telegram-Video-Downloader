@@ -182,6 +182,7 @@ static PENDING_BILIBILI_SELECTION_JOBS: OnceLock<Mutex<HashMap<u64, PendingBilib
     OnceLock::new();
 static PENDING_COLLECTION_DETAILS: OnceLock<Mutex<HashMap<u64, PendingCollectionDetails>>> =
     OnceLock::new();
+static INSTAGRAM_PREVIEW_REFRESH_GATE: Semaphore = Semaphore::const_new(1);
 const CLOUD_STATE_UPLOAD_SOFT_LIMIT_BYTES: usize = 10 * 1024 * 1024;
 const MAX_BILIBILI_AUTH_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 const CLOUD_STATE_RETRY_BACKOFF_MAX: Duration = Duration::from_secs(5 * 60);
@@ -9159,6 +9160,19 @@ async fn handle_message(
         return Ok(());
     }
 
+    if let Some(command) = parse_preview_command(text) {
+        handle_preview_command(
+            &context,
+            chat_id,
+            submitter_user_id,
+            is_private_chat,
+            message_id,
+            command,
+        )
+        .await?;
+        return Ok(());
+    }
+
     if is_file_command(text) {
         handle_file_command(&telegram, &config, chat_id, is_private_chat).await?;
         return Ok(());
@@ -9304,6 +9318,10 @@ fn default_bot_commands() -> Vec<BotCommand> {
         BotCommand {
             command: "queue".to_string(),
             description: "View, resume, retry, or cancel saved tasks.".to_string(),
+        },
+        BotCommand {
+            command: "preview".to_string(),
+            description: "Refresh an Instagram preview from a completed task.".to_string(),
         },
         BotCommand {
             command: "file".to_string(),
@@ -9467,6 +9485,7 @@ fn help_message() -> String {
         "/file - Open the private file manager in a private chat.",
         "/settings - Manage media libraries and download defaults in a private chat.",
         "/queue - View active tasks; use /queue history [page] for history.",
+        "/preview TASK_ID - Refresh an Instagram preview from a completed task.",
         "/music - View music imports; /music retry TASK_ID or /music cancel TASK_ID.",
         "/torrents - Manage qBittorrent tasks and choose music to import; /torrents saved shows retained imports.",
         "/magnet LINK - Download a magnet link and wait for its file list.",
@@ -9481,6 +9500,12 @@ fn help_message() -> String {
 struct QueueCommand {
     history: bool,
     page: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PreviewCommand {
+    Refresh(String),
+    Usage,
 }
 
 #[derive(Debug, Clone)]
@@ -9533,6 +9558,168 @@ fn parse_queue_command(text: &str) -> Option<QueueCommand> {
     .unwrap_or(1)
     .saturating_sub(1);
     Some(QueueCommand { history, page })
+}
+
+fn parse_preview_command(text: &str) -> Option<PreviewCommand> {
+    let mut parts = text.split_whitespace();
+    let command = parts.next()?.to_ascii_lowercase();
+    if command != "/preview" && !command.starts_with("/preview@") {
+        return None;
+    }
+    match (parts.next(), parts.next()) {
+        (Some(task_id), None)
+            if !task_id.is_empty()
+                && task_id.len() <= 128
+                && task_id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-') =>
+        {
+            Some(PreviewCommand::Refresh(task_id.to_owned()))
+        }
+        _ => Some(PreviewCommand::Usage),
+    }
+}
+
+fn completed_instagram_preview_task_matches(
+    config: &AppConfig,
+    chat_id: i64,
+    task: &TaskRecord,
+) -> bool {
+    let JobRequest::Social { url } = &task.job else {
+        return false;
+    };
+    task.chat_id == chat_id
+        && task.status == TaskStatus::Completed
+        && (social_media::is_instagram_post(url)
+            || social_media::is_instagram_share_url(url)
+            || social_media::is_instagram_story(url))
+        && social_media_job::owner_matches(
+            config,
+            task.chat_id,
+            task.submitter_user_id,
+            task.message_id,
+        )
+        && social_media_job::bot_id(config).is_some_and(|bot_id| task.social_bot_id == Some(bot_id))
+}
+
+fn preview_command_owner_matches(
+    config: &AppConfig,
+    chat_id: i64,
+    submitter_user_id: Option<i64>,
+    is_private_chat: bool,
+    message_id: i64,
+) -> bool {
+    is_private_chat
+        && social_media_job::owner_matches(config, chat_id, submitter_user_id, message_id)
+}
+
+async fn handle_preview_command(
+    context: &BotContext,
+    chat_id: i64,
+    submitter_user_id: Option<i64>,
+    is_private_chat: bool,
+    message_id: i64,
+    command: PreviewCommand,
+) -> Result<()> {
+    if !preview_command_owner_matches(
+        &context.config,
+        chat_id,
+        submitter_user_id,
+        is_private_chat,
+        message_id,
+    ) {
+        return Ok(());
+    }
+
+    let task_id = match command {
+        PreviewCommand::Refresh(task_id) => task_id,
+        PreviewCommand::Usage => {
+            send_or_log(
+                &context.telegram,
+                chat_id,
+                "Usage: /preview TASK_ID".to_string(),
+            )
+            .await;
+            return Ok(());
+        }
+    };
+    let permit = match INSTAGRAM_PREVIEW_REFRESH_GATE.try_acquire() {
+        Ok(permit) => permit,
+        Err(_) => {
+            send_or_log(
+                &context.telegram,
+                chat_id,
+                "Another Instagram preview refresh is running. Try again after it finishes."
+                    .to_string(),
+            )
+            .await;
+            return Ok(());
+        }
+    };
+
+    let task_label = task_id.clone();
+    let base_config = Arc::clone(&context.config);
+    let queue = Arc::clone(&context.queue);
+    let telegram = context.telegram.clone();
+    tokio::spawn(async move {
+        let _permit = permit;
+        let lookup_id = task_label.clone();
+        let lookup =
+            tokio::task::spawn_blocking(move || -> Result<Option<(TaskRecord, AppConfig)>> {
+                let Some(task) = queue.get(&lookup_id)? else {
+                    return Ok(None);
+                };
+                if !completed_instagram_preview_task_matches(&base_config, chat_id, &task) {
+                    return Ok(None);
+                }
+                let config = if base_config.downloads.social_archive_dir.is_some() {
+                    (*base_config).clone()
+                } else {
+                    queue
+                        .task_config(&base_config, &task.id)?
+                        .context("saved task media library is unavailable")?
+                };
+                Ok(Some((task, config)))
+            })
+            .await;
+        let result = match lookup {
+            Ok(Ok(Some((task, config)))) => {
+                send_or_log(
+                    &telegram,
+                    chat_id,
+                    format!("Instagram preview refresh started for task {task_label}."),
+                )
+                .await;
+                social_media_job::refresh_instagram_preview(&config, &task, &telegram, message_id)
+                    .await
+            }
+            Ok(Ok(None)) => {
+                send_or_log(
+                    &telegram,
+                    chat_id,
+                    "That task is unavailable for Instagram preview refresh. Use a completed Instagram task ID from /queue history.".to_string(),
+                )
+                .await;
+                return;
+            }
+            Ok(Err(error)) => Err(error),
+            Err(error) => Err(anyhow::anyhow!("task lookup worker failed: {error}")),
+        };
+        if let Err(error) = result {
+            warn!(
+                task_id = %task_label,
+                error = %redact_sensitive_text(&format!("{error:#}")),
+                "completed Instagram preview refresh failed"
+            );
+            send_or_log(
+                    &telegram,
+                    chat_id,
+                    "The Instagram preview could not be refreshed. Check that the completed task is still available, then try again.".to_string(),
+                )
+                .await;
+        }
+    });
+    Ok(())
 }
 
 fn parse_queue_callback_data(data: &str) -> Option<QueueCallbackAction> {
@@ -15716,6 +15903,21 @@ async fn run_queued_job(
             match finalize {
                 Ok(Some(completed_record)) => {
                     final_outcome = CollectionFinalOutcome::Verified;
+                    if matches!(&job, JobRequest::Social { .. })
+                        && let Err(error) = social_media_job::send_preview_diagnostics(
+                            &config,
+                            &completed_record,
+                            &telegram,
+                        )
+                        .await
+                    {
+                        warn!(
+                            task_id,
+                            generation,
+                            error = %redact_sensitive_text(&format!("{error:#}")),
+                            "completed social task diagnostics could not be attached"
+                        );
+                    }
                     if job.is_document() && updated_task.pdf_reply_bot_id.is_some() {
                         let reply_format = if job.is_html_document() {
                             "HTML archive"
@@ -20983,8 +21185,8 @@ print(json.dumps({"ok": True}))
                 .map(|command| command.command.as_str())
                 .collect::<Vec<_>>(),
             vec![
-                "help", "pdf", "html", "story", "queue", "file", "settings", "music", "torrents",
-                "magnet", "bbdown"
+                "help", "pdf", "html", "story", "queue", "preview", "file", "settings", "music",
+                "torrents", "magnet", "bbdown"
             ]
         );
         assert_eq!(
@@ -20994,6 +21196,192 @@ print(json.dumps({"ok": True}))
                 .map(|command| command.description.as_str()),
             Some("Open the private file manager.")
         );
+    }
+
+    #[test]
+    fn instagram_preview_command_parser_requires_one_safe_task_id() {
+        assert_eq!(
+            parse_preview_command("/preview u123-0"),
+            Some(PreviewCommand::Refresh("u123-0".into()))
+        );
+        assert_eq!(
+            parse_preview_command("/preview@DownloaderBot u123-0"),
+            Some(PreviewCommand::Refresh("u123-0".into()))
+        );
+        assert_eq!(
+            parse_preview_command("/preview"),
+            Some(PreviewCommand::Usage)
+        );
+        assert_eq!(
+            parse_preview_command("/preview ../private"),
+            Some(PreviewCommand::Usage)
+        );
+        assert_eq!(
+            parse_preview_command("/preview u123-0 extra"),
+            Some(PreviewCommand::Usage)
+        );
+        assert_eq!(parse_preview_command("/queue history"), None);
+    }
+
+    #[test]
+    fn instagram_preview_request_requires_the_private_owner_completed_task_and_original_bot() {
+        let chat_id = 123_456_789;
+        let bot_id = 987_654;
+        let mut config = AppConfig::for_test();
+        let token_suffix = config.telegram.token.clone();
+        config.telegram.token = format!("{bot_id}:{token_suffix}");
+        config.telegram.allowed_chat_ids = vec![chat_id];
+        config.telegram.allow_all_chats = false;
+        assert!(preview_command_owner_matches(
+            &config,
+            chat_id,
+            Some(chat_id),
+            true,
+            44
+        ));
+        assert!(!preview_command_owner_matches(
+            &config,
+            chat_id,
+            Some(chat_id + 1),
+            true,
+            44
+        ));
+        assert!(!preview_command_owner_matches(
+            &config,
+            chat_id,
+            Some(chat_id),
+            false,
+            44
+        ));
+        config.telegram.allow_all_chats = true;
+        assert!(!preview_command_owner_matches(
+            &config,
+            chat_id,
+            Some(chat_id),
+            true,
+            44
+        ));
+
+        config.telegram.allow_all_chats = false;
+        let mut task = TaskRecord::new(
+            "u123-0".into(),
+            123,
+            44,
+            chat_id,
+            Some(chat_id),
+            0,
+            JobRequest::Social {
+                url: "https://www.instagram.com/p/Example/".into(),
+            },
+        );
+        task.status = TaskStatus::Completed;
+        task.social_bot_id = Some(bot_id);
+        assert!(completed_instagram_preview_task_matches(
+            &config, chat_id, &task
+        ));
+
+        let mut changed = task.clone();
+        changed.status = TaskStatus::Failed;
+        assert!(!completed_instagram_preview_task_matches(
+            &config, chat_id, &changed
+        ));
+        let mut changed = task.clone();
+        changed.social_bot_id = Some(bot_id + 1);
+        assert!(!completed_instagram_preview_task_matches(
+            &config, chat_id, &changed
+        ));
+        let mut changed = task.clone();
+        changed.job = JobRequest::Social {
+            url: "https://x.com/example/status/123".into(),
+        };
+        assert!(!completed_instagram_preview_task_matches(
+            &config, chat_id, &changed
+        ));
+        assert!(!completed_instagram_preview_task_matches(
+            &config,
+            chat_id + 1,
+            &task
+        ));
+    }
+
+    #[tokio::test]
+    async fn instagram_preview_command_routes_once_for_the_private_owner() {
+        let temp = tempfile::tempdir().expect("test directory");
+        let mut config = AppConfig::for_test();
+        config.downloads.video_dir = temp.path().join("video");
+        config.downloads.pdf_dir = temp.path().join("pdf");
+        let token_suffix = config.telegram.token.clone();
+        config.telegram.token = format!("987654:{token_suffix}");
+        config.telegram.allowed_chat_ids = vec![123_456_789];
+        config.telegram.allow_all_chats = false;
+        fs::create_dir_all(&config.downloads.video_dir).unwrap();
+        fs::create_dir_all(&config.downloads.pdf_dir).unwrap();
+        let queue = Arc::new(QueueManager::open(&config).expect("queue should open"));
+        let (telegram, mut requests, _updates, shutdown, server) = spawn_fake_telegram_api().await;
+        let context = BotContext {
+            telegram: telegram.clone(),
+            config: Arc::new(config),
+            job_dispatch: JobDispatch {
+                download_semaphore: Arc::new(Semaphore::new(1)),
+                duplicate_scan_semaphore: Arc::new(Semaphore::new(1)),
+            },
+            next_job_id: Arc::new(AtomicU64::new(1)),
+            queue,
+            queue_start_retry_delay: QUEUE_START_FILE_PROVIDER_RETRY_DELAY,
+            music: None,
+            torrent: None,
+        };
+
+        handle_message(
+            context.clone(),
+            1,
+            44,
+            Some(123_456_790),
+            123_456_789,
+            true,
+            Some("/preview missing-task"),
+        )
+        .await
+        .expect("spoofed owner command should be ignored");
+        assert!(requests.try_recv().is_err());
+
+        handle_message(
+            context,
+            2,
+            45,
+            Some(123_456_789),
+            123_456_789,
+            true,
+            Some("/preview missing-task"),
+        )
+        .await
+        .expect("owner command should dispatch asynchronously");
+        let response = tokio_timeout(Duration::from_secs(5), async {
+            loop {
+                let request = requests.recv().await.expect("fake Telegram API ended");
+                if request.method == "sendMessage" {
+                    break request;
+                }
+            }
+        })
+        .await
+        .expect("the owner should receive one task lookup result");
+        assert_eq!(
+            response.body["text"],
+            "That task is unavailable for Instagram preview refresh. Use a completed Instagram task ID from /queue history."
+        );
+        tokio_timeout(Duration::from_secs(5), async {
+            while INSTAGRAM_PREVIEW_REFRESH_GATE.available_permits() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("preview refresh gate should be released");
+        assert!(
+            requests.try_recv().is_err(),
+            "one command should send one response"
+        );
+        stop_fake_telegram_api(shutdown, server).await;
     }
 
     #[test]
