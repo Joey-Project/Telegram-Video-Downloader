@@ -18,6 +18,7 @@ import tempfile
 from collections.abc import Callable, Iterable
 from contextlib import suppress
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -42,6 +43,10 @@ PHOTO_EXTENSIONS = frozenset({"avif", "gif", "jpeg", "jpg", "png", "webp"})
 VIDEO_EXTENSIONS = frozenset({"mkv", "mov", "mp4", "webm"})
 _ITEM_NAME = re.compile(r"item-[0-9]{3,3}\.(?:heic|jpg)\Z")
 _USERNAME = re.compile(r"[A-Za-z0-9._]{1,30}\Z")
+_ABSOLUTE_DATETIME = re.compile(
+    r"\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}:\d{2}"
+    r"(?:[.,]\d{1,6})?(?:[Zz]|[+-](?:[01][0-9]|2[0-3])(?::?[0-5][0-9])?)?\Z"
+)
 
 
 class PreviewError(ValueError):
@@ -56,17 +61,19 @@ class PostMetadata:
     published_at: str | None
     location: str | None
     post_url: str | None
+    audio_credit: str | None = None
 
     @classmethod
     def from_mapping(cls, value: dict[str, Any]) -> PostMetadata:
         caption = _text(value.get("description"), MAX_CAPTION_BYTES) or ""
         return cls(
-            username=_text(value.get("username"), MAX_FIELD_BYTES),
-            fullname=_text(value.get("fullname"), MAX_FIELD_BYTES),
+            username=_optional_text(value.get("username"), MAX_FIELD_BYTES),
+            fullname=_optional_text(value.get("fullname"), MAX_FIELD_BYTES),
             caption=caption,
-            published_at=_text(value.get("post_date") or value.get("date"), MAX_FIELD_BYTES),
-            location=_text(value.get("location_name"), MAX_FIELD_BYTES),
+            published_at=_absolute_utc(value.get("post_date"), value.get("date")),
+            location=_optional_text(value.get("location_name"), MAX_FIELD_BYTES),
             post_url=_instagram_post_url(value.get("post_url")),
+            audio_credit=_audio_credit(value),
         )
 
 
@@ -100,8 +107,38 @@ def _text(value: object, limit: int) -> str | None:
     return cleaned or None
 
 
+def _optional_text(value: object, limit: int) -> str | None:
+    try:
+        return _text(value, limit)
+    except PreviewError:
+        return None
+
+
+def _absolute_utc(*values: object) -> str | None:
+    for value in values:
+        text = _optional_text(value, MAX_FIELD_BYTES)
+        if text is None or _ABSOLUTE_DATETIME.fullmatch(text) is None:
+            continue
+        candidate = text
+        if candidate[-1:] in {"Z", "z"}:
+            candidate = f"{candidate[:-1]}+00:00"
+        try:
+            parsed = datetime.fromisoformat(candidate)
+            # gallery-dl 1.32.21 derives Instagram dates from gmtime(), so
+            # its timezone-naive strings represent UTC rather than local time.
+            if parsed.tzinfo is not None:
+                parsed = parsed.astimezone(UTC)
+        except (OverflowError, ValueError):
+            continue
+        return (
+            f"{parsed.year:04d}-{parsed.month:02d}-{parsed.day:02d} "
+            f"{parsed.hour:02d}:{parsed.minute:02d}:{parsed.second:02d} UTC"
+        )
+    return None
+
+
 def _instagram_post_url(value: object) -> str | None:
-    text = _text(value, MAX_FIELD_BYTES)
+    text = _optional_text(value, MAX_FIELD_BYTES)
     if text is None:
         return None
     if not text.startswith("https://www.instagram.com/"):
@@ -223,7 +260,7 @@ def _caption_for_item(metadata: dict[str, Any], post_caption: str) -> str | None
     # Only explicitly item-scoped fields are eligible; `description` and
     # `multi_captions` are deliberately not treated as per-image captions.
     for key in ("item_caption", "media_caption"):
-        candidate = _text(metadata.get(key), MAX_CAPTION_BYTES)
+        candidate = _optional_text(metadata.get(key), MAX_CAPTION_BYTES)
         if candidate and candidate != post_caption:
             return candidate
     return None
@@ -247,12 +284,14 @@ def _identity_html(metadata: PostMetadata, avatar_uri: str | None) -> str:
         avatar = f'<img class="avatar" src="{html.escape(avatar_uri, quote=True)}" alt="">'
     else:
         avatar = '<div class="avatar avatar-empty" aria-hidden="true"></div>'
-    name = _escape(metadata.fullname or metadata.username, "Instagram creator")
-    handle = _escape(f"@{metadata.username}" if metadata.username else None, "Creator")
+    name = _escape(metadata.username or metadata.fullname, "Creator")
+    detail = metadata.audio_credit or (
+        metadata.fullname if metadata.username and metadata.fullname != metadata.username else None
+    )
+    subtitle = f'<div class="handle">{_escape(detail)}</div>' if detail else ""
     return (
         '<header class="identity">'
-        f'{avatar}<div><div class="name">{name}</div>'
-        f'<div class="handle">{handle}</div></div></header>'
+        f'{avatar}<div><div class="name">{name}</div>{subtitle}</div></header>'
     )
 
 
@@ -263,29 +302,15 @@ def _card_html(
     *,
     item_caption: str | None = None,
     ordinal: int | None = None,
+    total: int | None = None,
     media_summary: str | None = None,
 ) -> str:
-    if ordinal is None:
-        archive_label = "POST ARCHIVE"
-        caption_label = "Original post caption"
-    else:
-        archive_label = f"IMAGE {ordinal:03} · ARCHIVE"
-        caption_label = "Image caption"
-    metadata_rows = []
-    if metadata.published_at:
-        metadata_rows.append(
-            '<div class="datum"><span class="label">Published</span>'
-            f'<span class="value">{_escape(metadata.published_at)}</span></div>'
-        )
+    summary_parts = []
     if metadata.location:
-        metadata_rows.append(
-            '<div class="datum"><span class="label">Location</span>'
-            f'<span class="value">{_escape(metadata.location)}</span></div>'
-        )
-    metadata_html = (
-        f'<section class="metadata">{"".join(metadata_rows)}</section>' if metadata_rows else ""
-    )
-    facts_html = f'<div class="facts">{_escape(media_summary)}</div>' if media_summary else ""
+        summary_parts.append(f"Location · {_escape(metadata.location)}")
+    if media_summary:
+        summary_parts.append(_escape(media_summary))
+    facts_html = f'<div class="facts">{" · ".join(summary_parts)}</div>' if summary_parts else ""
     hero = (
         f'<img class="hero" src="{html.escape(hero_uri, quote=True)}" alt="">'
         if hero_uri
@@ -293,7 +318,18 @@ def _card_html(
     )
     caption = metadata.caption if ordinal is None else (item_caption or "")
     caption_html = _escape(caption, "No caption was provided in the source metadata.")
-    source = _escape(metadata.post_url, "Instagram post")
+    footer_parts = []
+    if ordinal is not None and total is not None and total > 1:
+        footer_parts.append(f'<span class="item-position">Item {ordinal} / {total}</span>')
+    if metadata.published_at:
+        footer_parts.append(f'<span class="published-at">{_escape(metadata.published_at)}</span>')
+    if metadata.post_url:
+        footer_parts.append(
+            f'<span class="source-record">Source record · {_escape(metadata.post_url)}</span>'
+        )
+    footer = (
+        f'<footer class="preview-footer">{"".join(footer_parts)}</footer>' if footer_parts else ""
+    )
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width={CSS_WIDTH}">
 <style>
@@ -306,32 +342,23 @@ background:#d8dfd6}}
 .avatar-empty{{border:1px solid #c2c9bf}}
 .name{{font-size:19px;line-height:1.2;font-weight:700}}
 .handle{{margin-top:4px;color:#687b76;font-size:15px}}
-.metadata{{display:flex;gap:20px;padding:16px 2px 4px;border-top:1px solid #e2ddd3}}
-.datum{{min-width:0;flex:1}}
-.label{{display:block;color:#71817b;font-size:10px;letter-spacing:1.5px;
-text-transform:uppercase;font-weight:700;margin-bottom:5px}}
-.value{{font-size:14px;line-height:1.35;overflow-wrap:anywhere}}
-.facts{{padding:14px 2px 0;color:#52635d;font-size:13px;font-weight:650;letter-spacing:.2px}}
+.facts{{padding:12px 2px 0;color:#52635d;font-size:12px;font-weight:600;line-height:1.4}}
 .hero-wrap{{width:calc(100% + 56px);margin-left:-28px;min-height:120px;max-height:1200px;
 background:#d8d4ca;display:flex;align-items:center;justify-content:center;overflow:hidden}}
 .hero{{display:block;max-width:100%;max-height:1200px;
 width:auto;height:auto;object-fit:contain}}
 .unavailable{{width:100%;padding:50px 20px;text-align:center;color:#58645e}}
-.caption-block{{padding:22px 2px 14px}} .caption-label{{font-size:11px;letter-spacing:1.7px;
-text-transform:uppercase;color:#71817b;font-weight:700;margin-bottom:12px}}
+.caption-block{{padding:16px 2px 8px}}
 .caption{{font-size:16px;line-height:1.58;white-space:pre-wrap;overflow-wrap:anywhere}}
-.source{{display:flex;justify-content:space-between;gap:16px;margin-top:12px;padding:14px 2px 0;
+.preview-footer{{display:flex;flex-wrap:wrap;gap:6px 16px;margin-top:12px;padding:12px 2px 0;
 border-top:1px solid #e2ddd3;color:#75817d;font-size:10px;line-height:1.4;overflow-wrap:anywhere}}
-.archive-label{{flex:0 0 auto;color:#687b76;letter-spacing:1.3px;font-weight:700}}
+.source-record{{overflow-wrap:anywhere}}
 </style></head><body><main class="sheet">
 {_identity_html(metadata, avatar_uri)}
 <div class="hero-wrap">{hero}</div>
-<section class="caption-block"><div class="caption-label">{_escape(caption_label)}</div>
-<div class="caption">{caption_html}</div></section>
-{metadata_html}
 {facts_html}
-<footer class="source"><span class="archive-label">{_escape(archive_label)}</span>
-<span>Source record · {source}</span></footer>
+<section class="caption-block"><div class="caption">{caption_html}</div></section>
+{footer}
 </main></body></html>"""
 
 
@@ -361,7 +388,7 @@ def _story_metadata(value: dict[str, Any] | None, fallback_username: str | None)
     return metadata
 
 
-def _story_music(value: dict[str, Any] | None) -> str | None:
+def _audio_credit(value: dict[str, Any] | None) -> str | None:
     if not isinstance(value, dict):
         return None
     try:
@@ -413,18 +440,18 @@ def _story_card_html(
         if metadata.published_at
         else ""
     )
-    archive = (
-        f'<span class="archive-mark">Archive · {ordinal:03} / {total:03}</span>'
-        if total > 1
-        else ""
-    )
+    progress = ""
+    if total > 0:
+        progress_percent = min(100, max(0, ordinal * 100 / total))
+        progress = (
+            f'<div class="position-cue" aria-label="Story {ordinal} of {total}">'
+            f'<span class="position-cue-fill" style="width:{progress_percent:.2f}%"></span></div>'
+        )
     subline_parts = []
     if metadata.fullname and metadata.username:
         subline_parts.append(f'<span class="story-fullname">{_escape(metadata.fullname)}</span>')
     if music:
-        subline_parts.append(f'<span class="story-music">{_escape(music)}</span>')
-    if archive:
-        subline_parts.append(archive)
+        subline_parts.append(f'<span class="story-music">♪ {_escape(music)}</span>')
     if subline_parts:
         subline = f'<div class="creator-subline">{"".join(subline_parts)}</div>'
     else:
@@ -437,33 +464,32 @@ def _story_card_html(
 background:#e9e4da;color:#202b30;
 font-family:-apple-system,BlinkMacSystemFont,"Avenir Next","Helvetica Neue",Arial,sans-serif}}
 .story-sheet{{position:relative;width:{CSS_WIDTH}px;height:1280px;overflow:hidden;
-background:#f7f5ef;border:1px solid #d5cec1}}
+background:#171b1b}}
 .story-image{{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;
-background:#f7f5ef;display:block}}
+display:block}}
 .unavailable{{display:flex;align-items:center;justify-content:center;padding:30px;text-align:center;
-color:#58645e;font-size:18px}}
-.story-panel{{position:absolute;z-index:2;top:14px;left:18px;display:flex;align-items:center;
-gap:9px;max-width:calc(100% - 36px);padding:8px 11px;border:1px solid rgba(255,255,255,.16);
-border-radius:13px;background:rgba(15,22,25,.82);color:#fff}}
-.avatar{{width:36px;height:36px;flex:0 0 36px;border-radius:50%;object-fit:cover;
-border:1px solid rgba(255,255,255,.72)}}
-.creator-lines{{min-width:0;max-width:430px}}
-.creator-main{{display:flex;align-items:baseline;gap:9px;min-width:0}}
-.creator-name{{min-width:0;max-width:280px;flex:0 1 auto;font-size:14px;line-height:18px;
-font-weight:700;letter-spacing:.1px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}}
-.story-time{{min-width:0;max-width:180px;flex:0 1 auto;color:rgba(255,255,255,.72);
-font-size:10px;line-height:14px;font-variant-numeric:tabular-nums;white-space:nowrap;
-overflow:hidden;text-overflow:ellipsis}}
-.creator-subline{{display:flex;align-items:center;gap:10px;min-width:0;margin-top:2px}}
-.story-fullname{{min-width:0;max-width:170px;flex:0 1 auto;color:rgba(255,255,255,.72);
-font-size:10px;line-height:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}}
-.story-music{{min-width:0;max-width:300px;flex:0 1 auto;color:rgba(255,255,255,.84);
-font-size:10px;line-height:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}}
-.archive-mark{{min-width:0;flex:0 0 auto;color:rgba(255,255,255,.58);font-size:8px;
-line-height:12px;font-weight:650;letter-spacing:.75px;text-transform:uppercase;
+color:#fff;font-size:18px}}
+.position-cue{{position:absolute;z-index:2;top:15px;left:15px;right:15px;height:3px;
+overflow:hidden;border-radius:2px;background:rgba(255,255,255,.42)}}
+.position-cue-fill{{display:block;height:100%;border-radius:inherit;background:#fff}}
+.story-overlay{{position:absolute;z-index:2;top:31px;left:21px;right:21px;
+display:flex;align-items:center;gap:16px;color:#fff}}
+.avatar{{width:48px;height:48px;flex:0 0 48px;border-radius:50%;object-fit:cover;
+}}
+.creator-lines{{display:flex;flex-direction:column;justify-content:center;gap:4px;
+min-width:0;max-width:calc(100% - 64px)}}
+.creator-main{{display:flex;align-items:baseline;gap:12px;min-width:0}}
+.creator-name{{min-width:0;max-width:340px;flex:0 1 auto;font-size:16px;line-height:19px;
+font-weight:650;letter-spacing:.1px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}}
+.story-time{{flex:0 0 auto;font-size:12px;line-height:15px;
 font-variant-numeric:tabular-nums;white-space:nowrap}}
+.creator-subline{{display:flex;align-items:center;gap:10px;min-width:0}}
+.story-fullname{{min-width:0;max-width:230px;flex:0 1 auto;color:#fff;font-size:12px;
+line-height:15px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}}
+.story-music{{min-width:0;max-width:100%;color:#fff;font-size:13px;
+line-height:16px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}}
 </style></head><body><main class="sheet story-sheet {theme}">
-{hero}<header class="story-panel">{avatar}<div class="creator-lines">
+{hero}{progress}<header class="story-overlay">{avatar}<div class="creator-lines">
 <div class="creator-main"><div class="creator-name">{name}</div>{timestamp}</div>
 {subline}</div></header>
 </main></body></html>"""
@@ -952,7 +978,7 @@ def _story_cards(
                 avatar_uri,
                 ordinal=ordinal,
                 total=total,
-                music=_story_music(row),
+                music=_audio_credit(row),
             ),
         )
 
@@ -1032,7 +1058,12 @@ def render_previews(
             _publish_staged_outputs(output_fd, temporary_dir, staged_names)
             return staged_names
 
-        metadata_rows = [_read_sidecar(input_fd, name) for name in safe_files]
+        metadata_rows = []
+        for name in safe_files:
+            try:
+                metadata_rows.append(_read_sidecar(input_fd, name))
+            except PreviewError:
+                metadata_rows.append(None)
         source_metadata = next((row for row in metadata_rows if row is not None), None)
         if source_metadata is None:
             raise PreviewError("Instagram post metadata is unavailable")
@@ -1069,6 +1100,7 @@ def render_previews(
                         avatar_uri,
                         item_caption=item_caption,
                         ordinal=ordinal,
+                        total=len(safe_files),
                         media_summary=media_summary,
                     ),
                 )

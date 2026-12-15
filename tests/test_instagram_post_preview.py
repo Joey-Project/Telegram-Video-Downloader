@@ -58,15 +58,18 @@ class InstagramPreviewTests(unittest.TestCase):
                 "location_name": "London",
                 "post_url": "https://www.instagram.com/p/AbC123/",
                 "owner_profile_pic_url": "https://untrusted.example/avatar.jpg",
+                "audio_artist": ["Artist One", "Artist Two"],
+                "audio_title": "Track",
             }
         )
 
         self.assertEqual(metadata.username, "creator")
         self.assertEqual(metadata.fullname, "Creator Name")
         self.assertEqual(metadata.caption, "Full caption\nsecond line")
-        self.assertEqual(metadata.published_at, "2026-12-14T12:00:00+00:00")
+        self.assertEqual(metadata.published_at, "2026-12-14 12:00:00 UTC")
         self.assertEqual(metadata.location, "London")
         self.assertEqual(metadata.post_url, "https://www.instagram.com/p/AbC123/")
+        self.assertEqual(metadata.audio_credit, "Artist One, Artist Two · Track")
         self.assertFalse(hasattr(metadata, "owner_profile_pic_url"))
 
     def test_story_metadata_prefers_item_date_and_uses_only_local_media(self) -> None:
@@ -80,12 +83,50 @@ class InstagramPreviewTests(unittest.TestCase):
             None,
         )
 
-        self.assertEqual(metadata.published_at, "2026-12-15T09:30:00+00:00")
+        self.assertEqual(metadata.published_at, "2026-12-15 09:30:00 UTC")
         no_item_date = preview._story_metadata(
             {"post_date": "2026-12-14T12:00:00+00:00"}, "fallback_user"
         )
         self.assertIsNone(no_item_date.published_at)
         self.assertEqual(no_item_date.username, "fallback_user")
+
+        ignores_post_date = preview._story_metadata(
+            {
+                "date": "not a timestamp",
+                "post_date": "2026-12-14T12:00:00+00:00",
+            },
+            None,
+        )
+        self.assertIsNone(ignores_post_date.published_at)
+
+    def test_post_timestamps_normalize_offsets_and_skip_invalid_candidates(self) -> None:
+        metadata = preview.PostMetadata.from_mapping(
+            {
+                "post_date": "not a timestamp",
+                "date": "2026-12-15T00:30:00+02:00",
+            }
+        )
+        self.assertEqual(metadata.published_at, "2026-12-14 22:30:00 UTC")
+
+        for value in ("yesterday", "2026-12-15", "2026-13-01T00:00:00Z"):
+            with self.subTest(value=value):
+                invalid = preview.PostMetadata.from_mapping({"post_date": value})
+                self.assertIsNone(invalid.published_at)
+
+        for offset in ("+00:60", "-0060", "+24:00"):
+            with self.subTest(offset=offset):
+                metadata = preview.PostMetadata.from_mapping(
+                    {
+                        "post_date": f"2026-12-15T00:30:00{offset}",
+                        "date": "2026-12-14 22:30:00",
+                    }
+                )
+                self.assertEqual(metadata.published_at, "2026-12-14 22:30:00 UTC")
+
+    def test_naive_gallery_dl_timestamp_is_interpreted_as_utc(self) -> None:
+        metadata = preview.PostMetadata.from_mapping({"post_date": "2026-12-14 23:45:06"})
+
+        self.assertEqual(metadata.published_at, "2026-12-14 23:45:06 UTC")
 
     def test_metadata_text_rejects_lone_surrogates_without_rejecting_unicode(self) -> None:
         self.assertEqual(preview._text("小林 🌱", preview.MAX_FIELD_BYTES), "小林 🌱")
@@ -97,19 +138,20 @@ class InstagramPreviewTests(unittest.TestCase):
         )
         self.assertEqual(metadata.username, "creator")
         self.assertIsNone(metadata.fullname)
-        self.assertEqual(metadata.published_at, "2026 🌱")
+        self.assertIsNone(metadata.published_at)
 
-    def test_story_music_requires_sanitized_artist_and_title_pair(self) -> None:
+    def test_audio_credit_requires_sanitized_artist_and_title_pair(self) -> None:
         self.assertEqual(
-            preview._story_music(
+            preview._audio_credit(
                 {"audio_artist": ["Artist One", "Artist Two"], "audio_title": "Track"}
             ),
             "Artist One, Artist Two · Track",
         )
-        self.assertIsNone(preview._story_music({"audio_artist": "Artist", "audio_title": ""}))
-        self.assertIsNone(preview._story_music({"audio_artist": "Artist", "audio_title": "x" * 81}))
+        self.assertIsNone(preview._audio_credit({"audio_artist": "Artist", "audio_title": ""}))
+        oversized = {"audio_artist": "Artist", "audio_title": "x" * 81}
+        self.assertIsNone(preview._audio_credit(oversized))
 
-    def test_story_html_preserves_full_portrait_with_compact_original_creator_panel(self) -> None:
+    def test_story_html_preserves_portrait_with_clean_white_overlay_and_real_progress(self) -> None:
         metadata = preview._story_metadata(
             {
                 "username": "creator",
@@ -131,9 +173,11 @@ class InstagramPreviewTests(unittest.TestCase):
 
         self.assertIn("height:1280px", markup)
         self.assertIn("object-fit:contain", markup)
-        self.assertIn("story-panel", markup)
-        self.assertIn("background:rgba(15,22,25,.82)", markup)
-        self.assertNotIn("backdrop-filter", markup)
+        self.assertIn('class="story-overlay"', markup)
+        overlay_rule = markup.split(".story-overlay{", 1)[1].split("}", 1)[0]
+        self.assertIn("color:#fff", overlay_rule)
+        self.assertNotIn("background:", overlay_rule)
+        self.assertNotIn("text-shadow", markup)
         self.assertNotIn("box-shadow", markup)
         self.assertNotIn("linear-gradient", markup)
         self.assertNotIn('class="avatar-empty"', markup)
@@ -141,11 +185,12 @@ class InstagramPreviewTests(unittest.TestCase):
         self.assertIn('class="creator-name">creator</div>', markup)
         self.assertNotIn("@creator", markup)
         self.assertIn('class="story-fullname">Creator Name</span>', markup)
-        self.assertIn("2026-12-15T09:30:00+00:00", markup)
-        self.assertIn("Archive · 002 / 007", markup)
+        self.assertIn("2026-12-15 09:30:00 UTC", markup)
+        self.assertIn('class="position-cue" aria-label="Story 2 of 7"', markup)
+        self.assertIn('class="position-cue-fill" style="width:28.57%"', markup)
         self.assertLess(markup.index('class="creator-name"'), markup.index('class="story-time"'))
         self.assertLess(markup.index('class="story-time"'), markup.index('class="story-music"'))
-        self.assertIn("Artist · Track", markup)
+        self.assertIn("♪ Artist · Track", markup)
         self.assertNotIn("Baked-in caption text", markup)
         self.assertNotIn("cdn.example", markup)
         self.assertNotIn("reply", markup.lower())
@@ -163,7 +208,8 @@ class InstagramPreviewTests(unittest.TestCase):
         self.assertIn('class="creator-name">Creator unavailable</div>', markup)
         self.assertNotIn('<img class="avatar"', markup)
         self.assertNotIn('class="avatar-empty"', markup)
-        self.assertNotIn(">Archive ·", markup)
+        self.assertIn('class="position-cue" aria-label="Story 1 of 1"', markup)
+        self.assertIn('class="position-cue-fill" style="width:100.00%"', markup)
         self.assertNotIn('class="story-time"', markup)
         self.assertNotIn('class="story-music"', markup)
 
@@ -200,23 +246,38 @@ class InstagramPreviewTests(unittest.TestCase):
         self.assertNotIn("Published</span>", markup)
         self.assertNotIn("Location</span>", markup)
 
-    def test_post_card_orders_identity_media_caption_and_archive_metadata(self) -> None:
+    def test_post_card_places_complete_caption_below_hero_and_utc_footer(self) -> None:
+        caption = "A readable caption.\n\nSecond paragraph stays intact."
+        source_url = "https://www.instagram.com/p/AbC123/"
         metadata = preview.PostMetadata.from_mapping(
             {
                 "username": "creator",
                 "fullname": "Creator Name",
-                "description": "A readable caption",
+                "description": caption,
                 "post_date": "2026-12-14T12:00:00+00:00",
+                "post_url": source_url,
+                "audio_artist": "Verified Artist",
+                "audio_title": "Verified Track",
             }
         )
         markup = preview._card_html(metadata, "data:image/png;base64,c3ludGhldGlj", None)
 
         self.assertNotIn("POST RECORD", markup)
         self.assertIn("width:calc(100% + 56px)", markup)
-        self.assertIn("POST ARCHIVE", markup)
         self.assertLess(markup.index('class="identity"'), markup.index('class="hero-wrap"'))
-        self.assertLess(markup.index('class="hero-wrap"'), markup.index("A readable caption"))
-        self.assertLess(markup.index("A readable caption"), markup.index("Published"))
+        self.assertIn('<div class="name">creator</div>', markup)
+        caption_position = markup.index(preview.html.escape(caption, quote=True))
+        self.assertLess(markup.index('class="hero-wrap"'), caption_position)
+        self.assertIn("white-space:pre-wrap", markup)
+        self.assertIn("A readable caption.\n\nSecond paragraph stays intact.", markup)
+        credit_position = markup.index("Verified Artist · Verified Track")
+        self.assertLess(credit_position, markup.index('class="hero-wrap"'))
+        footer_position = markup.index('<footer class="preview-footer">')
+        self.assertLess(caption_position, footer_position)
+        footer = markup[footer_position:]
+        self.assertIn(f"Source record · {source_url}", footer)
+        self.assertIn("2026-12-14 12:00:00 UTC", footer)
+        self.assertNotIn("<a ", footer)
 
     def test_long_caption_is_kept_complete_and_escaped(self) -> None:
         caption = "line one\n" + ("long caption 🌱 " * 900) + "<script>not markup</script>"
@@ -240,7 +301,7 @@ class InstagramPreviewTests(unittest.TestCase):
 
         self.assertNotIn("attacker.example", markup)
         self.assertNotIn("<a ", markup)
-        self.assertIn("Source record", markup)
+        self.assertNotIn("Source record", markup)
 
     def test_shared_post_description_and_multi_captions_do_not_create_item_caption(self) -> None:
         self.assertIsNone(
@@ -678,8 +739,8 @@ class InstagramPreviewTests(unittest.TestCase):
 
         self.assertEqual(names, ["item-001.jpg", "item-002.jpg"])
         self.assertEqual([card.stem for card in observed], ["item-001", "item-002"])
-        self.assertIn("2026-12-15T09:30:00+00:00", observed[0].html)
-        self.assertNotIn("2026-12-14T12:00:00+00:00", observed[0].html)
+        self.assertIn("2026-12-15 09:30:00 UTC", observed[0].html)
+        self.assertNotIn("2026-12-14 12:00:00 UTC", observed[0].html)
         self.assertIn("Creator 名 🌱", observed[0].html)
         self.assertIn("Verified Artist · Verified Track", observed[0].html)
         self.assertNotIn("cdn.example", observed[0].html)
@@ -834,6 +895,34 @@ class InstagramPreviewTests(unittest.TestCase):
                 timeout=10,
             ).stdout
             self.assertIn("pixelWidth: 1440", details)
+
+        story_output = self.root / "story-output"
+        story_output.mkdir(mode=0o700)
+        os.chmod(story_output, 0o700)
+        story_names = preview.render_previews(
+            self.input_dir,
+            story_output,
+            ["001.png", "002.mp4"],
+            chrome,
+            ffmpeg,
+            sips=sips,
+            story=True,
+            username="creator",
+        )
+
+        self.assertEqual(story_names, ["item-001.heic", "item-002.heic"])
+        for name in story_names:
+            output = story_output / name
+            self.assertEqual(stat.S_IMODE(output.stat().st_mode), 0o600)
+            details = subprocess.run(
+                [str(sips), "-g", "pixelWidth", "-g", "pixelHeight", str(output)],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            ).stdout
+            self.assertIn("pixelWidth: 1440", details)
+            self.assertIn("pixelHeight: 2560", details)
 
 
 if __name__ == "__main__":
