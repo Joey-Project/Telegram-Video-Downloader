@@ -3,7 +3,7 @@ id: 20261121-smr01
 title: Download Instagram and X media and reply with originals
 status: completed
 created: 2026-11-21
-updated: 2026-11-24
+updated: 2026-12-15
 branch: "codex/social-media-mtproto"
 pr: ""
 supersedes: []
@@ -15,8 +15,13 @@ superseded_by: ""
 - Route supported Instagram and X links through the persistent queue. Only the configured private owner can submit a social reply task.
 - Run gallery-dl for Instagram with the Mac's preferred browser profile and account-specific fallback. Run yt-dlp for X status videos. Preserve downloaded bytes and keep interrupted staging for recovery.
 - Atomically publish original files into the selected library and reply directly to the submitting Telegram message as the existing Bot over MTProto. Bind each task to its originating Bot ID, keep its originals outside ordinary file moves, record a receipt or size-limit disposition per attachment and reuse published files and stable MTProto random IDs on retry.
-- Reply to Instagram posts with ordered document groups of up to ten attachments, including any preview cards. Record each confirmed group as one receipt, and preserve per-file random IDs across uncertain delivery and queue retry.
+- Reply to new Instagram post and Story archives with ordered document groups of up to ten attachments, including any preview cards. Record each confirmed group as one receipt, and preserve per-file random IDs across uncertain delivery and queue retry.
 - Render high-resolution Instagram post cards from provider metadata and local media. Include the complete post caption and any available individual captions. Prefer HEIC with a JPEG fallback. Name new originals and preview files from the available author, posting time, post shortcode and ordinal, and keep cards outside the original-media inventory.
+- Load a bundled gallery-dl extractor for posts and bind each explicit carousel child's caption to its normalized media record by ID. Use the same extractor with the configured account and when recovering from a session backup.
+- Prefer the author avatar supplied with an Instagram post, then fall back to the profile lookup. Fetch the original avatar from the provider CDN without session cookies and keep it in private temporary storage for rendering.
+- Use a media-first post layout and a portrait Story layout. Stage downloaded avatars in an owner-private directory so the offline renderer can open them. Name each Story original and its paired preview using the available owner, item timestamp, media ID and ordinal. Preserve the delivery format for existing archives.
+- Display source publication times in UTC and retain the full expanded post caption. The Story card overlays its creator in white without a background panel or text shadow, and the white position bar reflects that item's ordinal within the archive.
+- Checkpoint verified Story originals before rendering optional cards so an interrupted task can deliver the saved files after the source Story expires.
 - Exercise the real queue and publication logic with fake Telegram and local downloader processes, plus protocol-level tests with a fake Telegram sender.
 - Failed downloads expose the downloader, exit status and recognized error class. Attachment failures expose the known MTProto phase and safe error category. The terminal error log includes the queue task ID and generation, and actionable details also appear in `/queue`. Diagnostics use fixed labels and numeric codes so provider responses and browser credentials stay private.
 - Distinguish a missing or expired local Instagram cookie, an explicit provider login requirement, and an unavailable local session check. A failed Instagram attempt can try a verified read-only backup from its configured Chrome profile once while staging is empty. The bot owns the temporary copy used for that retry. The operator can use the same script to check, back up, and restore either Chrome profile.
