@@ -99,6 +99,8 @@ pub struct DownloadsConfig {
     pub video_dir: PathBuf,
     #[serde(default = "default_pdf_dir")]
     pub pdf_dir: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub social_archive_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -330,6 +332,14 @@ impl AppConfig {
         self.downloads.video_dir = self.resolve_project_path(&video_dir);
         let pdf_dir = expand_home_path(&self.downloads.pdf_dir);
         self.downloads.pdf_dir = self.resolve_project_path(&pdf_dir);
+        if let Some(path) = self.downloads.social_archive_dir.take() {
+            let expanded = expand_home_path(&path);
+            self.downloads.social_archive_dir = Some(if expanded.as_os_str().is_empty() {
+                expanded
+            } else {
+                self.resolve_project_path(&expanded)
+            });
+        }
         self.tools.bbdown = expand_home_path(&self.tools.bbdown);
         self.tools.yt_dlp = expand_home_path(&self.tools.yt_dlp);
         self.tools.uv = expand_home_path(&self.tools.uv);
@@ -465,6 +475,9 @@ impl AppConfig {
         if self.bot.command_idle_timeout_seconds == 0 {
             bail!("bot.command_idle_timeout_seconds must be at least 1");
         }
+        if let Some(path) = self.downloads.social_archive_dir.as_deref() {
+            validate_social_archive_dir(path)?;
+        }
         if self
             .pdf
             .zhihu_local
@@ -583,6 +596,22 @@ impl AppConfig {
         crate::bilibili_core::validate_legacy_direct_api_config(self)?;
         Ok(())
     }
+}
+
+fn validate_social_archive_dir(path: &Path) -> Result<()> {
+    if path.as_os_str().is_empty() || !path.is_absolute() {
+        bail!("downloads.social_archive_dir must resolve to a non-empty absolute path");
+    }
+    if path.file_name().is_none() {
+        bail!("downloads.social_archive_dir must name a child directory, not a filesystem root");
+    }
+    if path
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        bail!("downloads.social_archive_dir must not contain '..' components");
+    }
+    Ok(())
 }
 
 fn ensure_auth_state_path_is_not_symlink(state_path: &Path) -> Result<()> {
@@ -824,6 +853,7 @@ impl Default for DownloadsConfig {
         Self {
             video_dir: default_video_dir(),
             pdf_dir: default_pdf_dir(),
+            social_archive_dir: None,
         }
     }
 }
@@ -1282,6 +1312,7 @@ mod tests {
             config.downloads.pdf_dir,
             home.join("Documents").join("Downloads")
         );
+        assert!(config.downloads.social_archive_dir.is_none());
         assert_eq!(config.tools.bbdown, PathBuf::from("bbdown"));
         assert_eq!(config.tools.yt_dlp, PathBuf::from("yt-dlp"));
         assert_eq!(
@@ -1386,6 +1417,82 @@ mod tests {
         assert_eq!(config.bilibili.auth.credential_profile, None);
         assert_eq!(config.bilibili.auth.login_timeout_seconds, 180);
         assert_eq!(config.bilibili.auth.poll_interval_seconds, 2);
+    }
+
+    #[test]
+    fn social_archive_dir_defaults_to_none_and_round_trips() {
+        let config = AppConfig::from_toml_str(
+            r#"
+            [telegram]
+            token = "token"
+            allow_all_chats = true
+            "#,
+            PathBuf::from("/tmp/project"),
+        )
+        .expect("config should parse without the optional social archive directory");
+
+        assert!(config.downloads.social_archive_dir.is_none());
+        let serialized = toml::to_string(&config.downloads)
+            .expect("downloads config should serialize with its defaults");
+        assert!(!serialized.contains("social_archive_dir"));
+
+        let round_tripped: DownloadsConfig =
+            toml::from_str(&serialized).expect("downloads config should deserialize again");
+        assert!(round_tripped.social_archive_dir.is_none());
+    }
+
+    #[test]
+    fn resolves_relative_social_archive_dir_to_config_directory() {
+        let project_dir = PathBuf::from("/tmp/social-archive-project");
+        let config = AppConfig::from_toml_str(
+            r#"
+            [telegram]
+            token = "token"
+            allow_all_chats = true
+
+            [downloads]
+            social_archive_dir = "Instagram Archive"
+            "#,
+            project_dir.clone(),
+        )
+        .expect("config should parse");
+
+        assert_eq!(
+            config.downloads.social_archive_dir,
+            Some(project_dir.join("Instagram Archive"))
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_social_archive_directory_paths() {
+        for (path, expected_error) in [
+            ("\"\"", "non-empty absolute path"),
+            ("\"/\"", "name a child directory"),
+            ("\"../archive\"", "'..' components"),
+            ("\"/tmp/archive/../pictures\"", "'..' components"),
+        ] {
+            let config_toml = format!(
+                r#"
+                [telegram]
+                token = "token"
+                allow_all_chats = true
+
+                [downloads]
+                social_archive_dir = {path}
+                "#
+            );
+            let error = AppConfig::from_toml_str(&config_toml, PathBuf::from("/tmp/project"))
+                .expect_err("invalid social archive path should fail validation");
+
+            assert!(
+                error.to_string().contains("downloads.social_archive_dir"),
+                "unexpected error for {path}: {error}"
+            );
+            assert!(
+                error.to_string().contains(expected_error),
+                "unexpected error for {path}: {error}"
+            );
+        }
     }
 
     #[test]
@@ -2464,6 +2571,7 @@ mod tests {
             [downloads]
             video_dir = "~/Movies/Bot"
             pdf_dir = "$HOME/Documents/Bot"
+            social_archive_dir = "~/Pictures/Instagram Archive"
 
             [tools]
             bbdown = "${HOME}/.dotnet/tools/BBDown"
@@ -2478,6 +2586,10 @@ mod tests {
 
         assert_eq!(config.downloads.video_dir, home.join("Movies").join("Bot"));
         assert_eq!(config.downloads.pdf_dir, home.join("Documents").join("Bot"));
+        assert_eq!(
+            config.downloads.social_archive_dir,
+            Some(home.join("Pictures").join("Instagram Archive"))
+        );
         assert_eq!(
             config.tools.bbdown,
             home.join(".dotnet").join("tools").join("BBDown")
