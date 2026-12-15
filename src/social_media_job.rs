@@ -9,11 +9,13 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::os::unix::fs::PermissionsExt;
+use std::io::Write;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use url::Url;
 
 pub(crate) const STAGING_DIR: &str = ".telegram-video-downloader-social-staging";
 const ARCHIVE_DIR: &str = ".telegram-video-downloader-social";
@@ -26,10 +28,13 @@ const STORY_CHECKPOINT_VERSION: u32 = 1;
 const MAX_INSTAGRAM_METADATA: usize = 256 * 1024;
 const MAX_MANIFEST: usize = 64 * 1024;
 const MAX_HELPER_RESPONSE: usize = 1024;
+const MAX_INSTAGRAM_AVATAR_BYTES: usize = 5 * 1024 * 1024;
+const MAX_INSTAGRAM_AVATAR_URL_BYTES: usize = 4096;
 const MAX_ALBUM_FILES: usize = 10;
 const MAX_ALBUM_RECEIPT: usize = 512;
 const REPLY_TIMEOUT: Duration = Duration::from_secs(31 * 60);
 const REPLY_HELPER: &str = include_str!("../scripts/social_media_reply.py");
+const INSTAGRAM_AVATAR_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Deserialize, Serialize)]
 struct Originals {
@@ -74,6 +79,7 @@ struct StoryCheckpoint {
 struct InstagramPreviewPlan {
     prefixes: Vec<String>,
     author: Option<String>,
+    owner_avatar_url: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -1094,10 +1100,13 @@ fn instagram_preview_plan(
         .iter()
         .find_map(|item| item.username.as_deref())
         .or_else(|| instagram_story_owner(&originals.url));
+    let owner_avatar_url =
+        instagram_post_owner_avatar_url(&metadata, author, story).map(ToOwned::to_owned);
     let prefixes = instagram_attachment_prefixes(originals, &metadata, author, story)?;
     Ok(InstagramPreviewPlan {
         prefixes,
         author: author.map(ToOwned::to_owned),
+        owner_avatar_url,
     })
 }
 
@@ -1128,13 +1137,17 @@ async fn prepare_instagram_previews_with_plan(
         let entry = root.bind_entry(&path, false)?;
         sidecars.push((entry, file.identity()));
     }
-    let InstagramPreviewPlan { prefixes, author } = plan;
+    let InstagramPreviewPlan {
+        prefixes,
+        author,
+        owner_avatar_url,
+    } = plan;
     if sidecars.is_empty() && !story {
         return Ok((Vec::new(), prefixes));
     }
 
     let avatar = if let Some(author) = author.as_deref() {
-        instagram_preview_avatar(config, author).await
+        instagram_preview_avatar(config, author, owner_avatar_url.as_deref()).await
     } else {
         None
     };
@@ -1198,6 +1211,7 @@ struct InstagramNamingMetadata {
     username: Option<String>,
     time: Option<String>,
     media_id: Option<String>,
+    owner_avatar_url: Option<String>,
 }
 
 impl InstagramNamingMetadata {
@@ -1227,8 +1241,33 @@ impl InstagramNamingMetadata {
             } else {
                 None
             },
+            owner_avatar_url: if story {
+                None
+            } else {
+                value
+                    .get("owner_avatar_url")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|url| url.len() <= MAX_INSTAGRAM_AVATAR_URL_BYTES)
+                    .map(str::to_owned)
+            },
         }
     }
+}
+
+fn instagram_post_owner_avatar_url<'a>(
+    metadata: &'a [InstagramNamingMetadata],
+    author: Option<&str>,
+    story: bool,
+) -> Option<&'a str> {
+    if story {
+        return None;
+    }
+    let author = author?;
+    metadata
+        .iter()
+        .filter(|item| item.username.as_deref() == Some(author))
+        .filter_map(|item| item.owner_avatar_url.as_deref())
+        .find(|url| trusted_instagram_avatar_url(url).is_some())
 }
 
 fn valid_instagram_username(username: &str) -> bool {
@@ -1387,28 +1426,174 @@ fn rename_instagram_sidecar(
     root.rename_via_bound_parents_noreplace_if_identity(&source, &destination, file.identity())
 }
 
+fn trusted_instagram_avatar_url(raw: &str) -> Option<Url> {
+    if raw.len() > MAX_INSTAGRAM_AVATAR_URL_BYTES || raw.chars().any(char::is_control) {
+        return None;
+    }
+    let url = Url::parse(raw).ok()?;
+    let host = url.host_str()?;
+    (url.scheme() == "https"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.fragment().is_none()
+        && url.port().is_none()
+        && (host.ends_with(".cdninstagram.com") || host.ends_with(".fbcdn.net")))
+    .then_some(url)
+}
+
 async fn instagram_preview_avatar(
     config: &AppConfig,
     username: &str,
+    owner_avatar_url: Option<&str>,
 ) -> Option<(tempfile::TempDir, PathBuf)> {
+    if let Some(url) = owner_avatar_url.and_then(trusted_instagram_avatar_url)
+        && let Some(avatar) = download_instagram_avatar_from_cdn(url).await
+        && instagram_avatar_can_decode(config, &avatar.1).await
+    {
+        return Some(avatar);
+    }
+    if !valid_instagram_username(username) {
+        return None;
+    }
     let url = crate::social_media::canonicalize_url(&format!(
         "https://www.instagram.com/{username}/avatar/"
     ))?;
     let directory = private_instagram_avatar_directory().ok()?;
-    let files = match tokio::time::timeout(
-        Duration::from_secs(15),
-        crate::social_media::download(config, &url, directory.path()),
-    )
-    .await
-    {
-        Ok(Ok(files)) => files,
-        _ => {
+    let result = tokio::time::timeout(INSTAGRAM_AVATAR_TIMEOUT, async {
+        let files = crate::social_media::download(config, &url, directory.path())
+            .await
+            .ok()?;
+        let [file] = <[PathBuf; 1]>::try_from(files).ok()?;
+        Some(file)
+    })
+    .await;
+    match result {
+        Ok(Some(file)) => Some((directory, file)),
+        Ok(None) | Err(_) => {
             tracing::warn!("Instagram preview avatar lookup did not finish successfully");
+            None
+        }
+    }
+}
+
+async fn instagram_avatar_can_decode(config: &AppConfig, path: &Path) -> bool {
+    let configured = &config.tools.ffmpeg;
+    let ffmpeg = if configured.components().count() > 1 {
+        config.resolve_project_path(configured)
+    } else {
+        configured.clone()
+    };
+    let mut command = tokio::process::Command::new(ffmpeg);
+    command
+        .args([
+            "-hide_banner",
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-xerror",
+            "-max_alloc",
+            "33554432",
+            "-protocol_whitelist",
+            "file",
+            "-threads",
+            "1",
+            "-f",
+            "image2",
+            "-pattern_type",
+            "none",
+            "-i",
+        ])
+        .arg(path)
+        .args([
+            "-frames:v",
+            "1",
+            "-abort_on",
+            "empty_output",
+            "-an",
+            "-sn",
+            "-dn",
+            "-f",
+            "null",
+            "-",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    matches!(
+        tokio::time::timeout(Duration::from_secs(3), command.status()).await,
+        Ok(Ok(status)) if status.success()
+    )
+}
+
+async fn download_instagram_avatar_from_cdn(url: Url) -> Option<(tempfile::TempDir, PathBuf)> {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(3))
+        .timeout(Duration::from_secs(6))
+        .build()
+        .ok()?;
+    let mut response = client.get(url).send().await.ok()?;
+    if response.status() != reqwest::StatusCode::OK
+        || response
+            .content_length()
+            .is_some_and(|size| size > MAX_INSTAGRAM_AVATAR_BYTES as u64)
+    {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(
+        response
+            .content_length()
+            .unwrap_or_default()
+            .min(MAX_INSTAGRAM_AVATAR_BYTES as u64) as usize,
+    );
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if chunk.len() > MAX_INSTAGRAM_AVATAR_BYTES.saturating_sub(bytes.len()) {
             return None;
         }
-    };
-    let [file] = <[PathBuf; 1]>::try_from(files).ok()?;
-    Some((directory, file))
+        bytes.extend_from_slice(&chunk);
+    }
+    install_private_instagram_avatar(&bytes)
+}
+
+fn install_private_instagram_avatar(bytes: &[u8]) -> Option<(tempfile::TempDir, PathBuf)> {
+    let extension = instagram_avatar_extension(bytes)?;
+    if bytes.is_empty() || bytes.len() > MAX_INSTAGRAM_AVATAR_BYTES {
+        return None;
+    }
+    let directory = private_instagram_avatar_directory().ok()?;
+    let path = directory.path().join(format!("avatar.{extension}"));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .ok()?;
+    file.write_all(bytes).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file()
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.nlink() != 1
+        || metadata.mode() & 0o7777 != 0o600
+        || metadata.len() != bytes.len() as u64
+    {
+        return None;
+    }
+    Some((directory, path))
+}
+
+fn instagram_avatar_extension(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some("png");
+    }
+    if bytes.starts_with(b"\xff\xd8\xff") {
+        return Some("jpg");
+    }
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("webp");
+    }
+    None
 }
 
 fn private_instagram_avatar_directory() -> std::io::Result<tempfile::TempDir> {
@@ -2061,6 +2246,108 @@ mod tests {
         let metadata = std::fs::symlink_metadata(directory.path()).unwrap();
         assert!(metadata.is_dir());
         assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
+    }
+
+    #[test]
+    fn instagram_avatar_cdn_urls_require_https_and_a_trusted_host() {
+        assert!(
+            trusted_instagram_avatar_url(
+                "https://scontent.cdninstagram.com/v/t51.2885-19/avatar.jpg?stp=dst-jpg"
+            )
+            .is_some()
+        );
+        assert!(trusted_instagram_avatar_url("https://scontent.xx.fbcdn.net/avatar.png").is_some());
+        for url in [
+            "http://scontent.cdninstagram.com/avatar.jpg",
+            "https://cdninstagram.com/avatar.jpg",
+            "https://scontent.cdninstagram.com.evil.example/avatar.jpg",
+            "https://user@scontent.cdninstagram.com/avatar.jpg",
+            "https://user:password@scontent.cdninstagram.com/avatar.jpg",
+            "https://scontent.cdninstagram.com:8443/avatar.jpg",
+            "https://scontent.cdninstagram.com/avatar.jpg#fragment",
+        ] {
+            assert!(trusted_instagram_avatar_url(url).is_none());
+        }
+    }
+
+    #[test]
+    fn instagram_post_avatar_uses_a_trusted_candidate_for_the_selected_author() {
+        let selected_url = "https://scontent.cdninstagram.com/avatar.jpg";
+        let metadata = [
+            InstagramNamingMetadata::from_sidecar(
+                &serde_json::json!({"username":"other","owner_avatar_url":selected_url}),
+                false,
+            ),
+            InstagramNamingMetadata::from_sidecar(
+                &serde_json::json!({"username":"owner","description":"no avatar"}),
+                false,
+            ),
+            InstagramNamingMetadata::from_sidecar(
+                &serde_json::json!({"username":"owner","owner_avatar_url":selected_url}),
+                false,
+            ),
+        ];
+        assert_eq!(
+            instagram_post_owner_avatar_url(&metadata, Some("owner"), false),
+            Some(selected_url)
+        );
+        assert_eq!(
+            instagram_post_owner_avatar_url(&metadata, Some("other"), false),
+            Some(selected_url)
+        );
+        assert_eq!(
+            instagram_post_owner_avatar_url(&metadata, Some("someone-else"), false),
+            None
+        );
+        let story = [InstagramNamingMetadata::from_sidecar(
+            &serde_json::json!({"username":"owner","owner_avatar_url":selected_url}),
+            true,
+        )];
+        assert_eq!(
+            instagram_post_owner_avatar_url(&story, Some("owner"), true),
+            None
+        );
+        assert_eq!(
+            instagram_post_owner_avatar_url(
+                &[InstagramNamingMetadata::from_sidecar(
+                    &serde_json::json!({
+                        "username":"owner",
+                        "owner_avatar_url":"https://cdninstagram.com/avatar.jpg"
+                    }),
+                    false,
+                )],
+                Some("owner"),
+                false,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn instagram_cdn_avatar_is_spooled_as_one_private_renderer_input() {
+        let bytes = b"\xff\xd8\xffsynthetic jpeg bytes";
+        let (directory, path) = install_private_instagram_avatar(bytes).unwrap();
+        assert_eq!(
+            path.file_name().and_then(|name| name.to_str()),
+            Some("avatar.jpg")
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
+        let directory_metadata = std::fs::symlink_metadata(directory.path()).unwrap();
+        assert!(directory_metadata.is_dir());
+        assert_eq!(directory_metadata.uid(), unsafe { libc::geteuid() });
+        assert_eq!(directory_metadata.permissions().mode() & 0o7777, 0o700);
+        let file_metadata = std::fs::symlink_metadata(&path).unwrap();
+        assert!(file_metadata.is_file());
+        assert_eq!(file_metadata.uid(), unsafe { libc::geteuid() });
+        assert_eq!(file_metadata.nlink(), 1);
+        assert_eq!(file_metadata.permissions().mode() & 0o7777, 0o600);
+        assert_eq!(
+            std::fs::read_dir(directory.path()).unwrap().count(),
+            1,
+            "renderer input directory should contain only the normalized avatar"
+        );
+        assert!(install_private_instagram_avatar(b"not an image").is_none());
     }
 
     #[test]

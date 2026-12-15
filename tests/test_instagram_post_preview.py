@@ -369,8 +369,10 @@ class InstagramPreviewTests(unittest.TestCase):
         extractor_package.instagram = instagram_module  # type: ignore[attr-defined]
         file_records = ["40", "10", "20", "20", "21", "21", "30", "31", "50"]
         post_caption = "Shared post caption"
+        owner_avatar_url = "https://scontent.cdninstagram.com/avatar.jpg?size=640"
         post = {
             "caption": {"text": post_caption},
+            "user": {"profile_pic_url": owner_avatar_url},
             "multi_captions": ["Must not be inferred"],
             "parsed_media_ids": file_records,
             "carousel_media": [
@@ -420,6 +422,16 @@ class InstagramPreviewTests(unittest.TestCase):
             [entry["display_url"] for entry in files],  # type: ignore[index,union-attr]
             [f"https://media.test/{media_id}.jpg" for media_id in file_records],
         )
+        self.assertEqual(parsed["owner_avatar_url"], owner_avatar_url)
+
+        single_media = extractor._parse_post(
+            {
+                "caption": {"text": "Single-media post"},
+                "user": {"profile_pic_url": owner_avatar_url},
+                "parsed_media_ids": ["60"],
+            }
+        )
+        self.assertEqual(single_media["owner_avatar_url"], owner_avatar_url)
 
         for ordinal, file in enumerate(files, 1):  # type: ignore[union-attr]
             filename = f"{ordinal:03}.jpg"

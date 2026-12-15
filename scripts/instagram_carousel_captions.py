@@ -79,6 +79,12 @@ if (
 
         def _parse_post(self, post: dict[str, Any]) -> dict[str, Any]:
             parsed = super()._parse_post(post)
+            user = post.get("user")
+            if isinstance(user, dict):
+                profile_pic_url = user.get("profile_pic_url")
+                if isinstance(profile_pic_url, str) and profile_pic_url:
+                    parsed["owner_avatar_url"] = profile_pic_url
+
             # Stories, reels, and ordinary single-media posts never gain item labels.
             carousel_media = post.get("carousel_media")
             if not isinstance(carousel_media, list):
