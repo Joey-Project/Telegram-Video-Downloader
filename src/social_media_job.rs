@@ -165,7 +165,7 @@ pub(crate) async fn run(
         bot_id(config).is_some_and(|id| task.social_bot_id == Some(id)),
         "Use the Telegram Bot that received the original message to resume this download"
     );
-    let root = RootedFs::new(config.video_storage_root())?;
+    let root = social_storage_root(config, true)?;
     let archive = archive_path(config, task)?;
     let originals = if root.entry_identity_if_parent_exists(&archive)?.is_some() {
         load_originals(&root, &archive, task, url)?
@@ -670,7 +670,60 @@ fn archive_path(config: &AppConfig, task: &TaskRecord) -> Result<PathBuf> {
                 .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'),
         "Social task ID is invalid"
     );
-    Ok(config.downloads.video_dir.join(ARCHIVE_DIR).join(&task.id))
+    let archive_root = config
+        .downloads
+        .social_archive_dir
+        .as_deref()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| config.downloads.video_dir.join(ARCHIVE_DIR));
+    Ok(archive_root.join(&task.id))
+}
+
+/// Uses the configured social archive as its own media boundary. The bound root is its parent,
+/// so the configured archive entry itself is opened without following a replacement symlink.
+fn social_storage_root(config: &AppConfig, create_archive_root: bool) -> Result<RootedFs> {
+    let Some(archive_root) = config.downloads.social_archive_dir.as_deref() else {
+        return RootedFs::new(config.video_storage_root());
+    };
+
+    let parent = archive_root
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .context("Configured social archive must have a parent directory")?;
+    let name = archive_root
+        .file_name()
+        .context("Configured social archive must name a child directory")?;
+    ensure!(
+        parent.join(name).as_path() == archive_root,
+        "Configured social archive must be a direct child of its parent directory"
+    );
+
+    let root = RootedFs::new(parent)
+        .with_context(|| format!("Failed to bind social archive parent {}", parent.display()))?;
+    if create_archive_root {
+        let _ = root.create_dir(archive_root, 0o700)?;
+    }
+    private_directory_identity(&root, archive_root)
+        .context("Configured social archive must be a real owner-private directory")?;
+    Ok(root)
+}
+
+fn social_staging_root(config: &AppConfig, root: &RootedFs) -> PathBuf {
+    config
+        .downloads
+        .social_archive_dir
+        .as_deref()
+        .map(|archive_root| archive_root.join(".staging"))
+        .unwrap_or_else(|| root.logical_root_path().join(STAGING_DIR))
+}
+
+/// Returns the root used by the main completion verifier when hashing social outputs.
+pub(crate) fn published_media_root(config: &AppConfig) -> &Path {
+    config
+        .downloads
+        .social_archive_dir
+        .as_deref()
+        .unwrap_or(&config.downloads.video_dir)
 }
 
 async fn download_and_publish(
@@ -680,11 +733,11 @@ async fn download_and_publish(
     task: &TaskRecord,
     url: &str,
 ) -> Result<Originals> {
-    let staging_root = root.logical_root_path().join(STAGING_DIR);
+    let staging_root = social_staging_root(config, root);
     root.create_dir(&staging_root, 0o700)?;
     private_directory_identity(root, &staging_root)?;
     if is_instagram_story(url)
-        && let Some(originals) = recover_ready_story(root, archive, task, url).await?
+        && let Some(originals) = recover_ready_story(config, root, archive, task, url).await?
     {
         return Ok(originals);
     }
@@ -793,7 +846,7 @@ async fn download_and_publish(
             "Instagram Story checkpoint exceeds its size limit"
         );
         root.create_new_bound_file(&staging.join(STORY_CHECKPOINT), &body, 0o600)?;
-        let ready = ready_story_path(root, task);
+        let ready = ready_story_path(config, root, task);
         let source = root.bind_entry(&staging, false)?;
         let target = root.bind_entry(&ready, false)?;
         root.rename_via_bound_parents_noreplace_if_identity(&source, &target, staging_identity)?;
@@ -847,19 +900,18 @@ async fn download_and_publish(
     Ok(originals)
 }
 
-fn ready_story_path(root: &RootedFs, task: &TaskRecord) -> PathBuf {
-    root.logical_root_path()
-        .join(STAGING_DIR)
-        .join(format!("ready-{}", task.id))
+fn ready_story_path(config: &AppConfig, root: &RootedFs, task: &TaskRecord) -> PathBuf {
+    social_staging_root(config, root).join(format!("ready-{}", task.id))
 }
 
 async fn recover_ready_story(
+    config: &AppConfig,
     root: &RootedFs,
     archive: &Path,
     task: &TaskRecord,
     url: &str,
 ) -> Result<Option<Originals>> {
-    let ready = ready_story_path(root, task);
+    let ready = ready_story_path(config, root, task);
     let Some(staging_identity) = root.entry_identity_if_parent_exists(&ready)? else {
         return Ok(None);
     };
@@ -1753,7 +1805,7 @@ pub(crate) fn verify_completed_hashes(
     url: &str,
     hashes: &BTreeMap<String, String>,
 ) -> Result<()> {
-    let root = RootedFs::new(config.video_storage_root())?;
+    let root = social_storage_root(config, false)?;
     let archive = archive_path(config, task)?;
     let originals = load_originals(&root, &archive, task, url)?;
     ensure!(
@@ -2483,6 +2535,7 @@ printf 'synthetic card' > "$output/item-001.jpg"
     async fn interrupted_story_render_recovers_hashed_originals_without_network() {
         let directory = tempfile::tempdir().unwrap();
         let root = RootedFs::new(directory.path()).unwrap();
+        let config = AppConfig::for_test();
         let staging_root = root.logical_root_path().join(STAGING_DIR);
         root.create_dir(&staging_root, 0o700).unwrap();
         let mut task = TaskRecord::new(
@@ -2498,7 +2551,7 @@ printf 'synthetic card' > "$output/item-001.jpg"
         );
         task.generation = 2;
         let url = task.original_url.clone();
-        let ready = ready_story_path(&root, &task);
+        let ready = ready_story_path(&config, &root, &task);
         let staging_identity = root.create_dir(&ready, 0o700).unwrap().unwrap();
         let preview = ready.join(PREVIEW_DIR);
         let preview_identity = root.create_dir(&preview, 0o700).unwrap().unwrap();
@@ -2536,7 +2589,7 @@ printf 'synthetic card' > "$output/item-001.jpg"
         .unwrap();
 
         let archive = root.logical_root_path().join(ARCHIVE_DIR).join(&task.id);
-        let recovered = recover_ready_story(&root, &archive, &task, &url)
+        let recovered = recover_ready_story(&config, &root, &archive, &task, &url)
             .await
             .unwrap()
             .expect("ready Story should recover");

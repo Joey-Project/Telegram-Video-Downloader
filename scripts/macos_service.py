@@ -877,6 +877,27 @@ def media_binding(configured):
     }
 
 
+def social_archive_binding(configured):
+    """Allow a parent alias while requiring a private archive directory entry."""
+    if not configured.is_absolute() or not configured.name or ".." in configured.parts:
+        raise InstallError("configured social archive must name an absolute child directory")
+    if not configured.parent.is_dir():
+        raise InstallError("configured social archive parent directory is unavailable")
+    try:
+        metadata = configured.lstat()
+    except FileNotFoundError:
+        metadata = None
+    except OSError:
+        raise InstallError("configured social archive directory cannot be inspected") from None
+    if metadata is not None and (
+        not stat.S_ISDIR(metadata.st_mode)
+        or metadata.st_uid != os.geteuid()
+        or stat.S_IMODE(metadata.st_mode) != 0o700
+    ):
+        raise InstallError("configured social archive must be a real owner-private directory")
+    return media_binding(configured)
+
+
 def anchor_evidence(path):
     """Inspect media hard-link anchors without opening or hashing their payload."""
     no_symlinks(path)
@@ -1367,8 +1388,14 @@ class Deployment:
             if not isinstance(value, str):
                 raise InstallError("configured media paths must be strings")
             self.media[kind] = config_path(value, self.config_parent, self.runtime_home)
+        social_archive = downloads.get("social_archive_dir")
+        if social_archive is not None:
+            if not isinstance(social_archive, str) or not social_archive.strip():
+                raise InstallError("configured social archive path must be a nonempty string")
+            self.media["social"] = config_path(social_archive, self.config_parent, self.runtime_home)
         self.media_bindings = {
-            kind: media_binding(directory) for kind, directory in self.media.items()
+            kind: (social_archive_binding if kind == "social" else media_binding)(directory)
+            for kind, directory in self.media.items()
         }
         if self.old_plist or self.old_binary.exists():
             self.old_binary_binding, _ = file_binding(self.old_binary)
@@ -1459,7 +1486,8 @@ class Deployment:
 
     def revalidate_media_bindings(self):
         for kind, directory in self.media.items():
-            if media_binding(directory) != self.media_bindings[kind]:
+            binding = social_archive_binding if kind == "social" else media_binding
+            if binding(directory) != self.media_bindings[kind]:
                 raise InstallError(f"media root binding changed: {directory}")
 
     def revalidate_runtime_bindings(self):
@@ -1504,6 +1532,8 @@ class Deployment:
                 raise InstallError(
                     "auth state directory could not be completely enumerated"
                 ) from None
+        social_binding = self.media_bindings.get("social")
+        social_root = Path(social_binding["physical"]) if social_binding else None
         physical_roots = {Path(binding["physical"]) for binding in self.media_bindings.values()}
         for directory in physical_roots:
             try:
@@ -1528,17 +1558,19 @@ class Deployment:
                 for name in dirs[:]:
                     child = Path(root) / name
                     if child.is_symlink():
-                        if any(
-                            part.startswith(".telegram-video-downloader")
-                            for part in child.relative_to(directory).parts
+                        parts = child.relative_to(directory).parts
+                        social_staging = directory == social_root and parts[0] == ".staging"
+                        if social_staging or any(
+                            part.startswith(".telegram-video-downloader") for part in parts
                         ):
                             raise InstallError(f"symbolic link selected as media metadata: {child}")
                         dirs.remove(name)
                 for name in files:
                     path = Path(root) / name
+                    parts = path.relative_to(directory).parts
                     hidden = any(
                         part.startswith(".telegram-video-downloader")
-                        for part in path.relative_to(directory).parts[:-1]
+                        for part in parts[:-1]
                     )
                     # These names are hard links to complete media outputs, not
                     # recovery metadata. Never copy, hash, or budget their bytes.
@@ -1550,6 +1582,13 @@ class Deployment:
                     if (
                         name.startswith(".telegram-video-downloader-task-")
                         or name.endswith(".pdf.lock")
+                        or (
+                            directory == social_root
+                            and (
+                                name.startswith(".telegram-video-downloader-social-")
+                                or (parts[0] == ".staging" and name.endswith(".json"))
+                            )
+                        )
                         or (
                             hidden
                             and (

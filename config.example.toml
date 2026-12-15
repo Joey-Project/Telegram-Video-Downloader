@@ -6,6 +6,9 @@ allow_all_chats = false
 [downloads]
 video_dir = "~/Movies/Downloads"
 pdf_dir = "~/Documents/Downloads"
+# Optional archive directory for Instagram and X. Relative paths resolve beside
+# this config file; absolute paths and ~/ paths are also supported.
+# social_archive_dir = "~/Pictures/.telegram-video-downloader-social"
 
 [tools]
 # Bilibili downloads/auth use the embedded bbdown-core crate; bbdown is kept for legacy helpers only.

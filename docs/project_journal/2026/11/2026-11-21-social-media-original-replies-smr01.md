@@ -13,6 +13,7 @@ superseded_by: ""
 # Download Instagram and X media and reply with originals
 
 - Route supported Instagram and X links through the persistent queue. Only the configured private owner can submit a social reply task.
+- Allow a dedicated, owner-private social archive directory in the downloads configuration. Stage social downloads inside that archive and retain their completed task records in the queue history.
 - Run gallery-dl for Instagram with the Mac's preferred browser profile and account-specific fallback. Run yt-dlp for X status videos. Preserve downloaded bytes and keep interrupted staging for recovery.
 - Atomically publish original files into the selected library and reply directly to the submitting Telegram message as the existing Bot over MTProto. Bind each task to its originating Bot ID, keep its originals outside ordinary file moves, record a receipt or size-limit disposition per attachment and reuse published files and stable MTProto random IDs on retry.
 - Reply to new Instagram post and Story archives with ordered document groups of up to ten attachments, including any preview cards. Record each confirmed group as one receipt, and preserve per-file random IDs across uncertain delivery and queue retry.

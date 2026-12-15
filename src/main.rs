@@ -15008,13 +15008,23 @@ async fn complete_published_task_with_retry(
 ) -> Result<Option<TaskRecord>> {
     let mut reported_file_provider_error = false;
     loop {
-        match queue.complete_if_generation(
-            completion.task_id,
-            completion.generation,
-            completion.saved_location.to_string(),
-            completion.media_paths,
-            completion.hashes.clone(),
-        ) {
+        let result = if let Some(media_paths) = completion.media_paths {
+            queue.complete_if_generation(
+                completion.task_id,
+                completion.generation,
+                completion.saved_location.to_string(),
+                media_paths,
+                completion.hashes.clone(),
+            )
+        } else {
+            queue.complete_detached_social_if_generation(
+                completion.task_id,
+                completion.generation,
+                completion.saved_location.to_string(),
+                completion.hashes.clone(),
+            )
+        };
+        match result {
             Ok(record) => return Ok(record),
             Err(error) if is_file_provider_access_error(&error) => {
                 warn!(
@@ -15057,7 +15067,8 @@ struct PublishedTaskCompletion<'a> {
     task_id: &'a str,
     generation: u64,
     saved_location: &'a str,
-    media_paths: &'a [PathBuf],
+    // Social jobs with an independent archive still store terminal records in their task queue.
+    media_paths: Option<&'a [PathBuf]>,
     hashes: BTreeMap<String, String>,
     is_collection: bool,
     collection_status_message_id: Option<i64>,
@@ -15658,13 +15669,13 @@ async fn run_queued_job(
                     )
                     .await;
                 }
-                let media_root = if job.is_document() {
-                    config.downloads.pdf_dir.clone()
-                } else {
-                    config.downloads.video_dir.clone()
+                let media_root = match &job {
+                    JobRequest::Social { .. } => social_media_job::published_media_root(&config),
+                    _ if job.is_document() => config.downloads.pdf_dir.as_path(),
+                    _ => config.downloads.video_dir.as_path(),
                 };
                 validate_existing_bilibili_report_for_completion(&config, &report).await?;
-                let hashes = hash_and_validate_published_media(&media_root, &report).await?;
+                let hashes = hash_and_validate_published_media(media_root, &report).await?;
                 if let JobRequest::Social { url } = &job {
                     social_media_job::verify_completed_hashes(
                         &config,
@@ -15682,7 +15693,13 @@ async fn run_queued_job(
                         task_id: &task_id,
                         generation,
                         saved_location: &report.saved_location,
-                        media_paths: &report.primary_media_paths,
+                        media_paths: if matches!(&job, JobRequest::Social { .. })
+                            && config.downloads.social_archive_dir.is_some()
+                        {
+                            None
+                        } else {
+                            Some(&report.primary_media_paths)
+                        },
                         hashes,
                         is_collection,
                         collection_status_message_id: if is_collection {
@@ -19870,6 +19887,7 @@ mod tests {
         social_media_original_reply_partial_send_and_queue_retry_e2e_for_url(
             "https://x.com/creator/status/12345",
             false,
+            true,
         )
         .await;
     }
@@ -19879,6 +19897,7 @@ mod tests {
         social_media_original_reply_partial_send_and_queue_retry_e2e_for_url(
             "https://www.instagram.com/p/LegacyPost/",
             true,
+            false,
         )
         .await;
     }
@@ -19886,6 +19905,7 @@ mod tests {
     async fn social_media_original_reply_partial_send_and_queue_retry_e2e_for_url(
         url: &str,
         use_legacy_instagram_archive: bool,
+        use_dedicated_archive: bool,
     ) {
         let temp = tempfile::tempdir().expect("test directory");
         let root = temp.path();
@@ -19899,12 +19919,21 @@ mod tests {
         config.telegram.allow_all_chats = false;
         fs::create_dir(&config.downloads.video_dir).unwrap();
         fs::create_dir(&config.downloads.pdf_dir).unwrap();
+        let legacy_archive_parent = config
+            .downloads
+            .video_dir
+            .join(".telegram-video-downloader-social");
+        let archive_parent = if use_dedicated_archive {
+            let pictures = root.join("pictures");
+            fs::create_dir(&pictures).unwrap();
+            let archive = pictures.join(".telegram-video-downloader-social");
+            config.downloads.social_archive_dir = Some(archive.clone());
+            archive
+        } else {
+            legacy_archive_parent.clone()
+        };
 
         if use_legacy_instagram_archive {
-            let archive_parent = config
-                .downloads
-                .video_dir
-                .join(".telegram-video-downloader-social");
             let archive = archive_parent.join("u2002-0");
             fs::create_dir(&archive_parent).unwrap();
             fs::set_permissions(&archive_parent, fs::Permissions::from_mode(0o700)).unwrap();
@@ -20064,10 +20093,7 @@ print(json.dumps({"ok": True}))
                 .await
                 .unwrap_err();
         assert!(wrong_bot_error.to_string().contains("Bot that received"));
-        let archive = root
-            .join("video")
-            .join(".telegram-video-downloader-social")
-            .join(id);
+        let archive = archive_parent.join(id);
         assert_eq!(
             fs::read(archive.join("001.mp4")).unwrap(),
             b"first original"
@@ -20115,6 +20141,21 @@ print(json.dumps({"ok": True}))
         let complete = queue.get(id).unwrap().unwrap();
         assert_eq!(complete.status, TaskStatus::Completed);
         assert_eq!(complete.primary_media_hashes.len(), 4);
+        assert_eq!(complete.saved_location.as_deref(), archive.to_str());
+        assert!(
+            complete
+                .primary_media_hashes
+                .keys()
+                .all(|path| Path::new(path).starts_with(&archive))
+        );
+        if use_dedicated_archive {
+            assert!(!legacy_archive_parent.exists());
+            assert!(
+                root.join("video/.telegram-video-downloader-queue/history")
+                    .join(format!("task-{id}.json"))
+                    .is_file()
+            );
+        }
         let calls = fs::read_to_string(root.join("replies.jsonl"))
             .unwrap()
             .lines()
@@ -23724,7 +23765,7 @@ print(json.dumps({"ok": True}))
                     generation: 0,
                     is_collection: false,
                     saved_location: &saved_location,
-                    media_paths: std::slice::from_ref(&output),
+                    media_paths: Some(std::slice::from_ref(&output)),
                     hashes: BTreeMap::new(),
                     collection_status_message_id: None,
                 },
@@ -23868,7 +23909,7 @@ print(json.dumps({"ok": True}))
                 generation: 0,
                 is_collection: false,
                 saved_location: &published.display().to_string(),
-                media_paths: &media_paths,
+                media_paths: Some(&media_paths),
                 hashes: hashes.clone(),
                 collection_status_message_id: None,
             },
