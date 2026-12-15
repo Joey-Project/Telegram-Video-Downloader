@@ -255,15 +255,16 @@ fn instagram_share_redirect_target(
     {
         return None;
     }
-    let target = current.join(location).ok()?;
+    let mut target = current.join(location).ok()?;
     if !trusted_instagram_https_url(&target) {
         return None;
     }
     if let Some(content) = canonical_instagram_content_url(&target) {
         return Some(InstagramShareRedirect::Content(content));
     }
-    let share = canonical_instagram_share_url(target.as_str())?;
-    Some(InstagramShareRedirect::Share(share))
+    instagram_share_path(target.path().trim_matches('/'))?;
+    target.set_fragment(None);
+    Some(InstagramShareRedirect::Share(target))
 }
 
 fn canonical_instagram_content_url(url: &Url) -> Option<String> {
@@ -1753,6 +1754,15 @@ exit 39
             instagram_share_redirect_target(&bare, "/share/p/NextShareSynthetic/"),
             Some(InstagramShareRedirect::Share(
                 Url::parse("https://www.instagram.com/share/p/NextShareSynthetic/").unwrap()
+            ))
+        );
+        assert_eq!(
+            instagram_share_redirect_target(
+                &bare,
+                "https://m.instagram.com/share/p/NextShareSynthetic?step=2#fragment"
+            ),
+            Some(InstagramShareRedirect::Share(
+                Url::parse("https://m.instagram.com/share/p/NextShareSynthetic?step=2").unwrap()
             ))
         );
 
