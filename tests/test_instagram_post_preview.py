@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import json
 import os
 import shutil
@@ -326,6 +327,150 @@ class InstagramPreviewTests(unittest.TestCase):
             preview._caption_for_item({"item_caption": "Slide one"}, "Post caption"),
             "Slide one",
         )
+
+    def test_gallery_dl_carousel_captions_follow_media_ids_and_render_distinct_text(self) -> None:
+        plugin_path = (
+            Path(__file__).resolve().parents[1] / "scripts" / "instagram_carousel_captions.py"
+        )
+        spec = importlib.util.spec_from_file_location(
+            "test_instagram_carousel_captions", plugin_path
+        )
+        self.assertIsNotNone(spec)
+        self.assertIsNotNone(spec.loader if spec is not None else None)
+
+        class NativeInstagramPostExtractor:
+            category = "instagram"
+            subcategory = "post"
+            pattern = r"instagram\.com/p/([^/?#]+)"
+            example = "https://www.instagram.com/p/example/"
+
+            def _parse_post(self, post: dict[str, object]) -> dict[str, object]:
+                # Model gallery-dl's normalized _files after a skipped item and a
+                # caller-side reorder. Downloads retain their original records.
+                ids = post["parsed_media_ids"]
+                assert isinstance(ids, list)
+                files = [
+                    {"media_id": media_id, "display_url": f"https://media.test/{media_id}.jpg"}
+                    for media_id in ids
+                ]
+                return {
+                    "description": post["caption"]["text"],  # type: ignore[index]
+                    "_files": files,
+                }
+
+        gallery_dl_stub = ModuleType("gallery_dl")
+        gallery_dl_stub.__path__ = []  # type: ignore[attr-defined]
+        gallery_dl_stub.__version__ = "1.32.21"  # type: ignore[attr-defined]
+        extractor_package = ModuleType("gallery_dl.extractor")
+        extractor_package.__path__ = []  # type: ignore[attr-defined]
+        instagram_module = ModuleType("gallery_dl.extractor.instagram")
+        instagram_module.InstagramPostExtractor = NativeInstagramPostExtractor  # type: ignore[attr-defined]
+        gallery_dl_stub.extractor = extractor_package  # type: ignore[attr-defined]
+        extractor_package.instagram = instagram_module  # type: ignore[attr-defined]
+        file_records = ["40", "10", "20", "20", "21", "21", "30", "31", "50"]
+        post_caption = "Shared post caption"
+        post = {
+            "caption": {"text": post_caption},
+            "multi_captions": ["Must not be inferred"],
+            "parsed_media_ids": file_records,
+            "carousel_media": [
+                {"pk": "10", "caption": {"text": "Distinct ten"}},
+                {"pk": "15", "caption": {"text": "Skipped native media"}},
+                {"pk": "20", "caption": {"text": "Duplicate raw first"}},
+                {"pk": 20, "caption": {"text": "Duplicate raw second"}},
+                {"pk": "21", "caption": {"text": "Duplicate parsed ID"}},
+                {"pk": "30", "caption": {"text": "x" * (preview.MAX_CAPTION_BYTES + 1)}},
+                {"pk": "31", "caption": {"text": "Invalid \ud800 caption"}},
+                {"pk": "40", "caption": {"text": post_caption}},
+                {"pk": "50", "caption": {"text": "Distinct fifty"}},
+                {"pk": "not-an-id", "caption": {"text": "Malformed ID"}},
+                {"caption": {"text": "Missing ID"}},
+            ],
+        }
+        module = importlib.util.module_from_spec(spec)  # type: ignore[arg-type]
+        with patch.dict(
+            sys.modules,
+            {
+                "gallery_dl": gallery_dl_stub,
+                "gallery_dl.extractor": extractor_package,
+                "gallery_dl.extractor.instagram": instagram_module,
+            },
+        ):
+            assert spec is not None and spec.loader is not None
+            spec.loader.exec_module(module)
+            extractor = module.InstagramCarouselCaptionExtractor()
+            parsed = extractor._parse_post(post)
+
+        files = parsed["_files"]
+        self.assertEqual(
+            [(entry["media_id"], entry.get("item_caption")) for entry in files],  # type: ignore[index,union-attr]
+            [
+                ("40", post_caption),
+                ("10", "Distinct ten"),
+                ("20", None),
+                ("20", None),
+                ("21", None),
+                ("21", None),
+                ("30", None),
+                ("31", None),
+                ("50", "Distinct fifty"),
+            ],
+        )
+        self.assertEqual(
+            [entry["display_url"] for entry in files],  # type: ignore[index,union-attr]
+            [f"https://media.test/{media_id}.jpg" for media_id in file_records],
+        )
+
+        for ordinal, file in enumerate(files, 1):  # type: ignore[union-attr]
+            filename = f"{ordinal:03}.jpg"
+            (self.input_dir / filename).write_bytes(b"synthetic media")
+            os.chmod(self.input_dir / filename, 0o600)
+            self.sidecar(
+                filename,
+                description=post_caption,
+                item_caption=file.get("item_caption"),
+                alt_text="Alt text is not a carousel caption",
+                multi_captions=["Multi-caption data is not normalized"],
+            )
+
+        chrome = self.root / "chrome"
+        ffmpeg = self.root / "ffmpeg"
+        chrome.touch(mode=0o700)
+        ffmpeg.touch(mode=0o700)
+        os.chmod(chrome, 0o700)
+        os.chmod(ffmpeg, 0o700)
+        capture = AsyncMock(
+            return_value=[
+                preview.RenderedCard("post.jpg", JPEG),
+                preview.RenderedCard("item-002.jpg", JPEG),
+                preview.RenderedCard("item-009.jpg", JPEG),
+            ]
+        )
+        filenames = [f"{ordinal:03}.jpg" for ordinal in range(1, len(files) + 1)]  # type: ignore[arg-type]
+        with (
+            patch.object(preview, "_media_frame", return_value=PNG),
+            patch.object(preview, "_avatar_frame", return_value=None),
+            patch.object(preview, "_capture_cards", new=capture),
+        ):
+            names = preview.render_previews(
+                self.input_dir,
+                self.output_dir,
+                filenames,
+                chrome,
+                ffmpeg,
+                sips=None,
+            )
+
+        self.assertEqual(names, ["post.jpg", "item-002.jpg", "item-009.jpg"])
+        cards = capture.await_args.args[0]
+        self.assertEqual([card.stem for card in cards], ["post", "item-002", "item-009"])
+        self.assertIn("Distinct ten", cards[1].html)
+        self.assertIn("Distinct fifty", cards[2].html)
+        self.assertNotIn("Duplicate", "\n".join(card.html for card in cards))
+        self.assertNotIn(
+            "Alt text is not a carousel caption", "\n".join(card.html for card in cards)
+        )
+        self.assertNotIn("Multi-caption data", "\n".join(card.html for card in cards))
 
     def test_media_summary_counts_archived_photos_and_videos(self) -> None:
         files = ["001.PNG", "002.jpg", "003.mp4"]

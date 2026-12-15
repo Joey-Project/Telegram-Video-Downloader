@@ -3,8 +3,8 @@
 use crate::config::AppConfig;
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
-use std::io::Read;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::io::{Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
@@ -17,9 +17,11 @@ pub(crate) const MAX_STORY_FILES: usize = 100;
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const PREVIEW_RENDER_TIMEOUT: Duration = Duration::from_secs(120);
 const SESSION_STATUS_TIMEOUT: Duration = Duration::from_secs(4);
+const GALLERY_VERSION_OUTPUT_LIMIT: u64 = 64;
 const DIAGNOSTIC_LIMIT: u64 = 128 * 1024;
 const INSTAGRAM_SESSION_HELPER: &str = include_str!("../scripts/instagram_session.py");
 const INSTAGRAM_POST_PREVIEW: &str = include_str!("../scripts/instagram_post_preview.py");
+const INSTAGRAM_CAROUSEL_CAPTIONS: &str = include_str!("../scripts/instagram_carousel_captions.py");
 
 pub(crate) fn canonicalize_story_homepage(raw: &str) -> Option<String> {
     let url = Url::parse(raw).ok()?;
@@ -403,7 +405,38 @@ async fn run_instagram_with_recovery(
         valid_chrome_profile_path(&selected_path),
         "Resolved Instagram browser profile path is invalid"
     );
-    let mut outcome = run_instagram(config, url, staging, &selected_path, story_collection).await?;
+    // Keep the private extractor directory alive for both the normal download
+    // and its optional authenticated backup restore.
+    let carousel_extractors = if is_instagram_post(url) {
+        match create_instagram_carousel_extractors(staging) {
+            Ok(extractors) => Some(extractors),
+            Err(_) => {
+                tracing::warn!(
+                    "Instagram carousel caption extractor setup failed; using the built-in extractor"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let direct_extractors = match &carousel_extractors {
+        Some(extractors)
+            if gallery_dl_supports_carousel_extractors(&config.tools.gallery_dl, staging).await =>
+        {
+            Some(extractors.path.as_path())
+        }
+        _ => None,
+    };
+    let mut outcome = run_instagram(
+        config,
+        url,
+        staging,
+        &selected_path,
+        story_collection,
+        direct_extractors,
+    )
+    .await?;
     let staging_is_empty = std::fs::read_dir(staging)?.next().is_none();
     let provider_login_rejected = outcome.diagnostics.provider_login_rejected;
 
@@ -464,6 +497,9 @@ async fn run_instagram_with_recovery(
         command.arg("--write-metadata");
     }
     command.arg("--profile-path").arg(&selected_path);
+    if let Some(extractors) = &carousel_extractors {
+        command.arg("--extractors").arg(&extractors.path);
+    }
 
     // The bot owns this directory so cancellation also removes the cookie copy.
     let restored = match tempfile::tempdir() {
@@ -569,6 +605,7 @@ async fn run_instagram(
     staging: &Path,
     profile: &Path,
     story_collection: bool,
+    extractors: Option<&Path>,
 ) -> Result<WorkerOutcome> {
     let mut command = tokio::process::Command::new(&config.tools.gallery_dl);
     let (range, filename) = instagram_download_limits(story_collection);
@@ -585,10 +622,94 @@ async fn run_instagram(
     if is_instagram_post(url) || is_instagram_story(url) {
         command.arg("--write-metadata");
     }
+    if let Some(extractors) = extractors {
+        command.arg("--extractors").arg(extractors);
+    }
     command.arg("--cookies-from-browser");
     command.arg(format!("chrome/instagram.com:{}", profile.display()));
     command.arg("--").arg(url);
     run_worker(command, staging).await
+}
+
+async fn gallery_dl_supports_carousel_extractors(executable: &Path, staging: &Path) -> bool {
+    let mut command = tokio::process::Command::new(executable);
+    command
+        .arg("--version")
+        .current_dir(staging)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .kill_on_drop(true);
+    let Ok(mut child) = command.spawn() else {
+        return false;
+    };
+    let mut group = ProcessGroup(child.id().and_then(|id| i32::try_from(id).ok()));
+    let Some(stdout) = child.stdout.take() else {
+        return false;
+    };
+
+    let mut version_output = Vec::new();
+    let mut limited_stdout = stdout.take(GALLERY_VERSION_OUTPUT_LIMIT + 1);
+    let result = tokio::time::timeout(SESSION_STATUS_TIMEOUT, async {
+        limited_stdout.read_to_end(&mut version_output).await?;
+        if version_output.len() as u64 > GALLERY_VERSION_OUTPUT_LIMIT {
+            return Ok::<_, std::io::Error>(None);
+        }
+        child.wait().await.map(Some)
+    })
+    .await;
+    let Ok(Ok(Some(status))) = result else {
+        return false;
+    };
+    group.0 = None;
+
+    status.success() && version_output == b"1.32.21\n"
+}
+
+struct InstagramCarouselExtractors {
+    _directory: tempfile::TempDir,
+    path: PathBuf,
+}
+
+fn create_instagram_carousel_extractors(staging: &Path) -> Result<InstagramCarouselExtractors> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().canonicalize()?;
+    let staging = staging.canonicalize()?;
+    ensure!(
+        !path.starts_with(staging),
+        "Instagram extractor directory overlaps media staging"
+    );
+
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))?;
+    let directory_metadata = std::fs::symlink_metadata(&path)?;
+    ensure!(
+        directory_metadata.is_dir() && directory_metadata.mode() & 0o7777 == 0o700,
+        "Instagram extractor directory is not private"
+    );
+
+    let script_path = path.join("instagram_carousel_captions.py");
+    let mut script = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&script_path)?;
+    script.write_all(INSTAGRAM_CAROUSEL_CAPTIONS.as_bytes())?;
+    script.sync_all()?;
+
+    let script_metadata = std::fs::symlink_metadata(&script_path)?;
+    ensure!(
+        script_metadata.is_file()
+            && script_metadata.uid() == directory_metadata.uid()
+            && script_metadata.nlink() == 1
+            && script_metadata.mode() & 0o7777 == 0o600,
+        "Instagram carousel caption extractor is not private"
+    );
+
+    Ok(InstagramCarouselExtractors {
+        _directory: directory,
+        path,
+    })
 }
 
 pub(crate) async fn render_instagram_preview(
@@ -1300,14 +1421,15 @@ case "$4" in
             'https://www.instagram.com/p/Example/')
                 [ "${{10}}" = 1-65 ] && [ "${{12}}" = '{{num:0>3}}.{{extension}}' ] || exit 35
                 [ "${{13}}" = --write-metadata ] && [ "${{14}}" = --profile-path ] || exit 38
-                [ -d "$TMPDIR" ] || exit 38 ;;
+                [ -d "$TMPDIR" ] && [ "${{16}}" = --extractors ] || exit 38
+                [ -d "${{17}}" ] && [ -f "${{17}}/instagram_carousel_captions.py" ] || exit 38 ;;
             'https://www.instagram.com/stories/creator/123/' | 'https://www.instagram.com/s/aGlnaGxpZ2h0OjEy?story_media_id=456')
                 [ "${{10}}" = 1-65 ] && [ "${{12}}" = '{{num:0>3}}.{{extension}}' ] || exit 35
                 [ "${{13}}" = --write-metadata ] && [ "${{14}}" = --profile-path ] || exit 38
-                [ -d "$TMPDIR" ] || exit 38 ;;
+                [ -d "$TMPDIR" ] && [ -z "${{16}}" ] || exit 38 ;;
             'https://www.instagram.com/stories/creator/')
                 [ "${{10}}" = 1-101 ] && [ "${{12}}" = '{{num:0>3}}-{{media_id}}.{{extension}}' ] || exit 35
-                [ "${{13}}" = --write-metadata ] && [ "${{14}}" = --profile-path ] && [ -d "$TMPDIR" ] || exit 38 ;;
+                [ "${{13}}" = --write-metadata ] && [ "${{14}}" = --profile-path ] && [ -d "$TMPDIR" ] && [ -z "${{16}}" ] || exit 38 ;;
             *) exit 31 ;;
         esac
         {restore_body}
@@ -1557,21 +1679,47 @@ exit 39
         let fixture = tempfile::tempdir().unwrap();
         let log = fixture.path().join("gallery-args.log");
         let log = format!("'{}'", log.to_string_lossy().replace('\'', "'\\''"));
+        let version_log = fixture.path().join("gallery-version.log");
+        let version_log = format!("'{}'", version_log.to_string_lossy().replace('\'', "'\\''"));
         let worker = fixture.path().join("gallery-fixture");
         let script = r#"#!/bin/sh
+if [ "$#" -eq 1 ] && [ "$1" = --version ]; then
+    printf 'probe\n' >> @VERSION_LOG@
+    printf '1.32.21\n'
+    exit 0
+fi
 metadata=0
 after_delimiter=0
+expect_extractors=0
+extractors=
 url=
 for arg do
+    if [ "$expect_extractors" = 1 ]; then
+        extractors="$arg"
+        expect_extractors=0
+        continue
+    fi
+    if [ "$arg" = --extractors ]; then
+        expect_extractors=1
+        continue
+    fi
     [ "$arg" = --write-metadata ] && metadata=1
     if [ "$after_delimiter" = 1 ]; then url="$arg"; break; fi
     [ "$arg" = -- ] && after_delimiter=1
 done
-printf '%s\t%s\n' "$metadata" "$url" >> @LOG@
+case "$url" in
+    https://www.instagram.com/p/*)
+        [ -n "$extractors" ] && [ "${extractors#/}" != "$extractors" ] || exit 41
+        [ -f "$extractors/instagram_carousel_captions.py" ] || exit 42
+        ;;
+    *) [ -z "$extractors" ] || exit 43 ;;
+esac
+printf '%s\t%s\t%s\n' "$metadata" "$([ -n "$extractors" ] && echo 1 || echo 0)" "$url" >> @LOG@
 printf 'synthetic media' >001.jpg
 if [ "$metadata" = 1 ]; then printf '%s\n' '{}' >001.jpg.json; fi
 "#
-        .replace("@LOG@", &log);
+        .replace("@LOG@", &log)
+        .replace("@VERSION_LOG@", &version_log);
         std::fs::write(&worker, script).unwrap();
         std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o700)).unwrap();
         let mut config = AppConfig::for_test();
@@ -1615,11 +1763,104 @@ if [ "$metadata" = 1 ]; then printf '%s\n' '{}' >001.jpg.json; fi
             );
         }
         let observed = std::fs::read_to_string(fixture.path().join("gallery-args.log")).unwrap();
+        let version_probes =
+            std::fs::read_to_string(fixture.path().join("gallery-version.log")).unwrap();
+        assert_eq!(version_probes, "probe\n");
         assert_eq!(
             observed.lines().collect::<Vec<_>>(),
             urls.iter()
-                .map(|(url, _, metadata)| format!("{}\t{}", u8::from(*metadata), url))
+                .map(|(url, _, metadata)| {
+                    format!(
+                        "{}\t{}\t{}",
+                        u8::from(*metadata),
+                        u8::from(is_instagram_post(url)),
+                        url
+                    )
+                })
                 .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn instagram_carousel_extractors_are_private_and_outside_staging() {
+        let fixture = tempfile::tempdir().unwrap();
+        let staging = fixture.path().join("staging");
+        std::fs::create_dir(&staging).unwrap();
+        let extractors = create_instagram_carousel_extractors(&staging).unwrap();
+
+        assert!(extractors.path.is_absolute());
+        assert!(!extractors.path.starts_with(&staging));
+        let directory_metadata = std::fs::symlink_metadata(&extractors.path).unwrap();
+        assert_eq!(directory_metadata.mode() & 0o7777, 0o700);
+        let script = extractors.path.join("instagram_carousel_captions.py");
+        let script_metadata = std::fs::symlink_metadata(&script).unwrap();
+        assert!(script_metadata.is_file());
+        assert_eq!(script_metadata.mode() & 0o7777, 0o600);
+        assert_eq!(
+            std::fs::read_to_string(script).unwrap(),
+            INSTAGRAM_CAROUSEL_CAPTIONS
+        );
+    }
+
+    #[tokio::test]
+    async fn unsupported_gallery_version_downloads_without_carousel_extractor_or_recovery() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fixture = tempfile::tempdir().unwrap();
+        let worker = fixture.path().join("gallery-old-version");
+        let log = fixture.path().join("gallery-old-version.log");
+        let log_arg = format!("'{}'", log.to_string_lossy().replace('\'', "'\\''"));
+        let script = format!(
+            r#"#!/bin/sh
+if [ "$#" -eq 1 ] && [ "$1" = --version ]; then
+    printf 'version\n' >> {log}
+    printf '1.32.20\n'
+    exit 0
+fi
+extractors=0
+for arg do
+    [ "$arg" = --extractors ] && extractors=1
+done
+[ "$extractors" = 0 ] || exit 42
+printf 'download\n' >> {log}
+printf 'synthetic media' >001.jpg
+printf '{{}}\n' >001.jpg.json
+"#,
+            log = log_arg,
+        );
+        std::fs::write(&worker, script).unwrap();
+        std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let (python, python_log) =
+            mock_instagram_session_python(fixture.path(), "python-must-not-run", 20, "exit 39");
+        let mut config = AppConfig::for_test();
+        config.tools.gallery_dl = worker;
+        config.tools.instagram_session_python = Some(python);
+        let staging = fixture.path().join("staging");
+        std::fs::create_dir(&staging).unwrap();
+        let profiles = InstagramProfiles {
+            primary: BrowserProfile {
+                cookies_from_browser: "chrome:/test/primary".into(),
+            },
+            fallback: None,
+        };
+
+        assert_eq!(
+            download_instagram(
+                &config,
+                "https://www.instagram.com/p/Example/",
+                &staging,
+                &profiles,
+                false,
+            )
+            .await
+            .unwrap(),
+            [staging.join("001.jpg")]
+        );
+        assert_eq!(std::fs::read_to_string(log).unwrap(), "version\ndownload\n");
+        assert!(
+            !python_log.exists(),
+            "successful direct download must not probe or restore"
         );
     }
 
@@ -1745,6 +1986,7 @@ exit 0
         std::fs::write(
             &worker,
             r#"#!/bin/sh
+if [ "$#" -eq 1 ] && [ "$1" = --version ]; then printf '1.32.21\n'; exit 0; fi
 for arg do
     case "$arg" in
         'chrome/instagram.com:/test/primary-access') echo '[instagram][error] Login required' >&2; exit 1 ;;
@@ -1960,6 +2202,12 @@ exit 2
         std::fs::write(
             &worker,
             r#"#!/bin/sh
+# The direct CLI is older. The separately configured recovery command can
+# still receive the extractor directory and decide if its version supports it.
+if [ "$#" -eq 1 ] && [ "$1" = --version ]; then printf '1.32.20\n'; exit 0; fi
+for arg do
+    [ "$arg" != --extractors ] || exit 43
+done
 for arg do
     case "$arg" in
         'chrome/instagram.com:/test/keyerror') echo "[instagram][error] An unexpected error occurred: KeyError - 'query'" >&2; exit 7 ;;
