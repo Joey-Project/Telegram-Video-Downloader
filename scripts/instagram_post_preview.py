@@ -401,18 +401,34 @@ def _story_card_html(
         if hero_uri
         else '<div class="story-image unavailable">Local media preview unavailable</div>'
     )
-    display_name = metadata.fullname or (f"@{metadata.username}" if metadata.username else None)
+    display_name = metadata.username or metadata.fullname
     name = _escape(display_name, "Creator unavailable")
-    if avatar_uri:
-        avatar = f'<img class="avatar" src="{html.escape(avatar_uri, quote=True)}" alt="">'
-    else:
-        avatar = '<div class="avatar avatar-empty" aria-hidden="true"></div>'
-    details = ""
+    avatar = (
+        f'<img class="avatar" src="{html.escape(avatar_uri, quote=True)}" alt="">'
+        if avatar_uri
+        else ""
+    )
+    timestamp = (
+        f'<span class="story-time">{_escape(metadata.published_at)}</span>'
+        if metadata.published_at
+        else ""
+    )
+    archive = (
+        f'<span class="archive-mark">Archive · {ordinal:03} / {total:03}</span>'
+        if total > 1
+        else ""
+    )
+    subline_parts = []
     if metadata.fullname and metadata.username:
-        details += f'<div class="story-handle">@{_escape(metadata.username)}</div>'
-    if metadata.published_at:
-        details += f'<div class="story-time">{_escape(metadata.published_at)}</div>'
-    music_html = f'<div class="story-music">{_escape(music)}</div>' if music else ""
+        subline_parts.append(f'<span class="story-fullname">{_escape(metadata.fullname)}</span>')
+    if music:
+        subline_parts.append(f'<span class="story-music">{_escape(music)}</span>')
+    if archive:
+        subline_parts.append(archive)
+    if subline_parts:
+        subline = f'<div class="creator-subline">{"".join(subline_parts)}</div>'
+    else:
+        subline = ""
     theme = "has-media" if hero_uri else "media-missing"
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width={CSS_WIDTH}">
@@ -426,34 +442,30 @@ background:#f7f5ef;border:1px solid #d5cec1}}
 background:#f7f5ef;display:block}}
 .unavailable{{display:flex;align-items:center;justify-content:center;padding:30px;text-align:center;
 color:#58645e;font-size:18px}}
-.top-shade{{position:absolute;z-index:1;top:0;left:0;right:0;height:82px;
-background:linear-gradient(180deg,rgba(22,31,31,.62) 0%,rgba(22,31,31,.22) 72%,transparent 100%);
-pointer-events:none}}
-.story-top{{position:absolute;z-index:2;top:12px;left:18px;right:18px;display:flex;
-align-items:flex-start;justify-content:space-between;gap:14px;color:#fff}}
-.creator{{display:flex;align-items:center;gap:10px;min-width:0;max-width:455px;
-text-shadow:0 1px 4px rgba(0,0,0,.65)}}
-.avatar{{width:40px;height:40px;flex:0 0 40px;border-radius:50%;object-fit:cover;
-border:1.5px solid rgba(255,255,255,.94);background:#d8dfd6}}
-.avatar-empty{{border-color:rgba(255,255,255,.7)}}
-.creator-lines{{min-width:0;max-width:390px}}
-.creator-name{{font-size:15px;line-height:18px;font-weight:700;white-space:nowrap;
+.story-panel{{position:absolute;z-index:2;top:14px;left:18px;display:flex;align-items:center;
+gap:9px;max-width:calc(100% - 36px);padding:8px 11px;border:1px solid rgba(255,255,255,.16);
+border-radius:13px;background:rgba(15,22,25,.82);color:#fff}}
+.avatar{{width:36px;height:36px;flex:0 0 36px;border-radius:50%;object-fit:cover;
+border:1px solid rgba(255,255,255,.72)}}
+.creator-lines{{min-width:0;max-width:430px}}
+.creator-main{{display:flex;align-items:baseline;gap:9px;min-width:0}}
+.creator-name{{min-width:0;max-width:280px;flex:0 1 auto;font-size:14px;line-height:18px;
+font-weight:700;letter-spacing:.1px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}}
+.story-time{{min-width:0;max-width:180px;flex:0 1 auto;color:rgba(255,255,255,.72);
+font-size:10px;line-height:14px;font-variant-numeric:tabular-nums;white-space:nowrap;
 overflow:hidden;text-overflow:ellipsis}}
-.story-handle,.story-time,.story-music{{font-size:11px;line-height:14px;white-space:nowrap;
-overflow:hidden;text-overflow:ellipsis;opacity:.94}}
-.story-time{{font-variant-numeric:tabular-nums}}
-.story-music{{max-width:390px;font-size:10px;opacity:.82}}
-.archive-mark{{flex:0 0 auto;padding:5px 8px;border:1px solid rgba(248,245,237,.72);
-border-radius:4px;background:rgba(248,245,237,.82);color:#30413d;text-shadow:none;
-font-size:9px;line-height:12px;font-weight:750;letter-spacing:1px;text-transform:uppercase;
-font-variant-numeric:tabular-nums}}
-.media-missing .creator,.media-missing .archive-mark{{color:#30413d;text-shadow:none}}
-.media-missing .top-shade{{display:none}}
+.creator-subline{{display:flex;align-items:center;gap:10px;min-width:0;margin-top:2px}}
+.story-fullname{{min-width:0;max-width:170px;flex:0 1 auto;color:rgba(255,255,255,.72);
+font-size:10px;line-height:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}}
+.story-music{{min-width:0;max-width:300px;flex:0 1 auto;color:rgba(255,255,255,.84);
+font-size:10px;line-height:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}}
+.archive-mark{{min-width:0;flex:0 0 auto;color:rgba(255,255,255,.58);font-size:8px;
+line-height:12px;font-weight:650;letter-spacing:.75px;text-transform:uppercase;
+font-variant-numeric:tabular-nums;white-space:nowrap}}
 </style></head><body><main class="sheet story-sheet {theme}">
-{hero}<div class="top-shade"></div>
-<header class="story-top"><div class="creator">{avatar}<div class="creator-lines">
-<div class="creator-name">{name}</div>{details}{music_html}</div></div>
-<div class="archive-mark">Local archive · {ordinal:03} / {total:03}</div></header>
+{hero}<header class="story-panel">{avatar}<div class="creator-lines">
+<div class="creator-main"><div class="creator-name">{name}</div>{timestamp}</div>
+{subline}</div></header>
 </main></body></html>"""
 
 

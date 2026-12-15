@@ -109,7 +109,7 @@ class InstagramPreviewTests(unittest.TestCase):
         self.assertIsNone(preview._story_music({"audio_artist": "Artist", "audio_title": ""}))
         self.assertIsNone(preview._story_music({"audio_artist": "Artist", "audio_title": "x" * 81}))
 
-    def test_story_html_preserves_full_portrait_with_compact_archive_header(self) -> None:
+    def test_story_html_preserves_full_portrait_with_compact_original_creator_panel(self) -> None:
         metadata = preview._story_metadata(
             {
                 "username": "creator",
@@ -131,15 +131,57 @@ class InstagramPreviewTests(unittest.TestCase):
 
         self.assertIn("height:1280px", markup)
         self.assertIn("object-fit:contain", markup)
-        self.assertIn("height:82px", markup)
-        self.assertIn("Creator Name", markup)
-        self.assertIn("@creator", markup)
+        self.assertIn("story-panel", markup)
+        self.assertIn("background:rgba(15,22,25,.82)", markup)
+        self.assertNotIn("backdrop-filter", markup)
+        self.assertNotIn("box-shadow", markup)
+        self.assertNotIn("linear-gradient", markup)
+        self.assertNotIn('class="avatar-empty"', markup)
+        self.assertNotIn('<img class="avatar"', markup)
+        self.assertIn('class="creator-name">creator</div>', markup)
+        self.assertNotIn("@creator", markup)
+        self.assertIn('class="story-fullname">Creator Name</span>', markup)
         self.assertIn("2026-12-15T09:30:00+00:00", markup)
-        self.assertIn("Local archive · 002 / 007", markup)
+        self.assertIn("Archive · 002 / 007", markup)
+        self.assertLess(markup.index('class="creator-name"'), markup.index('class="story-time"'))
+        self.assertLess(markup.index('class="story-time"'), markup.index('class="story-music"'))
         self.assertIn("Artist · Track", markup)
         self.assertNotIn("Baked-in caption text", markup)
         self.assertNotIn("cdn.example", markup)
         self.assertNotIn("reply", markup.lower())
+
+    def test_single_story_without_identity_metadata_has_no_fake_avatar_or_counter(self) -> None:
+        metadata = preview._story_metadata({}, None)
+        markup = preview._story_card_html(
+            metadata,
+            "data:image/png;base64,c3ludGhldGlj",
+            None,
+            ordinal=1,
+            total=1,
+        )
+
+        self.assertIn('class="creator-name">Creator unavailable</div>', markup)
+        self.assertNotIn('<img class="avatar"', markup)
+        self.assertNotIn('class="avatar-empty"', markup)
+        self.assertNotIn(">Archive ·", markup)
+        self.assertNotIn('class="story-time"', markup)
+        self.assertNotIn('class="story-music"', markup)
+
+    def test_story_avatar_is_shown_only_from_supplied_provider_image(self) -> None:
+        metadata = preview._story_metadata({"username": "creator"}, None)
+        markup = preview._story_card_html(
+            metadata,
+            "data:image/png;base64,c3ludGhldGlj",
+            "data:image/png;base64,cmVhbC1wcm92aWRlci1hdmF0YXI=",
+            ordinal=1,
+            total=1,
+        )
+
+        self.assertIn(
+            '<img class="avatar" src="data:image/png;base64,cmVhbC1wcm92aWRlci1hdmF0YXI="',
+            markup,
+        )
+        self.assertIn('class="creator-name">creator</div>', markup)
 
     def test_story_username_fallback_is_strictly_validated(self) -> None:
         self.assertEqual(preview._validated_username("story_owner.1"), "story_owner.1")
@@ -642,7 +684,8 @@ class InstagramPreviewTests(unittest.TestCase):
         self.assertIn("Verified Artist · Verified Track", observed[0].html)
         self.assertNotIn("cdn.example", observed[0].html)
         self.assertNotIn("bad", observed[0].html)
-        self.assertIn("@fallback_creator", observed[1].html)
+        self.assertIn('class="creator-name">fallback_creator</div>', observed[1].html)
+        self.assertNotIn("@fallback_creator", observed[1].html)
         self.assertNotIn("bad", observed[1].html)
         self.assertIn("Local media preview unavailable", observed[1].html)
         self.assertEqual(set(os.listdir(self.output_dir)), {"item-001.jpg", "item-002.jpg"})
