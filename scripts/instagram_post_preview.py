@@ -333,25 +333,25 @@ def _card_html(
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width={CSS_WIDTH}">
 <style>
-*{{box-sizing:border-box}} body{{margin:0;width:{CSS_WIDTH}px;background:#e9e4da;color:#202b30;
+*{{box-sizing:border-box}} body{{margin:0;width:{CSS_WIDTH}px;background:#fff;color:#171717;
 font-family:-apple-system,BlinkMacSystemFont,"Avenir Next","Helvetica Neue",Arial,sans-serif}}
-.sheet{{width:{CSS_WIDTH}px;padding:28px;background:#f7f5ef;border:1px solid #d5cec1}}
+.sheet{{width:{CSS_WIDTH}px;padding:28px;background:#fff;border:1px solid #e5e5e5}}
 .identity{{display:flex;align-items:center;gap:12px;padding:14px 0}}
 .avatar{{width:48px;height:48px;flex:0 0 48px;border-radius:50%;object-fit:cover;
-background:#d8dfd6}}
-.avatar-empty{{border:1px solid #c2c9bf}}
+background:#f2f2f2}}
+.avatar-empty{{border:1px solid #e5e5e5}}
 .name{{font-size:19px;line-height:1.2;font-weight:700}}
-.handle{{margin-top:4px;color:#687b76;font-size:15px}}
-.facts{{padding:12px 2px 0;color:#52635d;font-size:12px;font-weight:600;line-height:1.4}}
+.handle{{margin-top:4px;color:#616161;font-size:15px}}
+.facts{{padding:12px 2px 0;color:#555;font-size:12px;font-weight:600;line-height:1.4}}
 .hero-wrap{{width:calc(100% + 56px);margin-left:-28px;min-height:120px;max-height:1200px;
-background:#d8d4ca;display:flex;align-items:center;justify-content:center;overflow:hidden}}
+background:#f4f4f4;display:flex;align-items:center;justify-content:center;overflow:hidden}}
 .hero{{display:block;max-width:100%;max-height:1200px;
 width:auto;height:auto;object-fit:contain}}
-.unavailable{{width:100%;padding:50px 20px;text-align:center;color:#58645e}}
+.unavailable{{width:100%;padding:50px 20px;text-align:center;color:#616161}}
 .caption-block{{padding:16px 2px 8px}}
 .caption{{font-size:16px;line-height:1.58;white-space:pre-wrap;overflow-wrap:anywhere}}
 .preview-footer{{display:flex;flex-wrap:wrap;gap:6px 16px;margin-top:12px;padding:12px 2px 0;
-border-top:1px solid #e2ddd3;color:#75817d;font-size:10px;line-height:1.4;overflow-wrap:anywhere}}
+border-top:1px solid #e5e5e5;color:#616161;font-size:10px;line-height:1.4;overflow-wrap:anywhere}}
 .source-record{{overflow-wrap:anywhere}}
 </style></head><body><main class="sheet">
 {_identity_html(metadata, avatar_uri)}
