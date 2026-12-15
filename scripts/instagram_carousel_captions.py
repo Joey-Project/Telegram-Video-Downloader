@@ -68,9 +68,44 @@ def _unique_child_captions(carousel_media: object) -> dict[str, str]:
     return {media_id: text for media_id, text in captions.items() if counts[media_id] == 1}
 
 
+def _add_owner_avatar(parsed: dict[str, Any], owner: object) -> None:
+    """Copy the provider avatar URL only when the source field is a string."""
+    if isinstance(owner, dict):
+        profile_pic_url = owner.get("profile_pic_url")
+        if isinstance(profile_pic_url, str) and profile_pic_url:
+            parsed["owner_avatar_url"] = profile_pic_url
+
+
+def _add_child_captions(parsed: dict[str, Any], carousel_media: object) -> None:
+    """Attach unambiguous REST child captions to their normalized media files."""
+    captions = _unique_child_captions(carousel_media)
+    files = parsed.get("_files")
+    if not captions or not isinstance(files, list):
+        return
+
+    file_ids = [
+        _media_id(file.get("media_id")) if isinstance(file, dict) else None for file in files
+    ]
+    file_counts = Counter(media_id for media_id in file_ids if media_id is not None)
+    for file, media_id in zip(files, file_ids, strict=True):
+        if (
+            isinstance(file, dict)
+            and media_id is not None
+            and file_counts[media_id] == 1
+            and media_id in captions
+        ):
+            file["item_caption"] = captions[media_id]
+
+
 if (
     getattr(gallery_dl, "__version__", None) == SUPPORTED_GALLERY_DL_VERSION
-    and callable(getattr(_InstagramPostExtractor, "_parse_post", None))
+    and (
+        callable(getattr(_InstagramPostExtractor, "_parse_post", None))
+        or (
+            callable(getattr(_InstagramPostExtractor, "_parse_post_rest", None))
+            and callable(getattr(_InstagramPostExtractor, "_parse_post_graphql", None))
+        )
+    )
     and hasattr(_InstagramPostExtractor, "pattern")
 ):
 
@@ -79,33 +114,20 @@ if (
 
         def _parse_post(self, post: dict[str, Any]) -> dict[str, Any]:
             parsed = super()._parse_post(post)
-            user = post.get("user")
-            if isinstance(user, dict):
-                profile_pic_url = user.get("profile_pic_url")
-                if isinstance(profile_pic_url, str) and profile_pic_url:
-                    parsed["owner_avatar_url"] = profile_pic_url
-
+            _add_owner_avatar(parsed, post.get("user"))
             # Stories, reels, and ordinary single-media posts never gain item labels.
-            carousel_media = post.get("carousel_media")
-            if not isinstance(carousel_media, list):
-                return parsed
+            _add_child_captions(parsed, post.get("carousel_media"))
+            return parsed
 
-            captions = _unique_child_captions(carousel_media)
-            files = parsed.get("_files")
-            if not captions or not isinstance(files, list):
-                return parsed
+        def _parse_post_rest(self, post: dict[str, Any]) -> dict[str, Any]:
+            parsed = super()._parse_post_rest(post)
+            _add_owner_avatar(parsed, post.get("user"))
+            _add_child_captions(parsed, post.get("carousel_media"))
+            return parsed
 
-            file_ids = [
-                _media_id(file.get("media_id")) if isinstance(file, dict) else None
-                for file in files
-            ]
-            file_counts = Counter(media_id for media_id in file_ids if media_id is not None)
-            for file, media_id in zip(files, file_ids, strict=True):
-                if (
-                    isinstance(file, dict)
-                    and media_id is not None
-                    and file_counts[media_id] == 1
-                    and media_id in captions
-                ):
-                    file["item_caption"] = captions[media_id]
+        def _parse_post_graphql(self, post: dict[str, Any]) -> dict[str, Any]:
+            parsed = super()._parse_post_graphql(post)
+            _add_owner_avatar(parsed, post.get("owner"))
+            # gallery-dl 1.32.21 normalizes GraphQL sidecar children without a
+            # child caption text field, so GraphQL receives no inferred labels.
             return parsed

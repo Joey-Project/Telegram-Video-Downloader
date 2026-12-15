@@ -484,6 +484,111 @@ class InstagramPreviewTests(unittest.TestCase):
         )
         self.assertNotIn("Multi-caption data", "\n".join(card.html for card in cards))
 
+    def test_gallery_dl_13221_rest_and_graphql_parser_hooks(self) -> None:
+        plugin_path = (
+            Path(__file__).resolve().parents[1] / "scripts" / "instagram_carousel_captions.py"
+        )
+        spec = importlib.util.spec_from_file_location(
+            "test_instagram_carousel_captions_upstream", plugin_path
+        )
+        self.assertIsNotNone(spec)
+        self.assertIsNotNone(spec.loader if spec is not None else None)
+
+        class NativeInstagramPostExtractor:
+            category = "instagram"
+            subcategory = "post"
+            pattern = r"instagram\.com/p/([^/?#]+)"
+            example = "https://www.instagram.com/p/example/"
+
+            def _parse_post_rest(self, post: dict[str, object]) -> dict[str, object]:
+                # Model the normalized REST files produced from carousel_media.
+                children = post.get("carousel_media", [])
+                assert isinstance(children, list)
+                return {
+                    "_files": [
+                        {"media_id": child["pk"]}
+                        for child in children
+                        if isinstance(child, dict) and "pk" in child
+                    ]
+                }
+
+            def _parse_post_graphql(self, post: dict[str, object]) -> dict[str, object]:
+                # Match upstream's GraphSidecar edge/node media ID normalization.
+                sidecar = post.get("edge_sidecar_to_children")
+                assert isinstance(sidecar, dict)
+                edges = sidecar["edges"]
+                assert isinstance(edges, list)
+                return {
+                    "_files": [
+                        {"media_id": edge["node"]["id"]}
+                        for edge in edges
+                        if isinstance(edge, dict)
+                        and isinstance(edge.get("node"), dict)
+                        and "id" in edge["node"]
+                    ]
+                }
+
+        gallery_dl_stub = ModuleType("gallery_dl")
+        gallery_dl_stub.__path__ = []  # type: ignore[attr-defined]
+        gallery_dl_stub.__version__ = "1.32.21"  # type: ignore[attr-defined]
+        extractor_package = ModuleType("gallery_dl.extractor")
+        extractor_package.__path__ = []  # type: ignore[attr-defined]
+        instagram_module = ModuleType("gallery_dl.extractor.instagram")
+        instagram_module.InstagramPostExtractor = NativeInstagramPostExtractor  # type: ignore[attr-defined]
+        gallery_dl_stub.extractor = extractor_package  # type: ignore[attr-defined]
+        extractor_package.instagram = instagram_module  # type: ignore[attr-defined]
+        module = importlib.util.module_from_spec(spec)  # type: ignore[arg-type]
+        with patch.dict(
+            sys.modules,
+            {
+                "gallery_dl": gallery_dl_stub,
+                "gallery_dl.extractor": extractor_package,
+                "gallery_dl.extractor.instagram": instagram_module,
+            },
+        ):
+            assert spec is not None and spec.loader is not None
+            spec.loader.exec_module(module)
+            extractor = module.InstagramCarouselCaptionExtractor()
+            owner_avatar_url = "https://scontent.cdninstagram.com/avatar.jpg"
+
+            rest = extractor._parse_post_rest(
+                {
+                    "user": {"profile_pic_url": owner_avatar_url},
+                    "carousel_media": [
+                        {"pk": "101", "caption": {"text": "REST child one"}},
+                        {"pk": "102", "caption": {"text": "REST child two"}},
+                    ],
+                }
+            )
+            graphql = extractor._parse_post_graphql(
+                {
+                    "__typename": "GraphSidecar",
+                    "owner": {"profile_pic_url": owner_avatar_url},
+                    "edge_sidecar_to_children": {
+                        "edges": [
+                            {
+                                "node": {
+                                    "id": "201",
+                                    "accessibility_caption": "Alt text is not an item caption",
+                                }
+                            },
+                            {"node": {"id": "202"}},
+                        ]
+                    },
+                }
+            )
+
+        self.assertEqual(rest["owner_avatar_url"], owner_avatar_url)
+        self.assertEqual(
+            [(file["media_id"], file.get("item_caption")) for file in rest["_files"]],
+            [("101", "REST child one"), ("102", "REST child two")],
+        )
+        self.assertEqual(graphql["owner_avatar_url"], owner_avatar_url)
+        self.assertEqual(
+            [(file["media_id"], file.get("item_caption")) for file in graphql["_files"]],
+            [("201", None), ("202", None)],
+        )
+
     def test_media_summary_counts_archived_photos_and_videos(self) -> None:
         files = ["001.PNG", "002.jpg", "003.mp4"]
         self.assertEqual(preview._media_summary(files), "3 items · 2 photos · 1 video")
