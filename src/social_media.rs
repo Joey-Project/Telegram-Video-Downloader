@@ -135,6 +135,28 @@ pub(crate) fn is_instagram_post(url: &str) -> bool {
     media_code(shortcode)
 }
 
+pub(crate) fn is_instagram_story(url: &str) -> bool {
+    if canonical_story_collection_url(url).is_some() {
+        return true;
+    }
+    if let Some(story) = url
+        .strip_prefix("https://www.instagram.com/stories/")
+        .and_then(|path| path.strip_suffix('/'))
+    {
+        let mut parts = story.split('/');
+        return parts.next().is_some_and(valid_user)
+            && parts.next().is_some_and(numeric_id)
+            && parts.next().is_none();
+    }
+    let Some((highlight, story_id)) = url
+        .strip_prefix("https://www.instagram.com/s/")
+        .and_then(|path| path.split_once("?story_media_id="))
+    else {
+        return false;
+    };
+    highlight.starts_with("aGlnaGxpZ2h0") && media_code(highlight) && numeric_id(story_id)
+}
+
 fn valid_user(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 30
@@ -305,7 +327,11 @@ async fn download_instagram(
     .await?;
     let staging_is_empty = std::fs::read_dir(staging)?.next().is_none();
     if primary.status.success() && !staging_is_empty {
-        return media_files(staging, story_collection, is_instagram_post(url));
+        return media_files(
+            staging,
+            story_collection,
+            is_instagram_post(url) || is_instagram_story(url),
+        );
     }
     if primary.diagnostics.failure == InstagramFailure::Account
         && let Some(fallback) = &profiles.fallback
@@ -323,7 +349,11 @@ async fn download_instagram(
         .await?;
         let staging_is_empty = std::fs::read_dir(staging)?.next().is_none();
         if fallback_outcome.status.success() && !staging_is_empty {
-            return media_files(staging, story_collection, is_instagram_post(url));
+            return media_files(
+                staging,
+                story_collection,
+                is_instagram_post(url) || is_instagram_story(url),
+            );
         }
         let primary_logout = primary.auth_summary.filter(|summary| {
             !matches!(summary.diagnosis, InstagramAuthDiagnosis::CheckUnavailable)
@@ -430,7 +460,7 @@ async fn run_instagram_with_recovery(
     ]);
     command.arg(url).arg("--directory").arg(staging);
     command.args(["--range", &range, "--filename", filename]);
-    if is_instagram_post(url) {
+    if is_instagram_post(url) || is_instagram_story(url) {
         command.arg("--write-metadata");
     }
     command.arg("--profile-path").arg(&selected_path);
@@ -552,7 +582,7 @@ async fn run_instagram(
     ]);
     command.arg("--directory").arg(staging);
     command.args(["--filename", filename]);
-    if is_instagram_post(url) {
+    if is_instagram_post(url) || is_instagram_story(url) {
         command.arg("--write-metadata");
     }
     command.arg("--cookies-from-browser");
@@ -567,6 +597,8 @@ pub(crate) async fn render_instagram_preview(
     output_dir: &Path,
     files: &[PathBuf],
     avatar: Option<&Path>,
+    story: bool,
+    story_username: Option<&str>,
 ) -> Result<()> {
     if files.is_empty() {
         bail!("Instagram preview rendering failed");
@@ -600,6 +632,12 @@ pub(crate) async fn render_instagram_preview(
     if let Some(avatar) = avatar {
         command.arg("--avatar").arg(avatar);
     }
+    if story {
+        command.arg("--story");
+        if let Some(username) = story_username {
+            command.arg("--username").arg(username);
+        }
+    }
     command.arg("--files");
     for file in files {
         if file.parent() != Some(staging) {
@@ -613,7 +651,13 @@ pub(crate) async fn render_instagram_preview(
         }
         command.arg(name);
     }
-    let result = tokio::time::timeout(PREVIEW_RENDER_TIMEOUT, run_worker(command, staging)).await;
+    let timeout = if story {
+        // A Story collection renders one card per item in the same browser.
+        PREVIEW_RENDER_TIMEOUT + Duration::from_secs(15 * files.len() as u64)
+    } else {
+        PREVIEW_RENDER_TIMEOUT
+    };
+    let result = tokio::time::timeout(timeout, run_worker(command, staging)).await;
     match result {
         Ok(Ok(outcome)) if outcome.status.success() => Ok(()),
         _ => bail!("Instagram preview rendering failed"),
@@ -1135,7 +1179,7 @@ async fn run_worker(mut command: tokio::process::Command, staging: &Path) -> Res
 fn media_files(
     directory: &Path,
     story_collection: bool,
-    post_metadata: bool,
+    collect_metadata: bool,
 ) -> Result<Vec<PathBuf>> {
     let maximum = if story_collection {
         MAX_STORY_FILES
@@ -1153,12 +1197,12 @@ fn media_files(
             entry.file_type()?.is_file(),
             "A social media download left an unsupported or incomplete file"
         );
-        if post_metadata
+        if collect_metadata
             && let Some(original_name) = name.strip_suffix(".json")
             && supported_media_name(original_name)
         {
             if metadata_sidecars.len() == maximum {
-                bail!("Instagram post metadata sidecars exceed the attachment count limit");
+                bail!("Instagram metadata sidecars exceed the attachment count limit");
             }
             metadata_sidecars.push(original_name.to_owned());
             continue;
@@ -1183,7 +1227,7 @@ fn media_files(
         }
         files.push(path);
     }
-    if post_metadata {
+    if collect_metadata {
         for original_name in metadata_sidecars {
             ensure!(
                 files.iter().any(|path| {
@@ -1257,9 +1301,13 @@ case "$4" in
                 [ "${{10}}" = 1-65 ] && [ "${{12}}" = '{{num:0>3}}.{{extension}}' ] || exit 35
                 [ "${{13}}" = --write-metadata ] && [ "${{14}}" = --profile-path ] || exit 38
                 [ -d "$TMPDIR" ] || exit 38 ;;
+            'https://www.instagram.com/stories/creator/123/' | 'https://www.instagram.com/s/aGlnaGxpZ2h0OjEy?story_media_id=456')
+                [ "${{10}}" = 1-65 ] && [ "${{12}}" = '{{num:0>3}}.{{extension}}' ] || exit 35
+                [ "${{13}}" = --write-metadata ] && [ "${{14}}" = --profile-path ] || exit 38
+                [ -d "$TMPDIR" ] || exit 38 ;;
             'https://www.instagram.com/stories/creator/')
                 [ "${{10}}" = 1-101 ] && [ "${{12}}" = '{{num:0>3}}-{{media_id}}.{{extension}}' ] || exit 35
-                [ "${{13}}" = --profile-path ] && [ -d "$TMPDIR" ] || exit 38 ;;
+                [ "${{13}}" = --write-metadata ] && [ "${{14}}" = --profile-path ] && [ -d "$TMPDIR" ] || exit 38 ;;
             *) exit 31 ;;
         esac
         {restore_body}
@@ -1300,6 +1348,22 @@ exit 39
             Some("https://x.com/creator/status/12345".into())
         );
         assert!(is_instagram_post("https://www.instagram.com/p/Example/"));
+        for story in [
+            "https://www.instagram.com/stories/creator/",
+            "https://www.instagram.com/stories/creator/123/",
+            "https://www.instagram.com/s/aGlnaGxpZ2h0OjEy?story_media_id=456",
+        ] {
+            assert!(is_instagram_story(story), "{story}");
+        }
+        for non_story in [
+            "https://www.instagram.com/p/Example/",
+            "https://www.instagram.com/stories/creator/123/extra/",
+            "https://www.instagram.com/stories/creator/abc/",
+            "https://www.instagram.com/s/aGlnaGxpZ2h0OjEy",
+            "https://www.instagram.com/s/aGlnaGxpZ2h0OjEy?story_media_id=456&tracking=1",
+        ] {
+            assert!(!is_instagram_story(non_story), "{non_story}");
+        }
         for non_post in [
             "https://www.instagram.com/reel/Example/",
             "https://www.instagram.com/tv/Example/",
@@ -1487,7 +1551,7 @@ exit 39
     }
 
     #[tokio::test]
-    async fn gallery_metadata_is_enabled_only_for_canonical_instagram_posts() {
+    async fn gallery_metadata_is_enabled_for_posts_and_supported_stories() {
         use std::os::unix::fs::PermissionsExt;
 
         let fixture = tempfile::tempdir().unwrap();
@@ -1519,21 +1583,27 @@ if [ "$metadata" = 1 ]; then printf '%s\n' '{}' >001.jpg.json; fi
             fallback: None,
         };
         let urls = [
-            ("https://www.instagram.com/p/Example/", true),
-            ("https://www.instagram.com/reel/Example/", false),
-            ("https://www.instagram.com/tv/Example/", false),
-            ("https://www.instagram.com/stories/creator/123/", false),
+            ("https://www.instagram.com/p/Example/", false, true),
+            ("https://www.instagram.com/reel/Example/", false, false),
+            ("https://www.instagram.com/tv/Example/", false, false),
+            (
+                "https://www.instagram.com/stories/creator/123/",
+                false,
+                true,
+            ),
             (
                 "https://www.instagram.com/s/aGlnaGxpZ2h0OjEy?story_media_id=456",
                 false,
+                true,
             ),
-            ("https://www.instagram.com/creator/avatar/", false),
+            ("https://www.instagram.com/stories/creator/", true, true),
+            ("https://www.instagram.com/creator/avatar/", false, false),
         ];
-        for (index, (url, expected_metadata)) in urls.iter().enumerate() {
+        for (index, (url, story_collection, expected_metadata)) in urls.iter().enumerate() {
             let staging = fixture.path().join(format!("staging-{index}"));
             std::fs::create_dir(&staging).unwrap();
             assert_eq!(
-                download_instagram(&config, url, &staging, &profiles, false)
+                download_instagram(&config, url, &staging, &profiles, *story_collection)
                     .await
                     .unwrap(),
                 [staging.join("001.jpg")]
@@ -1548,7 +1618,7 @@ if [ "$metadata" = 1 ]; then printf '%s\n' '{}' >001.jpg.json; fi
         assert_eq!(
             observed.lines().collect::<Vec<_>>(),
             urls.iter()
-                .map(|(url, metadata)| format!("{}\t{}", u8::from(*metadata), url))
+                .map(|(url, _, metadata)| format!("{}\t{}", u8::from(*metadata), url))
                 .collect::<Vec<_>>()
         );
     }
@@ -1596,9 +1666,17 @@ exit 0
         config.tools.chrome = fixture.path().join("Chrome.app");
         config.tools.ffmpeg = fixture.path().join("ffmpeg");
         let files = [staging.join("001.jpg"), staging.join("002.mp4")];
-        render_instagram_preview(&config, &staging, &output, &files, Some(&avatar))
-            .await
-            .unwrap();
+        render_instagram_preview(
+            &config,
+            &staging,
+            &output,
+            &files,
+            Some(&avatar),
+            true,
+            Some("creator"),
+        )
+        .await
+        .unwrap();
         let args = std::fs::read_to_string(&log)
             .unwrap()
             .lines()
@@ -1632,7 +1710,14 @@ exit 0
         assert_eq!(args[19], avatar.to_string_lossy().to_string());
         assert_eq!(
             args[20..].iter().map(String::as_str).collect::<Vec<_>>(),
-            ["--files", "001.jpg", "002.mp4"]
+            [
+                "--story",
+                "--username",
+                "creator",
+                "--files",
+                "001.jpg",
+                "002.mp4"
+            ]
         );
 
         let failure = fixture.path().join("failing-uv");
@@ -1643,7 +1728,7 @@ exit 0
         .unwrap();
         std::fs::set_permissions(&failure, std::fs::Permissions::from_mode(0o700)).unwrap();
         config.tools.uv = failure;
-        let error = render_instagram_preview(&config, &staging, &output, &files, None)
+        let error = render_instagram_preview(&config, &staging, &output, &files, None, false, None)
             .await
             .unwrap_err();
         assert_eq!(error.to_string(), "Instagram preview rendering failed");
@@ -1900,6 +1985,7 @@ exit 2
             20,
             "printf 'recovered' >\"$8/001.jpg\"; exit 0",
         );
+        let recovered_python_path = recovered_python.0.clone();
         let config_with = |python| {
             let mut config = AppConfig::for_test();
             config.tools.gallery_dl = worker.clone();
@@ -1918,7 +2004,7 @@ exit 2
         };
         assert_eq!(
             download_instagram(
-                &config_with(recovered_python.0),
+                &config_with(recovered_python_path.clone()),
                 url,
                 &recovered_staging,
                 &recovered_profiles,
@@ -1928,9 +2014,36 @@ exit 2
             .unwrap(),
             [recovered_staging.join("001.jpg")]
         );
+        for (index, (story_url, story_collection)) in [
+            ("https://www.instagram.com/stories/creator/123/", false),
+            (
+                "https://www.instagram.com/s/aGlnaGxpZ2h0OjEy?story_media_id=456",
+                false,
+            ),
+            ("https://www.instagram.com/stories/creator/", true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let staging = temp.join(format!("recovered-story-{index}"));
+            std::fs::create_dir(&staging).unwrap();
+            assert_eq!(
+                download_instagram(
+                    &config_with(recovered_python_path.clone()),
+                    story_url,
+                    &staging,
+                    &recovered_profiles,
+                    story_collection,
+                )
+                .await
+                .unwrap(),
+                [staging.join("001.jpg")],
+                "{story_url}"
+            );
+        }
         assert_eq!(
             std::fs::read_to_string(recovered_python.1).unwrap(),
-            "status:primary\nrestore:primary\n"
+            "status:primary\nrestore:primary\n".repeat(4)
         );
 
         let readable_python = mock_instagram_session_python(

@@ -2,7 +2,7 @@
 
 在 Bot 的所有者私聊中直接发送链接。Instagram 支持帖子和轮播、Reel、单条 Story、指向单条媒体的 Highlight 分享链接，以及用 https://www.instagram.com/USERNAME/ 取得头像。X 支持包含视频的 x.com 和 twitter.com 帖子。Bot 将下载到的文件以 Telegram 文档回复原消息。图片不做 Telegram 照片压缩。X 的视频和音频在需要时使用 FFmpeg 封装到同一个文件。
 
-发送 `/story https://www.instagram.com/USERNAME/` 可下载该账号当前可见的所有活跃 Story，适合没有单条分享链接的情况。Bot 会用 Mac 上配置的 Instagram 会话读取该账号的 Story，并将图片和视频作为原文件回复这条指令。每次最多处理 100 条，超限会报错。直接发送主页链接仍会下载头像。
+发送 `/story https://www.instagram.com/USERNAME/` 可下载该账号当前可见的所有活跃 Story，适合没有单条分享链接的情况。Bot 会用 Mac 上配置的 Instagram 会话读取该账号的 Story，并将原文件和每条 Story 的预览卡回复到这条指令。每次最多处理 100 条，超限会报错。直接发送主页链接仍会下载头像。
 
 ## Mac 配置
 
@@ -37,8 +37,8 @@ ig_python="$HOME/.local/share/uv/tools/gallery-dl/bin/python"
 
 ## 存储和重试
 
-每个任务将完整原始文件发布到所选下载位置下的 .telegram-video-downloader-social/TASK_ID。Instagram 帖子以附件组回复，每组最多 10 个，预览卡也计入这个上限。原媒体保留帖子顺序、格式和字节。新下载的帖子用可取得的用户名、发布时间、帖子短码及序号命名。上传失败时，可从 /queue 重试，同一 Bot 上的任务会复用已经验证的文件及已确认的发送回执。升级前已归档的任务继续沿用原来的逐文件回复流程。超过上传上限的文件会留在 Mac，其余文件会继续发送。未完成的任务保留在原媒体库。下载失败或中断时，片段留在本媒体库根目录的 .telegram-video-downloader-social-staging 中。File Manager 的 Video staging 清理目前只处理它能识别的常规视频任务。
+每个任务将完整原始文件发布到所选下载位置下的 .telegram-video-downloader-social/TASK_ID。新下载的 Instagram 帖子和 Story 以附件组回复，每组最多 10 个，预览卡也计入这个上限。原媒体保留帖子顺序、格式和字节。新下载的帖子用可取得的用户名、发布时间、帖子短码及序号命名。Story 使用各条的发布时间和媒体 ID，文件格式和字节保持原样。上传失败时，可从 /queue 重试，同一 Bot 上的任务会复用已经验证的文件及已确认的发送回执。已归档的任务继续沿用归档时的发送方式、文件名和回执。超过上传上限的文件会留在 Mac，其余文件会继续发送。未完成的任务保留在原媒体库。下载失败或中断时，片段留在本媒体库根目录的 .telegram-video-downloader-social-staging 中。File Manager 的 Video staging 清理目前只处理它能识别的常规视频任务。
 
-新下载的 Instagram 帖子还会尽量生成高清预览卡，展示原帖封面、头像、用户名、地点、发布时间和图片／视频数量，并展开完整帖文。缺失的字段会略去。提取器提供独立媒体配字时，对应图片后的预览卡也会保留该配字。预览优先生成 HEIC，编码不可用时使用高质量 JPEG，作为可保存的图像文件放在回复里，也保存在任务的 .instagram-previews 子目录中。
+Instagram 帖子的高清归档卡将发布者和头像放在主图上方，将完整帖文、地点、发布时间和媒体数量放在主图下方。每条 Story 生成独立的 9:16 归档卡，保留完整画面，在上沿叠加头像、用户名和可取得的发布时间。来源提供音乐标题与艺人时，卡片也会显示这两个字段。缺失的字段会略去。提取器提供独立媒体配字时，对应图片后的预览卡也会保留该配字。预览优先生成 HEIC，编码不可用时使用高质量 JPEG，作为可保存的图像文件放在回复里，也保存在任务的 .instagram-previews 子目录中。若 Bot 在渲染 Story 预览时中断，从 /queue 重试可直接发送已校验的原件，即使 Story 已过期。
 
 卡片使用项目环境中已安装的 Playwright 离线渲染。首次配置可在项目目录运行 `uv sync --locked --no-dev`。

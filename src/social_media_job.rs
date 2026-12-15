@@ -3,8 +3,8 @@
 use crate::config::AppConfig;
 use crate::downloader::{JobProgressSender, JobReport, send_progress};
 use crate::queue::TaskRecord;
-use crate::safe_fs::{EntryIdentity, RootedFs};
-use crate::social_media::{is_instagram_post, max_files_for_url};
+use crate::safe_fs::{BoundFile, EntryIdentity, RootedFs};
+use crate::social_media::{is_instagram_post, is_instagram_story, max_files_for_url};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -21,8 +21,10 @@ const MANIFEST: &str = ".telegram-video-downloader-social-originals.json";
 const SINGLE_REPLY_MANIFEST_VERSION: u32 = 1;
 const INSTAGRAM_ALBUM_MANIFEST_VERSION: u32 = 2;
 const PREVIEW_DIR: &str = ".instagram-previews";
+const STORY_CHECKPOINT: &str = ".instagram-story-recovery.json";
+const STORY_CHECKPOINT_VERSION: u32 = 1;
 const MAX_INSTAGRAM_METADATA: usize = 256 * 1024;
-const MAX_MANIFEST: usize = 32 * 1024;
+const MAX_MANIFEST: usize = 64 * 1024;
 const MAX_HELPER_RESPONSE: usize = 1024;
 const MAX_ALBUM_FILES: usize = 10;
 const MAX_ALBUM_RECEIPT: usize = 512;
@@ -53,6 +55,25 @@ struct Preview {
 struct Original {
     name: String,
     sha256: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct StoryCheckpoint {
+    version: u32,
+    task_id: String,
+    chat_id: i64,
+    message_id: i64,
+    url: String,
+    source_generation: u64,
+    staging_inode: u64,
+    preview_inode: u64,
+    source_staging_name: String,
+    files: Vec<Original>,
+}
+
+struct InstagramPreviewPlan {
+    prefixes: Vec<String>,
+    author: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -150,7 +171,7 @@ pub(crate) async fn run(
     // Preserve the original delivery mode across retries, including v1 archives
     // whose standalone sends may have reached Telegram without a local receipt.
     if originals.version == INSTAGRAM_ALBUM_MANIFEST_VERSION {
-        return deliver_instagram_post(config, task, &root, &archive, &originals, progress).await;
+        return deliver_instagram_album(config, task, &root, &archive, &originals, progress).await;
     }
 
     let mut paths = Vec::with_capacity(originals.files.len());
@@ -412,7 +433,7 @@ fn instagram_attachment_order<'a>(
     attachments
 }
 
-async fn deliver_instagram_post(
+async fn deliver_instagram_album(
     config: &AppConfig,
     task: &TaskRecord,
     root: &RootedFs,
@@ -539,7 +560,7 @@ async fn deliver_instagram_post(
                         phase = rejection.phase_label(),
                         diagnostic = rejection.diagnostic_label(),
                         rpc_code = ?rejection.rpc_code(),
-                        "Telegram Instagram post attachment group failed"
+                        "Telegram Instagram attachment group failed"
                     );
                     if rejection.is_final_send_random_id_duplicate() {
                         // A duplicate random ID can mean Telegram accepted this group before
@@ -656,8 +677,13 @@ async fn download_and_publish(
     let staging_root = root.logical_root_path().join(STAGING_DIR);
     root.create_dir(&staging_root, 0o700)?;
     private_directory_identity(root, &staging_root)?;
+    if is_instagram_story(url)
+        && let Some(originals) = recover_ready_story(root, archive, task, url).await?
+    {
+        return Ok(originals);
+    }
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-    let staging = staging_root.join(format!("{}-{}-{now}", task.id, task.generation));
+    let mut staging = staging_root.join(format!("{}-{}-{now}", task.id, task.generation));
     let staging_identity = root
         .create_dir(&staging, 0o700)?
         .context("Social download staging directory already exists")?;
@@ -666,7 +692,7 @@ async fn download_and_publish(
     let worker_root = root.clone();
     let worker_staging = staging.clone();
     let maximum_files = max_files_for_url(url);
-    let version = if is_instagram_post(url) {
+    let version = if is_instagram_post(url) || is_instagram_story(url) {
         INSTAGRAM_ALBUM_MANIFEST_VERSION
     } else {
         SINGLE_REPLY_MANIFEST_VERSION
@@ -703,19 +729,92 @@ async fn download_and_publish(
     })
     .await
     .context("Social media hashing worker failed")??;
+    let story_plan = if is_instagram_story(url) {
+        Some(instagram_preview_plan(root, &staging, &originals)?)
+    } else {
+        None
+    };
+    let mut checkpoint = None;
+    if let Some(plan) = story_plan.as_ref() {
+        let source_names = originals
+            .files
+            .iter()
+            .map(|original| original.name.clone())
+            .collect::<Vec<_>>();
+        for (index, (original, prefix)) in
+            originals.files.iter_mut().zip(&plan.prefixes).enumerate()
+        {
+            rename_instagram_attachment(root, &staging, original, prefix, index + 1, false)?;
+        }
+        for (source_name, original) in source_names.iter().zip(&originals.files) {
+            rename_instagram_sidecar(root, &staging, source_name, &original.name)?;
+        }
+        let preview_path = staging.join(PREVIEW_DIR);
+        let preview_identity = root
+            .create_dir(&preview_path, 0o700)?
+            .context("Instagram preview directory already exists")?;
+        root.validate_private_bound_directory(
+            &root.bind_entry(&preview_path, false)?,
+            preview_identity,
+            0o700,
+        )?;
+        let story_checkpoint = StoryCheckpoint {
+            version: STORY_CHECKPOINT_VERSION,
+            task_id: task.id.clone(),
+            chat_id: task.chat_id,
+            message_id: task.message_id,
+            url: url.to_owned(),
+            source_generation: task.generation,
+            staging_inode: staging_identity.inode(),
+            preview_inode: preview_identity.inode(),
+            source_staging_name: staging
+                .file_name()
+                .and_then(|name| name.to_str())
+                .context("Social staging directory name is invalid")?
+                .to_owned(),
+            files: originals
+                .files
+                .iter()
+                .map(|file| Original {
+                    name: file.name.clone(),
+                    sha256: file.sha256.clone(),
+                })
+                .collect(),
+        };
+        let body = serde_json::to_vec(&story_checkpoint)?;
+        ensure!(
+            body.len() <= MAX_MANIFEST,
+            "Instagram Story checkpoint exceeds its size limit"
+        );
+        root.create_new_bound_file(&staging.join(STORY_CHECKPOINT), &body, 0o600)?;
+        let ready = ready_story_path(root, task);
+        let source = root.bind_entry(&staging, false)?;
+        let target = root.bind_entry(&ready, false)?;
+        root.rename_via_bound_parents_noreplace_if_identity(&source, &target, staging_identity)?;
+        staging = ready;
+        checkpoint = Some(story_checkpoint);
+    }
+
     if originals.version == INSTAGRAM_ALBUM_MANIFEST_VERSION {
-        let (mut previews, prefix) =
-            prepare_instagram_previews(config, root, &staging, &originals).await?;
-        for (index, original) in originals.files.iter_mut().enumerate() {
-            rename_instagram_attachment(root, &staging, original, &prefix, index + 1, false)?;
+        let (mut previews, prefixes) = if let Some(plan) = story_plan {
+            prepare_instagram_previews_with_plan(config, root, &staging, &originals, plan).await?
+        } else {
+            prepare_instagram_previews(config, root, &staging, &originals).await?
+        };
+        if checkpoint.is_none() {
+            for (index, (original, prefix)) in originals.files.iter_mut().zip(&prefixes).enumerate()
+            {
+                rename_instagram_attachment(root, &staging, original, prefix, index + 1, false)?;
+            }
         }
         for preview in &mut previews {
+            let ordinal = preview.item.unwrap_or(0);
             rename_instagram_attachment(
                 root,
                 &staging.join(PREVIEW_DIR),
                 &mut preview.file,
-                &prefix,
-                preview.item.unwrap_or(0),
+                &prefixes[ordinal.saturating_sub(1)],
+                ordinal,
                 true,
             )?;
         }
@@ -736,7 +835,192 @@ async fn download_and_publish(
     private_directory_identity(root, parent)?;
     let target = root.bind_entry(archive, false)?;
     root.rename_via_bound_parents_noreplace_if_identity(&source, &target, staging_identity)?;
+    if checkpoint.is_some() {
+        remove_story_checkpoint(root, archive, staging_identity)?;
+    }
     Ok(originals)
+}
+
+fn ready_story_path(root: &RootedFs, task: &TaskRecord) -> PathBuf {
+    root.logical_root_path()
+        .join(STAGING_DIR)
+        .join(format!("ready-{}", task.id))
+}
+
+async fn recover_ready_story(
+    root: &RootedFs,
+    archive: &Path,
+    task: &TaskRecord,
+    url: &str,
+) -> Result<Option<Originals>> {
+    let ready = ready_story_path(root, task);
+    let Some(staging_identity) = root.entry_identity_if_parent_exists(&ready)? else {
+        return Ok(None);
+    };
+    let ready_entry = root.bind_entry(&ready, false)?;
+    root.validate_private_bound_directory(&ready_entry, staging_identity, 0o700)?;
+    let checkpoint_path = ready.join(STORY_CHECKPOINT);
+    let checkpoint_file = root
+        .open_bound_file(&checkpoint_path)?
+        .context("Instagram Story recovery checkpoint is missing")?;
+    checkpoint_file.validate_private_single_link(0o600)?;
+    let checkpoint: StoryCheckpoint =
+        serde_json::from_slice(&checkpoint_file.read_limited(MAX_MANIFEST)?)
+            .context("Instagram Story recovery checkpoint is invalid")?;
+    ensure!(
+        checkpoint.version == STORY_CHECKPOINT_VERSION
+            && checkpoint.task_id == task.id
+            && checkpoint.chat_id == task.chat_id
+            && checkpoint.message_id == task.message_id
+            && checkpoint.url == url
+            && checkpoint.source_generation <= task.generation
+            && checkpoint.staging_inode == staging_identity.inode(),
+        "Instagram Story recovery checkpoint belongs to another staging directory or request"
+    );
+    ensure!(
+        valid_name(&checkpoint.source_staging_name)
+            && checkpoint
+                .source_staging_name
+                .starts_with(&format!("{}-{}-", task.id, checkpoint.source_generation)),
+        "Instagram Story recovery checkpoint has an invalid source staging identity"
+    );
+    ensure!(
+        (1..=max_files_for_url(url)).contains(&checkpoint.files.len()),
+        "Instagram Story recovery checkpoint contains an invalid file count"
+    );
+    let worker_root = root.clone();
+    let worker_ready = ready.clone();
+    let files = checkpoint.files;
+    // A cancelled task can leave the blocking hash worker running. Only the
+    // live task may remove staging files or publish the archive.
+    let files = tokio::task::spawn_blocking(move || {
+        let mut names = BTreeSet::new();
+        for expected in &files {
+            ensure!(
+                valid_name(&expected.name)
+                    && names.insert(&expected.name)
+                    && valid_sha256(&expected.sha256),
+                "Instagram Story recovery checkpoint contains invalid file records"
+            );
+            let file = worker_root
+                .open_bound_file(&worker_ready.join(&expected.name))?
+                .context("Instagram Story original is missing")?;
+            ensure!(
+                verified_file_digest(&file)? == expected.sha256,
+                "Instagram Story original changed since its recovery checkpoint"
+            );
+        }
+        Ok::<_, anyhow::Error>(files)
+    })
+    .await
+    .context("Instagram Story recovery worker failed")??;
+    root.validate_private_bound_directory(&ready_entry, staging_identity, 0o700)?;
+    let originals = Originals {
+        version: INSTAGRAM_ALBUM_MANIFEST_VERSION,
+        chat_id: task.chat_id,
+        message_id: task.message_id,
+        url: url.to_owned(),
+        files,
+        previews: Vec::new(),
+    };
+
+    for original in &originals.files {
+        remove_private_sidecar(root, &ready.join(format!("{}.json", original.name)))?;
+    }
+    let preview_path = ready.join(PREVIEW_DIR);
+    let preview_entry = root.bind_entry(&preview_path, false)?;
+    if let Some(current) = root.bound_entry_identity(&preview_entry)? {
+        ensure!(
+            current.is_dir() && current.inode() == checkpoint.preview_inode,
+            "Instagram Story preview directory identity changed during recovery"
+        );
+        root.validate_private_bound_directory(&preview_entry, current, 0o700)?;
+        root.remove_bound_tree_if_identity(&preview_entry, current)?;
+    }
+    write_originals_manifest(root, &ready, &originals, true)?;
+
+    let parent = archive
+        .parent()
+        .context("Social archive parent is missing")?;
+    root.create_dir(parent, 0o700)?;
+    private_directory_identity(root, parent)?;
+    let target = root.bind_entry(archive, false)?;
+    root.rename_via_bound_parents_noreplace_if_identity(&ready_entry, &target, staging_identity)?;
+    remove_story_checkpoint(root, archive, staging_identity)?;
+    Ok(Some(originals))
+}
+
+fn remove_private_sidecar(root: &RootedFs, path: &Path) -> Result<()> {
+    let Some(file) = root.open_bound_file(path)? else {
+        return Ok(());
+    };
+    let policy = file.access_policy()?;
+    ensure!(
+        policy.owner == unsafe { libc::geteuid() } && policy.link_count == 1,
+        "Instagram metadata sidecar is not exclusively owned by the bot user"
+    );
+    let entry = root.bind_entry(path, false)?;
+    root.remove_bound_file_if_identity(&entry, file.identity())
+}
+
+fn remove_story_checkpoint(
+    root: &RootedFs,
+    directory: &Path,
+    expected: EntryIdentity,
+) -> Result<()> {
+    let checkpoint_path = directory.join(STORY_CHECKPOINT);
+    let Some(file) = root.open_bound_file(&checkpoint_path)? else {
+        return Ok(());
+    };
+    file.validate_private_single_link(0o600)?;
+    let checkpoint: StoryCheckpoint = serde_json::from_slice(&file.read_limited(MAX_MANIFEST)?)
+        .context("Instagram Story recovery checkpoint is invalid")?;
+    ensure!(
+        checkpoint.staging_inode == expected.inode(),
+        "Instagram Story checkpoint no longer matches its archive directory"
+    );
+    let entry = root.bind_entry(&checkpoint_path, false)?;
+    root.remove_bound_file_if_identity(&entry, file.identity())
+}
+
+fn write_originals_manifest(
+    root: &RootedFs,
+    directory: &Path,
+    originals: &Originals,
+    replace_existing: bool,
+) -> Result<()> {
+    let body = serde_json::to_vec(originals)?;
+    ensure!(
+        body.len() <= MAX_MANIFEST,
+        "Social media manifest exceeds its size limit"
+    );
+    let path = directory.join(MANIFEST);
+    let Some(existing) = root.open_bound_file(&path)? else {
+        root.create_new_bound_file(&path, &body, 0o600)?;
+        return Ok(());
+    };
+    ensure!(
+        replace_existing,
+        "Social media manifest already exists in staging"
+    );
+    existing.validate_private_single_link(0o600)?;
+    let entry = root.bind_entry(&path, false)?;
+    let temp = directory.join(format!(
+        ".{MANIFEST}.next-{}",
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+    ));
+    root.replace_bound_file_atomically_if_identity(
+        &entry,
+        existing.identity(),
+        &temp,
+        &body,
+        0o600,
+    )?;
+    Ok(())
+}
+
+fn valid_sha256(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 fn verified_original(root: &RootedFs, path: &Path, name: &str) -> Result<Original> {
@@ -750,6 +1034,15 @@ fn verified_original(root: &RootedFs, path: &Path, name: &str) -> Result<Origina
     );
     file.duplicate_std_file()?
         .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    let sha256 = verified_file_digest(&file)?;
+    file.sync_all()?;
+    Ok(Original {
+        name: name.to_owned(),
+        sha256,
+    })
+}
+
+fn verified_file_digest(file: &BoundFile) -> Result<String> {
     file.validate_private_single_link(0o600)?;
     let stamp = file.content_stamp()?;
     ensure!(stamp.0 > 0, "Downloaded media is empty");
@@ -758,11 +1051,7 @@ fn verified_original(root: &RootedFs, path: &Path, name: &str) -> Result<Origina
         stamp == file.content_stamp()?,
         "Downloaded media changed while hashing"
     );
-    file.sync_all()?;
-    Ok(Original {
-        name: name.to_owned(),
-        sha256,
-    })
+    Ok(sha256)
 }
 
 async fn prepare_instagram_previews(
@@ -770,15 +1059,62 @@ async fn prepare_instagram_previews(
     root: &RootedFs,
     staging: &Path,
     originals: &Originals,
-) -> Result<(Vec<Preview>, String)> {
+) -> Result<(Vec<Preview>, Vec<String>)> {
+    let plan = instagram_preview_plan(root, staging, originals)?;
+    prepare_instagram_previews_with_plan(config, root, staging, originals, plan).await
+}
+
+fn instagram_preview_plan(
+    root: &RootedFs,
+    staging: &Path,
+    originals: &Originals,
+) -> Result<InstagramPreviewPlan> {
+    let story = is_instagram_story(&originals.url);
+    let mut metadata = Vec::with_capacity(originals.files.len());
+    for original in &originals.files {
+        let path = staging.join(format!("{}.json", original.name));
+        let Some(file) = root.open_bound_file(&path)? else {
+            metadata.push(InstagramNamingMetadata::default());
+            continue;
+        };
+        let policy = file.access_policy()?;
+        ensure!(
+            policy.owner == unsafe { libc::geteuid() } && policy.link_count == 1,
+            "Instagram metadata sidecar is not exclusively owned by the bot user"
+        );
+        let item = file
+            .read_limited(MAX_INSTAGRAM_METADATA)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .map(|value| InstagramNamingMetadata::from_sidecar(&value, story))
+            .unwrap_or_default();
+        metadata.push(item);
+    }
+    let author = metadata
+        .iter()
+        .find_map(|item| item.username.as_deref())
+        .or_else(|| instagram_story_owner(&originals.url));
+    let prefixes = instagram_attachment_prefixes(originals, &metadata, author, story)?;
+    Ok(InstagramPreviewPlan {
+        prefixes,
+        author: author.map(ToOwned::to_owned),
+    })
+}
+
+async fn prepare_instagram_previews_with_plan(
+    config: &AppConfig,
+    root: &RootedFs,
+    staging: &Path,
+    originals: &Originals,
+    plan: InstagramPreviewPlan,
+) -> Result<(Vec<Preview>, Vec<String>)> {
+    let story = is_instagram_story(&originals.url);
     let files = originals
         .files
         .iter()
         .map(|file| staging.join(&file.name))
         .collect::<Vec<_>>();
     let mut sidecars = Vec::new();
-    let mut author = None;
-    let mut timestamp = None;
     for original in &originals.files {
         let path = staging.join(format!("{}.json", original.name));
         let Some(file) = root.open_bound_file(&path)? else {
@@ -791,70 +1127,39 @@ async fn prepare_instagram_previews(
         );
         let entry = root.bind_entry(&path, false)?;
         sidecars.push((entry, file.identity()));
-        if (author.is_none() || timestamp.is_none())
-            && let Ok(bytes) = file.read_limited(MAX_INSTAGRAM_METADATA)
-            && let Ok(metadata) = serde_json::from_slice::<serde_json::Value>(&bytes)
-        {
-            if author.is_none() {
-                author = metadata
-                    .get("username")
-                    .and_then(serde_json::Value::as_str)
-                    .filter(|username| {
-                        !username.is_empty()
-                            && username.len() <= 30
-                            && !username.starts_with('.')
-                            && username.bytes().all(|byte| {
-                                byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_')
-                            })
-                    })
-                    .map(str::to_owned);
-            }
-            if timestamp.is_none() {
-                timestamp = ["post_date", "date"].into_iter().find_map(|field| {
-                    metadata
-                        .get(field)
-                        .and_then(serde_json::Value::as_str)
-                        .and_then(instagram_filename_time)
-                });
-            }
-        }
     }
-    let shortcode = originals
-        .url
-        .strip_prefix("https://www.instagram.com/p/")
-        .and_then(|path| path.strip_suffix('/'))
-        .filter(|code| {
-            !code.is_empty()
-                && code.len() <= 90
-                && code
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-        })
-        .context("Invalid canonical Instagram post URL")?;
-    let username = author.as_deref().unwrap_or("instagram");
-    let prefix = match timestamp {
-        Some(time) => format!("{username}_{time}_{shortcode}"),
-        None => format!("{username}_{shortcode}"),
-    };
-    if sidecars.is_empty() {
-        return Ok((Vec::new(), prefix));
+    let InstagramPreviewPlan { prefixes, author } = plan;
+    if sidecars.is_empty() && !story {
+        return Ok((Vec::new(), prefixes));
     }
 
-    let avatar = if let Some(author) = author {
-        instagram_preview_avatar(config, &author).await
+    let avatar = if let Some(author) = author.as_deref() {
+        instagram_preview_avatar(config, author).await
     } else {
         None
     };
     let output = staging.join(PREVIEW_DIR);
-    let output_identity = root
-        .create_dir(&output, 0o700)?
-        .context("Instagram preview directory already exists")?;
+    let output_identity = match root.entry_identity_if_parent_exists(&output)? {
+        Some(identity) => {
+            root.validate_private_bound_directory(
+                &root.bind_entry(&output, false)?,
+                identity,
+                0o700,
+            )?;
+            identity
+        }
+        None => root
+            .create_dir(&output, 0o700)?
+            .context("Instagram preview directory was not created")?,
+    };
     let result = crate::social_media::render_instagram_preview(
         config,
         staging,
         &output,
         &files,
         avatar.as_ref().map(|(_, path)| path.as_path()),
+        story,
+        author.as_deref(),
     )
     .await;
     // gallery-dl's sidecars may contain temporary CDN URLs. Only the rendered cards
@@ -868,7 +1173,7 @@ async fn prepare_instagram_previews(
             let worker_output = output.clone();
             let original_count = originals.files.len();
             tokio::task::spawn_blocking(move || {
-                collect_instagram_previews(&worker_root, &worker_output, original_count)
+                collect_instagram_previews(&worker_root, &worker_output, original_count, story)
             })
             .await
             .context("Instagram preview verification worker failed")?
@@ -876,16 +1181,140 @@ async fn prepare_instagram_previews(
         Err(error) => Err(error),
     };
     match result {
-        Ok(previews) => Ok((previews, prefix)),
+        Ok(previews) => Ok((previews, prefixes)),
         Err(_) => {
             tracing::warn!(
                 "Instagram preview could not be generated; original files will still be delivered"
             );
             let output_entry = root.bind_entry(&output, false)?;
             root.remove_bound_tree_if_identity(&output_entry, output_identity)?;
-            Ok((Vec::new(), prefix))
+            Ok((Vec::new(), prefixes))
         }
     }
+}
+
+#[derive(Default)]
+struct InstagramNamingMetadata {
+    username: Option<String>,
+    time: Option<String>,
+    media_id: Option<String>,
+}
+
+impl InstagramNamingMetadata {
+    fn from_sidecar(value: &serde_json::Value, story: bool) -> Self {
+        let time_keys: &[&str] = if story {
+            &["date"]
+        } else {
+            &["post_date", "date"]
+        };
+        Self {
+            username: [value.get("username"), value.pointer("/user/username")]
+                .into_iter()
+                .flatten()
+                .filter_map(serde_json::Value::as_str)
+                .find(|username| valid_instagram_username(username))
+                .map(str::to_owned),
+            time: time_keys
+                .iter()
+                .find_map(|&field| value.get(field)?.as_str().and_then(instagram_filename_time)),
+            media_id: if story {
+                value.get("media_id").and_then(|id| {
+                    id.as_str()
+                        .filter(|id| valid_instagram_story_id(id))
+                        .map(str::to_owned)
+                        .or_else(|| id.as_u64().map(|id| id.to_string()))
+                })
+            } else {
+                None
+            },
+        }
+    }
+}
+
+fn valid_instagram_username(username: &str) -> bool {
+    !username.is_empty()
+        && username.len() <= 30
+        && !username.starts_with('.')
+        && username
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_'))
+}
+
+fn valid_instagram_story_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 24 && id.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn instagram_story_owner(url: &str) -> Option<&str> {
+    let (owner, remainder) = url
+        .strip_prefix("https://www.instagram.com/stories/")?
+        .split_once('/')?;
+    (valid_instagram_username(owner) && (owner != "highlights" || remainder.is_empty()))
+        .then_some(owner)
+}
+
+fn instagram_story_id(url: &str) -> Option<&str> {
+    let id = if let Some(path) = url.strip_prefix("https://www.instagram.com/stories/") {
+        let (owner, remainder) = path.split_once('/')?;
+        if owner == "highlights" {
+            return None;
+        }
+        remainder.strip_suffix('/')?
+    } else {
+        url.split_once("?story_media_id=")?.1
+    };
+    valid_instagram_story_id(id).then_some(id)
+}
+
+fn instagram_attachment_prefixes(
+    originals: &Originals,
+    metadata: &[InstagramNamingMetadata],
+    author: Option<&str>,
+    story: bool,
+) -> Result<Vec<String>> {
+    let username = author.unwrap_or("instagram");
+    if story {
+        return Ok(originals
+            .files
+            .iter()
+            .zip(metadata)
+            .map(|(file, item)| {
+                let owner = item.username.as_deref().unwrap_or(username);
+                let mut prefix = owner.to_owned();
+                if let Some(time) = &item.time {
+                    prefix.push('_');
+                    prefix.push_str(time);
+                }
+                prefix.push_str("_story");
+                let filename_id = Path::new(&file.name)
+                    .file_stem()
+                    .and_then(|name| name.to_str())
+                    .and_then(|stem| stem.split_once('-').map(|(_, id)| id))
+                    .filter(|id| valid_instagram_story_id(id));
+                if let Some(id) = item
+                    .media_id
+                    .as_deref()
+                    .or(filename_id)
+                    .or_else(|| instagram_story_id(&originals.url))
+                {
+                    prefix.push('_');
+                    prefix.push_str(id);
+                }
+                prefix
+            })
+            .collect());
+    }
+
+    let shortcode = originals
+        .url
+        .strip_prefix("https://www.instagram.com/p/")
+        .and_then(|path| path.strip_suffix('/'))
+        .filter(|code| is_instagram_post(&originals.url) && !code.is_empty())
+        .context("Invalid canonical Instagram post URL")?;
+    let prefix = match metadata.iter().find_map(|item| item.time.as_deref()) {
+        Some(time) => format!("{username}_{time}_{shortcode}"),
+        None => format!("{username}_{shortcode}"),
+    };
+    Ok(vec![prefix; originals.files.len()])
 }
 
 fn instagram_filename_time(text: &str) -> Option<String> {
@@ -937,6 +1366,27 @@ fn rename_instagram_attachment(
     Ok(())
 }
 
+fn rename_instagram_sidecar(
+    root: &RootedFs,
+    directory: &Path,
+    source_name: &str,
+    destination_name: &str,
+) -> Result<()> {
+    let source_path = directory.join(format!("{source_name}.json"));
+    let destination_path = directory.join(format!("{destination_name}.json"));
+    let Some(file) = root.open_bound_file(&source_path)? else {
+        return Ok(());
+    };
+    let policy = file.access_policy()?;
+    ensure!(
+        policy.owner == unsafe { libc::geteuid() } && policy.link_count == 1,
+        "Instagram metadata sidecar is not exclusively owned by the bot user"
+    );
+    let source = root.bind_entry(&source_path, false)?;
+    let destination = root.bind_entry(&destination_path, false)?;
+    root.rename_via_bound_parents_noreplace_if_identity(&source, &destination, file.identity())
+}
+
 async fn instagram_preview_avatar(
     config: &AppConfig,
     username: &str,
@@ -944,16 +1394,28 @@ async fn instagram_preview_avatar(
     let url = crate::social_media::canonicalize_url(&format!(
         "https://www.instagram.com/{username}/avatar/"
     ))?;
-    let directory = tempfile::tempdir().ok()?;
-    let files = tokio::time::timeout(
+    let directory = private_instagram_avatar_directory().ok()?;
+    let files = match tokio::time::timeout(
         Duration::from_secs(15),
         crate::social_media::download(config, &url, directory.path()),
     )
     .await
-    .ok()?
-    .ok()?;
+    {
+        Ok(Ok(files)) => files,
+        _ => {
+            tracing::warn!("Instagram preview avatar lookup did not finish successfully");
+            return None;
+        }
+    };
     let [file] = <[PathBuf; 1]>::try_from(files).ok()?;
     Some((directory, file))
+}
+
+fn private_instagram_avatar_directory() -> std::io::Result<tempfile::TempDir> {
+    // The offline renderer only opens avatar files in owner-private directories.
+    tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
 }
 
 fn preview_file_extension(name: &str) -> bool {
@@ -967,6 +1429,7 @@ fn collect_instagram_previews(
     root: &RootedFs,
     directory: &Path,
     original_count: usize,
+    story: bool,
 ) -> Result<Vec<Preview>> {
     let mut cards = BTreeMap::new();
     for entry in std::fs::read_dir(directory)? {
@@ -1011,10 +1474,17 @@ fn collect_instagram_previews(
             },
         );
     }
-    ensure!(
-        cards.contains_key(&None),
-        "Instagram post preview is missing"
-    );
+    if story {
+        ensure!(
+            !cards.is_empty() && !cards.contains_key(&None),
+            "Instagram Story previews are missing or invalid"
+        );
+    } else {
+        ensure!(
+            cards.contains_key(&None),
+            "Instagram post preview is missing"
+        );
+    }
     Ok(cards.into_values().collect())
 }
 
@@ -1040,7 +1510,9 @@ fn load_originals(
     file.validate_private_single_link(0o600)?;
     let originals: Originals = serde_json::from_slice(&file.read_limited(MAX_MANIFEST)?)
         .context("Saved social media manifest is invalid")?;
-    let is_album = originals.version == INSTAGRAM_ALBUM_MANIFEST_VERSION && is_instagram_post(url);
+    let story = is_instagram_story(url);
+    let is_album =
+        originals.version == INSTAGRAM_ALBUM_MANIFEST_VERSION && (is_instagram_post(url) || story);
     ensure!(
         (originals.version == SINGLE_REPLY_MANIFEST_VERSION || is_album)
             && originals.chat_id == task.chat_id
@@ -1063,7 +1535,7 @@ fn load_originals(
         originals.previews.is_empty()
             || (is_album
                 && originals.previews.len() <= originals.files.len() + 1
-                && originals.previews[0].item.is_none()
+                && (story == originals.previews[0].item.is_some())
                 && originals
                     .previews
                     .windows(2)
@@ -1581,6 +2053,300 @@ mod tests {
         request.image_document = None;
         let legacy = serde_json::to_value(&request).unwrap();
         assert!(legacy.get("image_document").is_none());
+    }
+
+    #[test]
+    fn instagram_avatar_directory_matches_the_renderer_access_policy() {
+        let directory = private_instagram_avatar_directory().unwrap();
+        let metadata = std::fs::symlink_metadata(directory.path()).unwrap();
+        assert!(metadata.is_dir());
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
+    }
+
+    #[test]
+    fn instagram_story_uses_each_media_date_and_stable_source_id() {
+        let mut originals = Originals {
+            version: INSTAGRAM_ALBUM_MANIFEST_VERSION,
+            chat_id: 100,
+            message_id: 200,
+            url: "https://www.instagram.com/stories/archivist/".into(),
+            files: ["001-111.jpg", "002-222.mp4"]
+                .into_iter()
+                .map(|name| Original {
+                    name: name.into(),
+                    sha256: "a".repeat(64),
+                })
+                .collect(),
+            previews: Vec::new(),
+        };
+        let photo = InstagramNamingMetadata::from_sidecar(
+            &serde_json::json!({
+                "user": {"username":"archivist"},
+                "post_date": "2026-12-16 15:04:05",
+                "date": "2026-12-14 10:24:36",
+                "media_id": 111,
+            }),
+            true,
+        );
+        assert_eq!(photo.username.as_deref(), Some("archivist"));
+        assert!(
+            InstagramNamingMetadata::from_sidecar(
+                &serde_json::json!({"post_date": "2026-12-16 15:04:05"}),
+                true,
+            )
+            .time
+            .is_none()
+        );
+        let video = InstagramNamingMetadata::from_sidecar(
+            &serde_json::json!({
+                "date": "2026-12-15T17:08:09Z",
+                "media_id": "../../something",
+            }),
+            true,
+        );
+        assert_eq!(
+            instagram_attachment_prefixes(
+                &originals,
+                &[photo, video],
+                instagram_story_owner(&originals.url),
+                true,
+            )
+            .unwrap(),
+            [
+                "archivist_20261214-102436_story_111",
+                "archivist_20261215-170809_story_222",
+            ]
+        );
+
+        let highlight = "https://www.instagram.com/stories/highlights/333/";
+        assert_eq!(instagram_story_owner(highlight), None);
+        assert_eq!(instagram_story_id(highlight), None);
+        originals.url = "https://www.instagram.com/s/aGlnaGxpZ2h0MTIz?story_media_id=333".into();
+        originals.files.pop();
+        originals.files[0].name = "001.jpg".into();
+        assert_eq!(
+            instagram_attachment_prefixes(
+                &originals,
+                &[InstagramNamingMetadata::default()],
+                None,
+                true,
+            )
+            .unwrap(),
+            ["instagram_story_333"]
+        );
+    }
+
+    #[tokio::test]
+    async fn instagram_story_preparation_collects_the_card_and_removes_raw_metadata() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = RootedFs::new(directory.path()).unwrap();
+        let staging = root.logical_root_path().join("staging");
+        root.create_dir(&staging, 0o700).unwrap();
+        let mock_uv = root.logical_root_path().join("mock-uv");
+        std::fs::write(
+            &mock_uv,
+            r#"#!/bin/sh
+story=
+output=
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --story) story=yes; shift ;;
+        --output-dir) output="$2"; shift 2 ;;
+        --files) shift; break ;;
+        *) shift ;;
+    esac
+done
+[ "$story" = yes ] && [ "$#" -eq 1 ] && [ "$1" = 001.jpg ] || exit 1
+printf 'synthetic card' > "$output/item-001.jpg"
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&mock_uv, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut config = AppConfig::for_test();
+        config.tools.uv = mock_uv;
+        let media = staging.join("001.jpg");
+        let sidecar = staging.join("001.jpg.json");
+        root.create_new_bound_file(&media, b"original bytes", 0o600)
+            .unwrap();
+        root.create_new_bound_file(
+            &sidecar,
+            br#"{"date":"2026-12-15 12:02:03","media_id":"456"}"#,
+            0o600,
+        )
+        .unwrap();
+        let originals = Originals {
+            version: INSTAGRAM_ALBUM_MANIFEST_VERSION,
+            chat_id: 100,
+            message_id: 200,
+            url: "https://www.instagram.com/s/aGlnaGxpZ2h0MTIz?story_media_id=456".into(),
+            files: vec![verified_original(&root, &media, "001.jpg").unwrap()],
+            previews: Vec::new(),
+        };
+        let (previews, prefixes) = prepare_instagram_previews(&config, &root, &staging, &originals)
+            .await
+            .unwrap();
+        assert_eq!(prefixes, ["instagram_20261215-120203_story_456"]);
+        assert_eq!(previews.len(), 1);
+        assert_eq!(previews[0].item, Some(1));
+        assert_eq!(std::fs::read(media).unwrap(), b"original bytes");
+        assert!(!sidecar.exists());
+    }
+
+    #[tokio::test]
+    async fn interrupted_story_render_recovers_hashed_originals_without_network() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = RootedFs::new(directory.path()).unwrap();
+        let staging_root = root.logical_root_path().join(STAGING_DIR);
+        root.create_dir(&staging_root, 0o700).unwrap();
+        let mut task = TaskRecord::new(
+            "u300-0".into(),
+            100,
+            20,
+            300,
+            Some(20),
+            0,
+            JobRequest::Social {
+                url: "https://www.instagram.com/stories/archivist/456/".into(),
+            },
+        );
+        task.generation = 2;
+        let url = task.original_url.clone();
+        let ready = ready_story_path(&root, &task);
+        let staging_identity = root.create_dir(&ready, 0o700).unwrap().unwrap();
+        let preview = ready.join(PREVIEW_DIR);
+        let preview_identity = root.create_dir(&preview, 0o700).unwrap().unwrap();
+        let original_name = "archivist_20261215-120203_story_456_001.jpg";
+        let original_path = ready.join(original_name);
+        root.create_new_bound_file(&original_path, b"original story bytes", 0o600)
+            .unwrap();
+        let original = verified_original(&root, &original_path, original_name).unwrap();
+        let sidecar_path = ready.join(format!("{original_name}.json"));
+        root.create_new_bound_file(
+            &sidecar_path,
+            br#"{"media_url":"https://cdn.example/private-token","date":"2026-12-15 12:02:03"}"#,
+            0o644,
+        )
+        .unwrap();
+        root.create_new_bound_file(&preview.join("item-001.jpg"), b"partial preview", 0o600)
+            .unwrap();
+        let checkpoint = StoryCheckpoint {
+            version: STORY_CHECKPOINT_VERSION,
+            task_id: task.id.clone(),
+            chat_id: task.chat_id,
+            message_id: task.message_id,
+            url: url.clone(),
+            source_generation: 1,
+            staging_inode: staging_identity.inode(),
+            preview_inode: preview_identity.inode(),
+            source_staging_name: format!("{}-1-123", task.id),
+            files: vec![original],
+        };
+        root.create_new_bound_file(
+            &ready.join(STORY_CHECKPOINT),
+            &serde_json::to_vec(&checkpoint).unwrap(),
+            0o600,
+        )
+        .unwrap();
+
+        let archive = root.logical_root_path().join(ARCHIVE_DIR).join(&task.id);
+        let recovered = recover_ready_story(&root, &archive, &task, &url)
+            .await
+            .unwrap()
+            .expect("ready Story should recover");
+
+        assert!(recovered.previews.is_empty());
+        assert_eq!(recovered.files.len(), 1);
+        assert_eq!(
+            std::fs::read(archive.join(original_name)).unwrap(),
+            b"original story bytes"
+        );
+        assert!(!archive.join(STORY_CHECKPOINT).exists());
+        assert!(!archive.join(format!("{original_name}.json")).exists());
+        assert!(!archive.join(PREVIEW_DIR).exists());
+        assert_eq!(std::fs::read_dir(&archive).unwrap().count(), 2);
+        let published_manifest = std::fs::read(archive.join(MANIFEST)).unwrap();
+        assert!(!String::from_utf8_lossy(&published_manifest).contains("cdn.example"));
+        let loaded = load_originals(&root, &archive, &task, &url).unwrap();
+        assert!(loaded.previews.is_empty());
+    }
+
+    #[test]
+    fn instagram_story_archive_pairs_each_original_with_its_card() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = RootedFs::new(directory.path()).unwrap();
+        let archive = root.logical_root_path().join("stories");
+        root.create_dir(&archive, 0o700).unwrap();
+        root.create_dir(&archive.join(PREVIEW_DIR), 0o700).unwrap();
+        let url = "https://www.instagram.com/stories/archivist/";
+        let task = TaskRecord::new(
+            "u200-0".into(),
+            100,
+            20,
+            200,
+            Some(20),
+            0,
+            JobRequest::Social { url: url.into() },
+        );
+        let originals = Originals {
+            version: INSTAGRAM_ALBUM_MANIFEST_VERSION,
+            chat_id: task.chat_id,
+            message_id: task.message_id,
+            url: url.into(),
+            files: vec![
+                Original {
+                    name: "archivist_story_111_001.jpg".into(),
+                    sha256: "a".repeat(64),
+                },
+                Original {
+                    name: "archivist_story_222_002.mp4".into(),
+                    sha256: "b".repeat(64),
+                },
+            ],
+            previews: vec![
+                Preview {
+                    file: Original {
+                        name: "archivist_story_111_001-preview.heic".into(),
+                        sha256: "c".repeat(64),
+                    },
+                    item: Some(1),
+                },
+                Preview {
+                    file: Original {
+                        name: "archivist_story_222_002-preview.jpg".into(),
+                        sha256: "d".repeat(64),
+                    },
+                    item: Some(2),
+                },
+            ],
+        };
+        root.create_new_bound_file(
+            &archive.join(MANIFEST),
+            &serde_json::to_vec(&originals).unwrap(),
+            0o600,
+        )
+        .unwrap();
+        let loaded = load_originals(&root, &archive, &task, url).unwrap();
+        let attachments = instagram_attachment_order(&task, &archive, &loaded);
+        assert_eq!(
+            attachments
+                .iter()
+                .map(|attachment| attachment.file.name.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "archivist_story_111_001.jpg",
+                "archivist_story_111_001-preview.heic",
+                "archivist_story_222_002.mp4",
+                "archivist_story_222_002-preview.jpg",
+            ]
+        );
+        assert_eq!(
+            attachments
+                .iter()
+                .map(|attachment| attachment.random_id)
+                .collect::<BTreeSet<_>>()
+                .len(),
+            attachments.len(),
+        );
     }
 
     #[test]

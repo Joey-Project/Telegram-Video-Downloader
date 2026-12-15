@@ -15,7 +15,9 @@ import stat
 import subprocess
 import sys
 import tempfile
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable
+from contextlib import suppress
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +29,7 @@ MAX_CARD_BYTES = 24 * 1024 * 1024
 MAX_CAPTION_BYTES = 32 * 1024
 MAX_FIELD_BYTES = 4 * 1024
 MAX_FILES = 100
+MAX_TOTAL_CARD_BYTES = MAX_FILES * MAX_CARD_BYTES
 CSS_WIDTH = 720
 FFMPEG_TIMEOUT_SECONDS = 12
 SIPS_TIMEOUT_SECONDS = 12
@@ -38,6 +41,7 @@ MEDIA_EXTENSIONS = frozenset(
 PHOTO_EXTENSIONS = frozenset({"avif", "gif", "jpeg", "jpg", "png", "webp"})
 VIDEO_EXTENSIONS = frozenset({"mkv", "mov", "mp4", "webm"})
 _ITEM_NAME = re.compile(r"item-[0-9]{3,3}\.(?:heic|jpg)\Z")
+_USERNAME = re.compile(r"[A-Za-z0-9._]{1,30}\Z")
 
 
 class PreviewError(ValueError):
@@ -83,7 +87,10 @@ def _text(value: object, limit: int) -> str | None:
         return None
     if not isinstance(value, str):
         return None
-    encoded = value.encode("utf-8", errors="strict")
+    try:
+        encoded = value.encode("utf-8", errors="strict")
+    except UnicodeEncodeError:
+        raise PreviewError("metadata text is invalid") from None
     if len(encoded) > limit:
         raise PreviewError("metadata text exceeds its size limit")
     # Keep caption line breaks and tabs while removing terminal and markup controls.
@@ -259,10 +266,10 @@ def _card_html(
     media_summary: str | None = None,
 ) -> str:
     if ordinal is None:
-        title = "POST RECORD"
+        archive_label = "POST ARCHIVE"
         caption_label = "Original post caption"
     else:
-        title = f"IMAGE {ordinal:03} · CAPTION RECORD"
+        archive_label = f"IMAGE {ordinal:03} · ARCHIVE"
         caption_label = "Image caption"
     metadata_rows = []
     if metadata.published_at:
@@ -293,39 +300,160 @@ def _card_html(
 *{{box-sizing:border-box}} body{{margin:0;width:{CSS_WIDTH}px;background:#e9e4da;color:#202b30;
 font-family:-apple-system,BlinkMacSystemFont,"Avenir Next","Helvetica Neue",Arial,sans-serif}}
 .sheet{{width:{CSS_WIDTH}px;padding:28px;background:#f7f5ef;border:1px solid #d5cec1}}
-.eyebrow{{font-size:12px;letter-spacing:2.2px;text-transform:uppercase;color:#687b76;
-font-weight:700;padding-bottom:18px;border-bottom:1px solid #d9d4ca}}
-.identity{{display:flex;align-items:center;gap:14px;padding:22px 0 18px}}
-.avatar{{width:58px;height:58px;flex:0 0 58px;border-radius:50%;object-fit:cover;
+.identity{{display:flex;align-items:center;gap:12px;padding:14px 0}}
+.avatar{{width:48px;height:48px;flex:0 0 48px;border-radius:50%;object-fit:cover;
 background:#d8dfd6}}
 .avatar-empty{{border:1px solid #c2c9bf}}
-.name{{font-size:21px;line-height:1.2;font-weight:700}}
+.name{{font-size:19px;line-height:1.2;font-weight:700}}
 .handle{{margin-top:4px;color:#687b76;font-size:15px}}
-.metadata{{display:flex;gap:20px;padding:14px 0 18px;border-top:1px solid #e2ddd3}}
+.metadata{{display:flex;gap:20px;padding:16px 2px 4px;border-top:1px solid #e2ddd3}}
 .datum{{min-width:0;flex:1}}
 .label{{display:block;color:#71817b;font-size:10px;letter-spacing:1.5px;
 text-transform:uppercase;font-weight:700;margin-bottom:5px}}
 .value{{font-size:14px;line-height:1.35;overflow-wrap:anywhere}}
-.facts{{padding:0 0 16px;color:#52635d;font-size:13px;font-weight:650;letter-spacing:.2px}}
-.hero-wrap{{width:100%;min-height:120px;max-height:640px;background:#d8d4ca;display:flex;
-align-items:center;justify-content:center;overflow:hidden}}
-.hero{{display:block;max-width:100%;max-height:640px;
+.facts{{padding:14px 2px 0;color:#52635d;font-size:13px;font-weight:650;letter-spacing:.2px}}
+.hero-wrap{{width:calc(100% + 56px);margin-left:-28px;min-height:120px;max-height:1200px;
+background:#d8d4ca;display:flex;align-items:center;justify-content:center;overflow:hidden}}
+.hero{{display:block;max-width:100%;max-height:1200px;
 width:auto;height:auto;object-fit:contain}}
 .unavailable{{width:100%;padding:50px 20px;text-align:center;color:#58645e}}
-.caption-block{{padding:22px 2px 18px}} .caption-label{{font-size:11px;letter-spacing:1.7px;
+.caption-block{{padding:22px 2px 14px}} .caption-label{{font-size:11px;letter-spacing:1.7px;
 text-transform:uppercase;color:#71817b;font-weight:700;margin-bottom:12px}}
 .caption{{font-size:16px;line-height:1.58;white-space:pre-wrap;overflow-wrap:anywhere}}
-.source{{margin-top:12px;padding-top:14px;border-top:1px solid #e2ddd3;color:#75817d;
-font-size:11px;line-height:1.4;overflow-wrap:anywhere}}
+.source{{display:flex;justify-content:space-between;gap:16px;margin-top:12px;padding:14px 2px 0;
+border-top:1px solid #e2ddd3;color:#75817d;font-size:10px;line-height:1.4;overflow-wrap:anywhere}}
+.archive-label{{flex:0 0 auto;color:#687b76;letter-spacing:1.3px;font-weight:700}}
 </style></head><body><main class="sheet">
-<div class="eyebrow">{_escape(title)}</div>
 {_identity_html(metadata, avatar_uri)}
-{metadata_html}
-{facts_html}
 <div class="hero-wrap">{hero}</div>
 <section class="caption-block"><div class="caption-label">{_escape(caption_label)}</div>
 <div class="caption">{caption_html}</div></section>
-<footer class="source">Source record · {source}</footer>
+{metadata_html}
+{facts_html}
+<footer class="source"><span class="archive-label">{_escape(archive_label)}</span>
+<span>Source record · {source}</span></footer>
+</main></body></html>"""
+
+
+def _story_metadata(value: dict[str, Any] | None, fallback_username: str | None) -> PostMetadata:
+    source = value if isinstance(value, dict) else {}
+    normalized: dict[str, str] = {}
+    # Story cards render only identity and per-item date; leave captions and URLs unread.
+    limits = {
+        "username": MAX_FIELD_BYTES,
+        "fullname": MAX_FIELD_BYTES,
+        "date": MAX_FIELD_BYTES,
+    }
+    for key, limit in limits.items():
+        try:
+            text = _text(source.get(key), limit)
+        except PreviewError:
+            continue
+        if text:
+            normalized[key] = text
+
+    # Story sidecars can inherit an aggregate post_date from a related Reel. The
+    # per-media `date` is the only Story timestamp rendered here. `media_url` is
+    # intentionally discarded; preview pixels always come from the local file.
+    metadata = PostMetadata.from_mapping(normalized)
+    if metadata.username is None and fallback_username is not None:
+        metadata = replace(metadata, username=fallback_username)
+    return metadata
+
+
+def _story_music(value: dict[str, Any] | None) -> str | None:
+    if not isinstance(value, dict):
+        return None
+    try:
+        title = _text(value.get("audio_title"), 80)
+    except PreviewError:
+        return None
+    artist_value = value.get("audio_artist")
+    if isinstance(artist_value, str):
+        artists = [artist_value]
+    elif isinstance(artist_value, list) and 0 < len(artist_value) <= 4:
+        artists = artist_value
+    else:
+        return None
+    try:
+        safe_artists = [_text(artist, 80) for artist in artists]
+    except PreviewError:
+        return None
+    if not title or any(artist is None for artist in safe_artists):
+        return None
+    artist = ", ".join(artist for artist in safe_artists if artist is not None)
+    if not artist or len(f"{artist} · {title}".encode()) > 160:
+        return None
+    return f"{artist} · {title}"
+
+
+def _story_card_html(
+    metadata: PostMetadata,
+    hero_uri: str | None,
+    avatar_uri: str | None,
+    *,
+    ordinal: int,
+    total: int,
+    music: str | None = None,
+) -> str:
+    hero = (
+        f'<img class="story-image" src="{html.escape(hero_uri, quote=True)}" alt="">'
+        if hero_uri
+        else '<div class="story-image unavailable">Local media preview unavailable</div>'
+    )
+    display_name = metadata.fullname or (f"@{metadata.username}" if metadata.username else None)
+    name = _escape(display_name, "Creator unavailable")
+    if avatar_uri:
+        avatar = f'<img class="avatar" src="{html.escape(avatar_uri, quote=True)}" alt="">'
+    else:
+        avatar = '<div class="avatar avatar-empty" aria-hidden="true"></div>'
+    details = ""
+    if metadata.fullname and metadata.username:
+        details += f'<div class="story-handle">@{_escape(metadata.username)}</div>'
+    if metadata.published_at:
+        details += f'<div class="story-time">{_escape(metadata.published_at)}</div>'
+    music_html = f'<div class="story-music">{_escape(music)}</div>' if music else ""
+    theme = "has-media" if hero_uri else "media-missing"
+    return f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width={CSS_WIDTH}">
+<style>
+*{{box-sizing:border-box}} body{{margin:0;width:{CSS_WIDTH}px;height:1280px;
+background:#e9e4da;color:#202b30;
+font-family:-apple-system,BlinkMacSystemFont,"Avenir Next","Helvetica Neue",Arial,sans-serif}}
+.story-sheet{{position:relative;width:{CSS_WIDTH}px;height:1280px;overflow:hidden;
+background:#f7f5ef;border:1px solid #d5cec1}}
+.story-image{{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;
+background:#f7f5ef;display:block}}
+.unavailable{{display:flex;align-items:center;justify-content:center;padding:30px;text-align:center;
+color:#58645e;font-size:18px}}
+.top-shade{{position:absolute;z-index:1;top:0;left:0;right:0;height:82px;
+background:linear-gradient(180deg,rgba(22,31,31,.62) 0%,rgba(22,31,31,.22) 72%,transparent 100%);
+pointer-events:none}}
+.story-top{{position:absolute;z-index:2;top:12px;left:18px;right:18px;display:flex;
+align-items:flex-start;justify-content:space-between;gap:14px;color:#fff}}
+.creator{{display:flex;align-items:center;gap:10px;min-width:0;max-width:455px;
+text-shadow:0 1px 4px rgba(0,0,0,.65)}}
+.avatar{{width:40px;height:40px;flex:0 0 40px;border-radius:50%;object-fit:cover;
+border:1.5px solid rgba(255,255,255,.94);background:#d8dfd6}}
+.avatar-empty{{border-color:rgba(255,255,255,.7)}}
+.creator-lines{{min-width:0;max-width:390px}}
+.creator-name{{font-size:15px;line-height:18px;font-weight:700;white-space:nowrap;
+overflow:hidden;text-overflow:ellipsis}}
+.story-handle,.story-time,.story-music{{font-size:11px;line-height:14px;white-space:nowrap;
+overflow:hidden;text-overflow:ellipsis;opacity:.94}}
+.story-time{{font-variant-numeric:tabular-nums}}
+.story-music{{max-width:390px;font-size:10px;opacity:.82}}
+.archive-mark{{flex:0 0 auto;padding:5px 8px;border:1px solid rgba(248,245,237,.72);
+border-radius:4px;background:rgba(248,245,237,.82);color:#30413d;text-shadow:none;
+font-size:9px;line-height:12px;font-weight:750;letter-spacing:1px;text-transform:uppercase;
+font-variant-numeric:tabular-nums}}
+.media-missing .creator,.media-missing .archive-mark{{color:#30413d;text-shadow:none}}
+.media-missing .top-shade{{display:none}}
+</style></head><body><main class="sheet story-sheet {theme}">
+{hero}<div class="top-shade"></div>
+<header class="story-top"><div class="creator">{avatar}<div class="creator-lines">
+<div class="creator-name">{name}</div>{details}{music_html}</div></div>
+<div class="archive-mark">Local archive · {ordinal:03} / {total:03}</div></header>
 </main></body></html>"""
 
 
@@ -418,6 +546,8 @@ def _media_frame(
         return _frame_from_descriptor(ffmpeg, descriptor, info.st_size, destination)
     finally:
         os.close(descriptor)
+        with suppress(FileNotFoundError):
+            destination.unlink()
 
 
 def _avatar_frame(ffmpeg: Path, avatar: Path | None, temporary_dir: Path) -> bytes | None:
@@ -440,6 +570,8 @@ def _avatar_frame(ffmpeg: Path, avatar: Path | None, temporary_dir: Path) -> byt
             )
         finally:
             os.close(descriptor)
+            with suppress(FileNotFoundError):
+                (temporary_dir / "avatar.png").unlink()
     except PreviewError:
         return None
     finally:
@@ -513,8 +645,13 @@ def _output_name(stem: str, extension: str) -> str:
 
 
 async def _capture_cards(
-    cards: list[PreviewCard], chrome: Path, temporary_dir: Path, sips: Path | None
-) -> list[RenderedCard]:
+    cards: Iterable[PreviewCard],
+    chrome: Path,
+    temporary_dir: Path,
+    sips: Path | None,
+    *,
+    on_rendered: Callable[[RenderedCard], None] | None = None,
+) -> list[RenderedCard] | list[str]:
     try:
         from playwright.async_api import async_playwright
     except Exception:
@@ -554,6 +691,7 @@ async def _capture_cards(
             await context.route(re.compile(r"^(?!data:)"), deny_external)
             page = await context.new_page()
             rendered: list[RenderedCard] = []
+            rendered_names: list[str] = []
             for card in cards:
                 try:
                     await page.set_content(card.html, wait_until="load", timeout=PAGE_TIMEOUT_MS)
@@ -564,13 +702,22 @@ async def _capture_cards(
                     )
                     card_element = page.locator(".sheet")
                     png = await card_element.screenshot(type="png", animations="disabled")
-                    if not isinstance(png, bytes) or not png.startswith(b"\x89PNG\r\n\x1a\n"):
+                    if (
+                        not isinstance(png, bytes)
+                        or len(png) > MAX_CARD_BYTES
+                        or not png.startswith(b"\x89PNG\r\n\x1a\n")
+                    ):
                         raise PreviewError("browser returned an invalid preview image")
                     heic = await asyncio.to_thread(
                         _convert_heic, png, sips, temporary_dir, card.stem
                     )
                     if heic is not None:
-                        rendered.append(RenderedCard(_output_name(card.stem, "heic"), heic))
+                        output = RenderedCard(_output_name(card.stem, "heic"), heic)
+                        if on_rendered is None:
+                            rendered.append(output)
+                        else:
+                            on_rendered(output)
+                            rendered_names.append(output.filename)
                         continue
                     jpeg = await card_element.screenshot(
                         type="jpeg", quality=94, animations="disabled"
@@ -579,13 +726,22 @@ async def _capture_cards(
                         raise PreviewError("browser returned an invalid preview image")
                     if len(jpeg) > MAX_CARD_BYTES:
                         raise PreviewError("preview image exceeds its size limit")
-                    rendered.append(RenderedCard(_jpeg_name(card.stem), jpeg))
+                    output = RenderedCard(_jpeg_name(card.stem), jpeg)
+                    if on_rendered is None:
+                        rendered.append(output)
+                    else:
+                        on_rendered(output)
+                        rendered_names.append(output.filename)
                 except PreviewError:
                     raise
                 except Exception:
                     raise PreviewError("preview rendering failed") from None
+                finally:
+                    for suffix in ("capture.png", "capture.heic"):
+                        with suppress(FileNotFoundError):
+                            (temporary_dir / f"{card.stem}.{suffix}").unlink()
             await context.close()
-            return rendered
+            return rendered if on_rendered is None else rendered_names
         finally:
             await browser.close()
 
@@ -617,44 +773,93 @@ def _validate_output_contents(
     return names
 
 
-def _publish_outputs(directory_fd: int, temporary_dir: Path, rendered: list[RenderedCard]) -> None:
+def _validated_rendered_data(card: RenderedCard) -> None:
+    if (
+        card.filename not in {"post.heic", "post.jpg"}
+        and _ITEM_NAME.fullmatch(card.filename) is None
+    ):
+        raise PreviewError("rendered preview failed validation")
+    if not card.data or len(card.data) > MAX_CARD_BYTES:
+        raise PreviewError("rendered preview failed validation")
+    if card.filename.endswith(".heic") and not _is_heif(card.data):
+        raise PreviewError("rendered preview failed validation")
+    if card.filename.endswith(".jpg") and not card.data.startswith(b"\xff\xd8"):
+        raise PreviewError("rendered preview failed validation")
+
+
+def _spool_rendered_card(staging_fd: int, card: RenderedCard) -> None:
+    _validated_rendered_data(card)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(card.filename, flags, 0o600, dir_fd=staging_fd)
+    except OSError:
+        raise PreviewError("preview staging failed") from None
+    try:
+        view = memoryview(card.data)
+        while view:
+            view = view[os.write(descriptor, view) :]
+        os.fchmod(descriptor, 0o600)
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _publish_staged_outputs(directory_fd: int, temporary_dir: Path, filenames: list[str]) -> None:
     existing = _validate_output_contents(directory_fd, temporary_dir.name)
     staging_fd = _open_private_directory(temporary_dir)
     try:
         if os.fstat(staging_fd).st_dev != os.fstat(directory_fd).st_dev:
             raise PreviewError("preview work directory is on another volume")
-        new_names = {card.filename for card in rendered}
-        for index, card in enumerate(rendered):
-            if (
-                not card.filename.endswith((".heic", ".jpg"))
-                or len(card.data) > MAX_CARD_BYTES
-                or not card.data
-            ):
+        if len(filenames) > MAX_FILES or len(set(filenames)) != len(filenames):
+            raise PreviewError("preview output count is invalid")
+        new_names = set(filenames)
+        total_bytes = 0
+        for filename in filenames:
+            if filename not in {"post.heic", "post.jpg"} and _ITEM_NAME.fullmatch(filename) is None:
                 raise PreviewError("rendered preview failed validation")
-            if card.filename.endswith(".heic") and not _is_heif(card.data):
-                raise PreviewError("rendered preview failed validation")
-            if card.filename.endswith(".jpg") and not card.data.startswith(b"\xff\xd8"):
-                raise PreviewError("rendered preview failed validation")
-            temporary_name = f"publish-{index:03}.tmp"
-            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-            descriptor = os.open(temporary_name, flags, 0o600, dir_fd=staging_fd)
+            descriptor, info = _open_owned_file_at(staging_fd, filename, MAX_CARD_BYTES)
             try:
-                view = memoryview(card.data)
-                while view:
-                    view = view[os.write(descriptor, view) :]
-                os.fchmod(descriptor, 0o600)
-                os.fsync(descriptor)
+                prefix = os.read(descriptor, 12)
+                after = os.fstat(descriptor)
+                if (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns) != (
+                    after.st_dev,
+                    after.st_ino,
+                    after.st_size,
+                    after.st_mtime_ns,
+                ):
+                    raise PreviewError("staged preview changed while validating")
             finally:
                 os.close(descriptor)
-            os.replace(
-                temporary_name, card.filename, src_dir_fd=staging_fd, dst_dir_fd=directory_fd
-            )
+            if filename.endswith(".heic") and not _is_heif(prefix):
+                raise PreviewError("rendered preview failed validation")
+            if filename.endswith(".jpg") and not prefix.startswith(b"\xff\xd8"):
+                raise PreviewError("rendered preview failed validation")
+            total_bytes += info.st_size
+            if total_bytes > MAX_TOTAL_CARD_BYTES:
+                raise PreviewError("preview outputs exceed their size limit")
+        for filename in filenames:
+            os.replace(filename, filename, src_dir_fd=staging_fd, dst_dir_fd=directory_fd)
         for name in existing:
             if name != temporary_dir.name and name not in new_names:
                 os.unlink(name, dir_fd=directory_fd)
         os.fsync(directory_fd)
     finally:
         os.close(staging_fd)
+
+
+def _publish_outputs(directory_fd: int, temporary_dir: Path, rendered: list[RenderedCard]) -> None:
+    staging_fd = _open_private_directory(temporary_dir)
+    try:
+        if (
+            len(rendered) > MAX_FILES
+            or sum(len(card.data) for card in rendered) > MAX_TOTAL_CARD_BYTES
+        ):
+            raise PreviewError("preview outputs exceed their size limit")
+        for card in rendered:
+            _spool_rendered_card(staging_fd, card)
+    finally:
+        os.close(staging_fd)
+    _publish_staged_outputs(directory_fd, temporary_dir, [card.filename for card in rendered])
 
 
 def _sips_executable() -> Path | None:
@@ -700,6 +905,46 @@ def _media_summary(files: list[str]) -> str:
     return f"{total} {item_label} · {photos} {photo_label} · {videos} {video_label}"
 
 
+def _validated_username(value: str | None) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or _USERNAME.fullmatch(value) is None:
+        raise PreviewError("invalid fallback username")
+    return value
+
+
+def _story_cards(
+    input_fd: int,
+    files: list[str],
+    ffmpeg: Path,
+    temporary_dir: Path,
+    avatar_uri: str | None,
+    fallback_username: str | None,
+) -> Iterable[PreviewCard]:
+    total = len(files)
+    for ordinal, filename in enumerate(files, 1):
+        try:
+            row = _read_sidecar(input_fd, filename)
+        except PreviewError:
+            row = None
+        metadata = _story_metadata(row, fallback_username)
+        try:
+            frame = _media_frame(ffmpeg, input_fd, filename, temporary_dir, ordinal)
+        except PreviewError:
+            frame = None
+        yield PreviewCard(
+            f"item-{ordinal:03}",
+            _story_card_html(
+                metadata,
+                _data_uri(frame),
+                avatar_uri,
+                ordinal=ordinal,
+                total=total,
+                music=_story_music(row),
+            ),
+        )
+
+
 def render_previews(
     input_dir: Path,
     output_dir: Path,
@@ -709,6 +954,8 @@ def render_previews(
     *,
     avatar: Path | None = None,
     sips: Path | None = None,
+    story: bool = False,
+    username: str | None = None,
 ) -> list[str]:
     if not 1 <= len(files) <= MAX_FILES:
         raise PreviewError("invalid preview file count")
@@ -717,6 +964,7 @@ def render_previews(
         raise PreviewError("duplicate preview filename")
     chrome = _resolve_executable(chrome, allow_path_lookup=False)
     ffmpeg = _resolve_executable(ffmpeg, allow_path_lookup=True)
+    fallback_username = _validated_username(username) if story else None
 
     input_fd = _open_private_directory(input_dir)
     output_fd: int | None = None
@@ -726,6 +974,52 @@ def render_previews(
         _validate_output_contents(output_fd)
         temporary = tempfile.TemporaryDirectory(prefix="instagram-preview-", dir=output_dir)
         temporary_dir = Path(temporary.name)
+        if story:
+            try:
+                avatar_frame = _avatar_frame(ffmpeg, avatar, temporary_dir)
+            except PreviewError:
+                avatar_frame = None
+            cards = _story_cards(
+                input_fd,
+                safe_files,
+                ffmpeg,
+                temporary_dir,
+                _data_uri(avatar_frame),
+                fallback_username,
+            )
+            staging_fd = _open_private_directory(temporary_dir)
+            staged_names: list[str] = []
+            total_bytes = 0
+
+            def spool(card: RenderedCard) -> None:
+                nonlocal total_bytes
+                _validated_rendered_data(card)
+                total_bytes += len(card.data)
+                if total_bytes > MAX_TOTAL_CARD_BYTES or len(staged_names) >= MAX_FILES:
+                    raise PreviewError("preview outputs exceed their size limit")
+                expected = f"item-{len(staged_names) + 1:03}"
+                if not card.filename.startswith(expected + "."):
+                    raise PreviewError("story preview order is invalid")
+                _spool_rendered_card(staging_fd, card)
+                staged_names.append(card.filename)
+
+            try:
+                captured_names = asyncio.run(
+                    _capture_cards(
+                        cards,
+                        chrome,
+                        temporary_dir,
+                        sips if sips is not None else _sips_executable(),
+                        on_rendered=spool,
+                    )
+                )
+            finally:
+                os.close(staging_fd)
+            if captured_names != staged_names or len(staged_names) != len(safe_files):
+                raise PreviewError("story previews are incomplete")
+            _publish_staged_outputs(output_fd, temporary_dir, staged_names)
+            return staged_names
+
         metadata_rows = [_read_sidecar(input_fd, name) for name in safe_files]
         source_metadata = next((row for row in metadata_rows if row is not None), None)
         if source_metadata is None:
@@ -790,6 +1084,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--files", nargs="+", required=True)
     parser.add_argument("--avatar", type=Path)
+    parser.add_argument("--story", action="store_true")
+    parser.add_argument("--username")
     return parser.parse_args(argv)
 
 
@@ -803,6 +1099,8 @@ def main(argv: list[str] | None = None) -> int:
             args.chrome,
             args.ffmpeg,
             avatar=args.avatar,
+            story=args.story,
+            username=args.username,
         )
         return 0
     except PreviewError:

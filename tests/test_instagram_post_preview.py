@@ -69,6 +69,84 @@ class InstagramPreviewTests(unittest.TestCase):
         self.assertEqual(metadata.post_url, "https://www.instagram.com/p/AbC123/")
         self.assertFalse(hasattr(metadata, "owner_profile_pic_url"))
 
+    def test_story_metadata_prefers_item_date_and_uses_only_local_media(self) -> None:
+        metadata = preview._story_metadata(
+            {
+                "username": "creator",
+                "date": "2026-12-15T09:30:00+00:00",
+                "post_date": "2026-12-14T12:00:00+00:00",
+                "media_url": "https://cdn.example/private-story.mp4?token=secret",
+            },
+            None,
+        )
+
+        self.assertEqual(metadata.published_at, "2026-12-15T09:30:00+00:00")
+        no_item_date = preview._story_metadata(
+            {"post_date": "2026-12-14T12:00:00+00:00"}, "fallback_user"
+        )
+        self.assertIsNone(no_item_date.published_at)
+        self.assertEqual(no_item_date.username, "fallback_user")
+
+    def test_metadata_text_rejects_lone_surrogates_without_rejecting_unicode(self) -> None:
+        self.assertEqual(preview._text("小林 🌱", preview.MAX_FIELD_BYTES), "小林 🌱")
+        with self.assertRaises(preview.PreviewError):
+            preview._text("invalid \ud800 value", preview.MAX_FIELD_BYTES)
+
+        metadata = preview._story_metadata(
+            {"username": "creator", "fullname": "\ud800", "date": "2026 🌱"}, None
+        )
+        self.assertEqual(metadata.username, "creator")
+        self.assertIsNone(metadata.fullname)
+        self.assertEqual(metadata.published_at, "2026 🌱")
+
+    def test_story_music_requires_sanitized_artist_and_title_pair(self) -> None:
+        self.assertEqual(
+            preview._story_music(
+                {"audio_artist": ["Artist One", "Artist Two"], "audio_title": "Track"}
+            ),
+            "Artist One, Artist Two · Track",
+        )
+        self.assertIsNone(preview._story_music({"audio_artist": "Artist", "audio_title": ""}))
+        self.assertIsNone(preview._story_music({"audio_artist": "Artist", "audio_title": "x" * 81}))
+
+    def test_story_html_preserves_full_portrait_with_compact_archive_header(self) -> None:
+        metadata = preview._story_metadata(
+            {
+                "username": "creator",
+                "fullname": "Creator Name",
+                "date": "2026-12-15T09:30:00+00:00",
+                "description": "Baked-in caption text must not be repeated",
+                "media_url": "https://cdn.example/private-story.mp4?token=secret",
+            },
+            None,
+        )
+        markup = preview._story_card_html(
+            metadata,
+            "data:image/png;base64,c3ludGhldGlj",
+            None,
+            ordinal=2,
+            total=7,
+            music="Artist · Track",
+        )
+
+        self.assertIn("height:1280px", markup)
+        self.assertIn("object-fit:contain", markup)
+        self.assertIn("height:82px", markup)
+        self.assertIn("Creator Name", markup)
+        self.assertIn("@creator", markup)
+        self.assertIn("2026-12-15T09:30:00+00:00", markup)
+        self.assertIn("Local archive · 002 / 007", markup)
+        self.assertIn("Artist · Track", markup)
+        self.assertNotIn("Baked-in caption text", markup)
+        self.assertNotIn("cdn.example", markup)
+        self.assertNotIn("reply", markup.lower())
+
+    def test_story_username_fallback_is_strictly_validated(self) -> None:
+        self.assertEqual(preview._validated_username("story_owner.1"), "story_owner.1")
+        for value in ("@owner", "owner with spaces", "x" * 31):
+            with self.subTest(value=value), self.assertRaises(preview.PreviewError):
+                preview._validated_username(value)
+
     def test_empty_time_and_location_are_omitted(self) -> None:
         metadata = preview.PostMetadata.from_mapping(
             {"username": "creator", "description": "Caption", "post_date": "", "location_name": " "}
@@ -79,6 +157,24 @@ class InstagramPreviewTests(unittest.TestCase):
         self.assertNotIn("Location not provided", markup)
         self.assertNotIn("Published</span>", markup)
         self.assertNotIn("Location</span>", markup)
+
+    def test_post_card_orders_identity_media_caption_and_archive_metadata(self) -> None:
+        metadata = preview.PostMetadata.from_mapping(
+            {
+                "username": "creator",
+                "fullname": "Creator Name",
+                "description": "A readable caption",
+                "post_date": "2026-12-14T12:00:00+00:00",
+            }
+        )
+        markup = preview._card_html(metadata, "data:image/png;base64,c3ludGhldGlj", None)
+
+        self.assertNotIn("POST RECORD", markup)
+        self.assertIn("width:calc(100% + 56px)", markup)
+        self.assertIn("POST ARCHIVE", markup)
+        self.assertLess(markup.index('class="identity"'), markup.index('class="hero-wrap"'))
+        self.assertLess(markup.index('class="hero-wrap"'), markup.index("A readable caption"))
+        self.assertLess(markup.index("A readable caption"), markup.index("Published"))
 
     def test_long_caption_is_kept_complete_and_escaped(self) -> None:
         caption = "line one\n" + ("long caption 🌱 " * 900) + "<script>not markup</script>"
@@ -462,6 +558,144 @@ class InstagramPreviewTests(unittest.TestCase):
 
         self.assertEqual(names, ["post.jpg"])
         self.assertEqual([card.stem for card in capture.await_args.args[0]], ["post"])
+
+    def test_story_render_emits_each_local_item_and_falls_back_per_item(self) -> None:
+        (self.input_dir / "001.jpg").write_bytes(b"synthetic media")
+        os.chmod(self.input_dir / "001.jpg", 0o600)
+        first = self.input_dir / "001.jpg.json"
+        first.write_text(
+            json.dumps(
+                {
+                    "username": "creator",
+                    "fullname": "Creator 名 🌱",
+                    "date": "2026-12-15T09:30:00+00:00",
+                    "post_date": "2026-12-14T12:00:00+00:00",
+                    "description": "bad \ud800 caption not rendered by Story",
+                    "media_url": "https://cdn.example/private-story.mp4?token=secret",
+                    "audio_artist": "Verified Artist",
+                    "audio_title": "Verified Track",
+                },
+                ensure_ascii=True,
+            ),
+            encoding="utf-8",
+        )
+        os.chmod(first, 0o600)
+        second = self.input_dir / "002.jpg.json"
+        second.write_text(
+            json.dumps(
+                {"audio_artist": "Artist", "audio_title": "bad \ud800 title"},
+                ensure_ascii=True,
+            ),
+            encoding="utf-8",
+        )
+        os.chmod(second, 0o600)
+        chrome = self.root / "chrome"
+        ffmpeg = self.root / "ffmpeg"
+        chrome.touch(mode=0o700)
+        ffmpeg.touch(mode=0o700)
+        os.chmod(chrome, 0o700)
+        os.chmod(ffmpeg, 0o700)
+        observed: list[preview.PreviewCard] = []
+
+        async def capture_story(
+            cards: object,
+            _: Path,
+            __: Path,
+            ___: Path | None,
+            *,
+            on_rendered: object = None,
+        ) -> list[str]:
+            self.assertFalse(isinstance(cards, list), "Story cards must be produced lazily")
+            self.assertTrue(callable(on_rendered))
+            names = []
+            for card in cards:  # type: ignore[union-attr]
+                observed.append(card)
+                filename = preview._jpeg_name(card.stem)
+                output = preview.RenderedCard(filename, JPEG)
+                on_rendered(output)  # type: ignore[operator]
+                names.append(filename)
+            return names
+
+        def media_frame(_: object, __: object, ___: str, ____: Path, ordinal: int) -> bytes | None:
+            return PNG if ordinal == 1 else None
+
+        with (
+            patch.object(preview, "_media_frame", side_effect=media_frame),
+            patch.object(preview, "_avatar_frame", return_value=None),
+            patch.object(preview, "_capture_cards", new=capture_story),
+        ):
+            names = preview.render_previews(
+                self.input_dir,
+                self.output_dir,
+                ["001.jpg", "002.jpg"],
+                chrome,
+                ffmpeg,
+                story=True,
+                username="fallback_creator",
+            )
+
+        self.assertEqual(names, ["item-001.jpg", "item-002.jpg"])
+        self.assertEqual([card.stem for card in observed], ["item-001", "item-002"])
+        self.assertIn("2026-12-15T09:30:00+00:00", observed[0].html)
+        self.assertNotIn("2026-12-14T12:00:00+00:00", observed[0].html)
+        self.assertIn("Creator 名 🌱", observed[0].html)
+        self.assertIn("Verified Artist · Verified Track", observed[0].html)
+        self.assertNotIn("cdn.example", observed[0].html)
+        self.assertNotIn("bad", observed[0].html)
+        self.assertIn("@fallback_creator", observed[1].html)
+        self.assertNotIn("bad", observed[1].html)
+        self.assertIn("Local media preview unavailable", observed[1].html)
+        self.assertEqual(set(os.listdir(self.output_dir)), {"item-001.jpg", "item-002.jpg"})
+
+    def test_story_render_supports_100_items_without_output_accumulation(self) -> None:
+        files = [f"{index:03}.jpg" for index in range(1, preview.MAX_FILES + 1)]
+        chrome = self.root / "chrome"
+        ffmpeg = self.root / "ffmpeg"
+        chrome.touch(mode=0o700)
+        ffmpeg.touch(mode=0o700)
+        os.chmod(chrome, 0o700)
+        os.chmod(ffmpeg, 0o700)
+        observed: list[str] = []
+
+        async def capture_story(
+            cards: object,
+            _: Path,
+            __: Path,
+            ___: Path | None,
+            *,
+            on_rendered: object = None,
+        ) -> list[str]:
+            self.assertFalse(isinstance(cards, list), "Story cards must be produced lazily")
+            self.assertTrue(callable(on_rendered))
+            names = []
+            for card in cards:  # type: ignore[union-attr]
+                filename = preview._jpeg_name(card.stem)
+                output = preview.RenderedCard(filename, JPEG)
+                on_rendered(output)  # type: ignore[operator]
+                observed.append(filename)
+                names.append(filename)
+            return names
+
+        with (
+            patch.object(preview, "_media_frame", return_value=None),
+            patch.object(preview, "_avatar_frame", return_value=None),
+            patch.object(preview, "_capture_cards", new=capture_story),
+        ):
+            names = preview.render_previews(
+                self.input_dir,
+                self.output_dir,
+                files,
+                chrome,
+                ffmpeg,
+                story=True,
+                username="creator",
+            )
+
+        expected = [f"item-{index:03}.jpg" for index in range(1, preview.MAX_FILES + 1)]
+        self.assertEqual(names, expected)
+        self.assertEqual(observed, expected)
+        self.assertEqual(set(os.listdir(self.output_dir)), set(expected))
+        self.assertFalse(any(name.startswith("post.") for name in os.listdir(self.output_dir)))
 
     @unittest.skipUnless(
         os.environ.get("RUN_INSTAGRAM_PREVIEW_SMOKE") == "1",
