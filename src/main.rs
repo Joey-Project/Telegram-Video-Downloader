@@ -20178,6 +20178,15 @@ print(json.dumps({"ok": True}))
 
     #[tokio::test]
     async fn instagram_post_attachments_are_sent_as_ordered_album_groups_and_retry_as_units_e2e() {
+        instagram_album_delivery_e2e("https://www.instagram.com/p/CarouselExample/").await;
+    }
+
+    #[tokio::test]
+    async fn instagram_share_link_retries_saved_post_album_without_resolving_it_again_e2e() {
+        instagram_album_delivery_e2e("https://www.instagram.com/share/CarouselShare/").await;
+    }
+
+    async fn instagram_album_delivery_e2e(url: &str) {
         let temp = tempfile::tempdir().expect("test directory");
         let root = temp.path();
         let mut config = AppConfig::for_test();
@@ -20188,7 +20197,6 @@ print(json.dumps({"ok": True}))
         let message_id = 3401;
         let update_id = 23_001;
         let task_id = format!("u{update_id}-0");
-        let url = "https://www.instagram.com/p/CarouselExample/";
         config.telegram.token = format!("{bot_id}:{}", config.telegram.token);
         config.telegram.allowed_chat_ids = vec![chat_id];
         config.telegram.allow_all_chats = false;
@@ -20320,7 +20328,7 @@ print(json.dumps({"ok": True}))
                     "message_id": message_id,
                     "chat": {"id": chat_id, "type": "private"},
                     "from": {"id": chat_id},
-                    "text": url
+                    "text": format!("{url}?igsh=fixture")
                 }
             })])
             .unwrap();

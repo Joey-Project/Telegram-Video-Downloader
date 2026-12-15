@@ -4,7 +4,9 @@ use crate::config::AppConfig;
 use crate::downloader::{JobProgressSender, JobReport, send_progress};
 use crate::queue::TaskRecord;
 use crate::safe_fs::{BoundFile, EntryIdentity, RootedFs};
-use crate::social_media::{is_instagram_post, is_instagram_story, max_files_for_url};
+use crate::social_media::{
+    is_instagram_post, is_instagram_share_url, is_instagram_story, max_files_for_url,
+};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -731,8 +733,14 @@ async fn download_and_publish(
     root: &RootedFs,
     archive: &Path,
     task: &TaskRecord,
-    url: &str,
+    request_url: &str,
 ) -> Result<Originals> {
+    let resolved_url = if is_instagram_share_url(request_url) {
+        Some(crate::social_media::resolve_instagram_share_url(request_url).await?)
+    } else {
+        None
+    };
+    let url = resolved_url.as_deref().unwrap_or(request_url);
     let staging_root = social_staging_root(config, root);
     root.create_dir(&staging_root, 0o700)?;
     private_directory_identity(root, &staging_root)?;
@@ -879,6 +887,9 @@ async fn download_and_publish(
         }
         originals.previews = previews;
     }
+    // Keep the task's source link in the manifest so retry can load this archive
+    // without resolving the share again, even if the redirect has expired.
+    originals.url = request_url.to_owned();
     let body = serde_json::to_vec(&originals)?;
     ensure!(
         body.len() <= MAX_MANIFEST,
@@ -1748,8 +1759,8 @@ fn load_originals(
     let originals: Originals = serde_json::from_slice(&file.read_limited(MAX_MANIFEST)?)
         .context("Saved social media manifest is invalid")?;
     let story = is_instagram_story(url);
-    let is_album =
-        originals.version == INSTAGRAM_ALBUM_MANIFEST_VERSION && (is_instagram_post(url) || story);
+    let is_album = originals.version == INSTAGRAM_ALBUM_MANIFEST_VERSION
+        && (is_instagram_post(url) || is_instagram_share_url(url) || story);
     ensure!(
         (originals.version == SINGLE_REPLY_MANIFEST_VERSION || is_album)
             && originals.chat_id == task.chat_id
