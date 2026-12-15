@@ -17,11 +17,17 @@ pub(crate) const MAX_STORY_FILES: usize = 100;
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const PREVIEW_RENDER_TIMEOUT: Duration = Duration::from_secs(120);
 const SESSION_STATUS_TIMEOUT: Duration = Duration::from_secs(4);
+const INSTAGRAM_SHARE_RESOLUTION_TIMEOUT: Duration = Duration::from_secs(12);
+const MAX_INSTAGRAM_SHARE_REDIRECTS: usize = 5;
 const GALLERY_VERSION_OUTPUT_LIMIT: u64 = 64;
 const DIAGNOSTIC_LIMIT: u64 = 128 * 1024;
+const INSTAGRAM_SHARE_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const INSTAGRAM_SESSION_HELPER: &str = include_str!("../scripts/instagram_session.py");
 const INSTAGRAM_POST_PREVIEW: &str = include_str!("../scripts/instagram_post_preview.py");
 const INSTAGRAM_CAROUSEL_CAPTIONS: &str = include_str!("../scripts/instagram_carousel_captions.py");
+
+const INSTAGRAM_SHARE_UNAVAILABLE: &str =
+    "Instagram could not resolve this share link. It may be stale, unavailable, or require login.";
 
 pub(crate) fn canonicalize_story_homepage(raw: &str) -> Option<String> {
     let url = Url::parse(raw).ok()?;
@@ -54,7 +60,8 @@ fn canonical_story_collection_url(raw: &str) -> Option<&str> {
 fn valid_instagram_homepage_owner(owner: &str) -> bool {
     valid_user(owner)
         && ![
-            "about", "accounts", "api", "direct", "explore", "p", "reel", "s", "stories", "tv",
+            "about", "accounts", "api", "direct", "explore", "p", "reel", "s", "share", "stories",
+            "tv",
         ]
         .contains(&owner)
 }
@@ -92,6 +99,9 @@ pub(crate) fn canonicalize_url(raw: &str) -> Option<String> {
         }
         "instagram.com" | "www.instagram.com" | "m.instagram.com" => {
             let base = "https://www.instagram.com";
+            if let Some(share_path) = instagram_share_path(&path.join("/")) {
+                return Some(format!("{base}/{share_path}/"));
+            }
             match path.as_slice() {
                 [kind @ ("p" | "reel" | "tv"), id] if media_code(id) => {
                     Some(format!("{base}/{kind}/{id}/"))
@@ -113,6 +123,165 @@ pub(crate) fn canonicalize_url(raw: &str) -> Option<String> {
         }
         _ => None,
     }
+}
+
+pub(crate) fn is_instagram_share_url(url: &str) -> bool {
+    url.strip_prefix("https://www.instagram.com/")
+        .and_then(|path| path.strip_suffix('/'))
+        .is_some_and(|path| instagram_share_path(path).is_some())
+}
+
+pub(crate) async fn resolve_instagram_share_url(raw: &str) -> Result<String> {
+    let Some(mut current) = canonical_instagram_share_url(raw) else {
+        bail!("{INSTAGRAM_SHARE_UNAVAILABLE}");
+    };
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(INSTAGRAM_SHARE_RESOLUTION_TIMEOUT)
+        .user_agent(INSTAGRAM_SHARE_USER_AGENT)
+        .build()
+        .map_err(|_| anyhow::anyhow!("{INSTAGRAM_SHARE_UNAVAILABLE}"))?;
+
+    let deadline = tokio::time::Instant::now() + INSTAGRAM_SHARE_RESOLUTION_TIMEOUT;
+    for _ in 0..=MAX_INSTAGRAM_SHARE_REDIRECTS {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            bail!("{INSTAGRAM_SHARE_UNAVAILABLE}");
+        }
+        let request = client
+            .get(current.clone())
+            .timeout(remaining)
+            .header(reqwest::header::ACCEPT, "text/html,application/xhtml+xml")
+            .header(
+                reqwest::header::HeaderName::from_static("sec-fetch-dest"),
+                "empty",
+            )
+            .header(
+                reqwest::header::HeaderName::from_static("sec-fetch-mode"),
+                "navigate",
+            )
+            .header(
+                reqwest::header::HeaderName::from_static("sec-fetch-site"),
+                "same-origin",
+            );
+        let response = request
+            .send()
+            .await
+            .map_err(|_| anyhow::anyhow!("{INSTAGRAM_SHARE_UNAVAILABLE}"))?;
+        if !is_instagram_redirect(response.status()) {
+            bail!("{INSTAGRAM_SHARE_UNAVAILABLE}");
+        }
+
+        let mut locations = response.headers().get_all(reqwest::header::LOCATION).iter();
+        let Some(location) = locations.next() else {
+            bail!("{INSTAGRAM_SHARE_UNAVAILABLE}");
+        };
+        if locations.next().is_some() {
+            bail!("{INSTAGRAM_SHARE_UNAVAILABLE}");
+        }
+        let location = location
+            .to_str()
+            .map_err(|_| anyhow::anyhow!("{INSTAGRAM_SHARE_UNAVAILABLE}"))?;
+        match instagram_share_redirect_target(&current, location) {
+            Some(InstagramShareRedirect::Share(next)) => current = next,
+            Some(InstagramShareRedirect::Content(canonical)) => return Ok(canonical),
+            None => bail!("{INSTAGRAM_SHARE_UNAVAILABLE}"),
+        }
+    }
+
+    bail!("{INSTAGRAM_SHARE_UNAVAILABLE}");
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum InstagramShareRedirect {
+    Share(Url),
+    Content(String),
+}
+
+fn canonical_instagram_share_url(raw: &str) -> Option<Url> {
+    let url = Url::parse(raw).ok()?;
+    if !trusted_instagram_https_url(&url) {
+        return None;
+    }
+    let share_path = instagram_share_path(url.path().trim_matches('/'))?;
+    Url::parse(&format!("https://www.instagram.com/{share_path}/")).ok()
+}
+
+fn instagram_share_path(path: &str) -> Option<String> {
+    let segments = path.split('/').collect::<Vec<_>>();
+    match segments.as_slice() {
+        ["share", code] if media_code(code) && !is_instagram_share_kind(code) => {
+            Some(format!("share/{code}"))
+        }
+        ["share", kind @ ("p" | "reel" | "reels" | "tv"), code] if media_code(code) => {
+            Some(format!("share/{kind}/{code}"))
+        }
+        _ => None,
+    }
+}
+
+fn is_instagram_share_kind(value: &str) -> bool {
+    matches!(value, "p" | "reel" | "reels" | "tv")
+}
+
+fn trusted_instagram_https_url(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.port().is_none()
+        && matches!(
+            url.host_str(),
+            Some("instagram.com" | "www.instagram.com" | "m.instagram.com")
+        )
+}
+
+fn is_instagram_redirect(status: reqwest::StatusCode) -> bool {
+    matches!(
+        status,
+        reqwest::StatusCode::MOVED_PERMANENTLY
+            | reqwest::StatusCode::FOUND
+            | reqwest::StatusCode::SEE_OTHER
+            | reqwest::StatusCode::TEMPORARY_REDIRECT
+            | reqwest::StatusCode::PERMANENT_REDIRECT
+    )
+}
+
+fn instagram_share_redirect_target(
+    current: &Url,
+    location: &str,
+) -> Option<InstagramShareRedirect> {
+    if !trusted_instagram_https_url(current)
+        || instagram_share_path(current.path().trim_matches('/')).is_none()
+    {
+        return None;
+    }
+    let target = current.join(location).ok()?;
+    if !trusted_instagram_https_url(&target) {
+        return None;
+    }
+    if let Some(content) = canonical_instagram_content_url(&target) {
+        return Some(InstagramShareRedirect::Content(content));
+    }
+    let share = canonical_instagram_share_url(target.as_str())?;
+    Some(InstagramShareRedirect::Share(share))
+}
+
+fn canonical_instagram_content_url(url: &Url) -> Option<String> {
+    let segments = url.path().trim_matches('/').split('/').collect::<Vec<_>>();
+    let (kind, code) = match segments.as_slice() {
+        [kind @ ("p" | "reel" | "reels" | "tv"), code] => (*kind, *code),
+        [owner, kind @ ("p" | "reel" | "reels" | "tv"), code]
+            if valid_instagram_homepage_owner(owner) =>
+        {
+            (*kind, *code)
+        }
+        _ => return None,
+    };
+    if !media_code(code) {
+        return None;
+    }
+    let kind = if kind == "reels" { "reel" } else { kind };
+    Some(format!("https://www.instagram.com/{kind}/{code}/"))
 }
 
 fn numeric_id(value: &str) -> bool {
@@ -1497,6 +1666,121 @@ exit 39
         ] {
             assert!(!is_instagram_post(non_post), "{non_post}");
         }
+    }
+
+    #[test]
+    fn instagram_share_links_canonicalize_tracking_and_reserve_share() {
+        for (input, expected) in [
+            (
+                "https://instagram.com/share/ShareSyntheticCode?igsh=tracking&utm_source=private#fragment",
+                "https://www.instagram.com/share/ShareSyntheticCode/",
+            ),
+            (
+                "http://m.instagram.com/share/p/TypedShareSynthetic?fbclid=tracking",
+                "https://www.instagram.com/share/p/TypedShareSynthetic/",
+            ),
+            (
+                "https://www.instagram.com/share/reels/ReelsShareSynthetic/?igsh=tracking",
+                "https://www.instagram.com/share/reels/ReelsShareSynthetic/",
+            ),
+        ] {
+            assert_eq!(
+                canonicalize_url(input).as_deref(),
+                Some(expected),
+                "{input}"
+            );
+            assert!(is_instagram_share_url(expected), "{expected}");
+        }
+
+        for unsupported in [
+            "https://www.instagram.com/share/",
+            "https://www.instagram.com/share",
+            "https://www.instagram.com/share/p/",
+            "https://www.instagram.com/share/Bad%2FCode/",
+            "https://www.instagram.com:8443/share/ShareSyntheticCode/",
+            "https://user@www.instagram.com/share/ShareSyntheticCode/",
+            "https://www.instagram.com.example.com/share/ShareSyntheticCode/",
+        ] {
+            assert_eq!(canonicalize_url(unsupported), None, "{unsupported}");
+            assert!(!is_instagram_share_url(unsupported), "{unsupported}");
+        }
+        let tracked = "https://instagram.com/share/ShareSyntheticCode/?igsh=tracking";
+        assert_eq!(
+            canonicalize_url(tracked).as_deref(),
+            Some("https://www.instagram.com/share/ShareSyntheticCode/")
+        );
+        assert!(!is_instagram_share_url(tracked));
+        assert_eq!(
+            canonicalize_url("https://www.instagram.com/share/"),
+            None,
+            "share must not be treated as a profile homepage"
+        );
+        assert_eq!(
+            canonicalize_story_homepage("https://www.instagram.com/share/"),
+            None,
+            "share must not be treated as a Story homepage"
+        );
+    }
+
+    #[test]
+    fn instagram_share_redirects_accept_only_bounded_trusted_destinations() {
+        let typed = Url::parse("https://www.instagram.com/share/p/TypedShareSynthetic/").unwrap();
+        assert_eq!(
+            instagram_share_redirect_target(&typed, "/p/ResolvedPostSynthetic/"),
+            Some(InstagramShareRedirect::Content(
+                "https://www.instagram.com/p/ResolvedPostSynthetic/".into()
+            ))
+        );
+
+        let bare = Url::parse("https://www.instagram.com/share/BareShareSynthetic/").unwrap();
+        assert_eq!(
+            instagram_share_redirect_target(&bare, "../../reel/ResolvedReelSynthetic/"),
+            Some(InstagramShareRedirect::Content(
+                "https://www.instagram.com/reel/ResolvedReelSynthetic/".into()
+            ))
+        );
+        assert_eq!(
+            instagram_share_redirect_target(
+                &bare,
+                "https://m.instagram.com/creator/reels/ResolvedUserReelSynthetic/?igsh=tracking"
+            ),
+            Some(InstagramShareRedirect::Content(
+                "https://www.instagram.com/reel/ResolvedUserReelSynthetic/".into()
+            ))
+        );
+
+        assert_eq!(
+            instagram_share_redirect_target(&bare, "/share/p/NextShareSynthetic/"),
+            Some(InstagramShareRedirect::Share(
+                Url::parse("https://www.instagram.com/share/p/NextShareSynthetic/").unwrap()
+            ))
+        );
+
+        for location in [
+            "/accounts",
+            "/accounts/login/",
+            "/accounts/p/ResolvedPostSynthetic/",
+            "/explore/",
+            "/share/p/",
+            "/p/Bad%2FCode/",
+            "http://www.instagram.com/p/ResolvedPostSynthetic/",
+            "https://www.instagram.com:8443/p/ResolvedPostSynthetic/",
+            "https://user@www.instagram.com/p/ResolvedPostSynthetic/",
+            "https://instagram.example/p/ResolvedPostSynthetic/",
+        ] {
+            assert_eq!(
+                instagram_share_redirect_target(&bare, location),
+                None,
+                "{location}"
+            );
+        }
+
+        let not_share = Url::parse("https://www.instagram.com/accounts/").unwrap();
+        assert_eq!(
+            instagram_share_redirect_target(&not_share, "/share/NextShareSynthetic/"),
+            None,
+            "only an intermediate share route may be followed"
+        );
     }
 
     #[test]
