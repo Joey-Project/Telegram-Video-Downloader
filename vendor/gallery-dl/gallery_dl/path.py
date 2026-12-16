@@ -127,7 +127,7 @@ class PathFormat():
             sublist = {".": "․", "..": "․․"}
             if sub is not None:
                 sublist.update(sub)
-        else:
+        elif sub is not None:
             sublist = sub
         self.sublist = sublist
 

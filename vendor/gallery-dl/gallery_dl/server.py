@@ -162,9 +162,10 @@ class InputManager(queue.Queue):
         if url is util.SENTINEL:
             raise StopIteration
 
-        log.info(self._pformat({
-            "total"  : self._index + self.qsize() + 1,
-            "current": self._index + 1,
-            "url"    : url,
-        }))
+        if self._pformat is not None:
+            log.info(self._pformat({
+                "total"  : self._index + self.qsize() + 1,
+                "current": self._index + 1,
+                "url"    : url,
+            }))
         return url
