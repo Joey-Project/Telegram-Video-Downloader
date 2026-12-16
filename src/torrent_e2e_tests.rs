@@ -56,6 +56,10 @@ struct MockHttpState {
     complete: AtomicBool,
     qbit_adds: AtomicUsize,
     qbit_controls: AtomicUsize,
+    move_posts: AtomicUsize,
+    defer_move_materialization: AtomicBool,
+    last_move_request: Mutex<Option<(String, PathBuf)>>,
+    reported_move_path: Mutex<Option<PathBuf>>,
     paused: AtomicBool,
     catalog_records: Mutex<Vec<serde_json::Value>>,
     export_attempts: AtomicUsize,
@@ -68,6 +72,7 @@ struct MockHttpState {
     card_edit_messages: Mutex<Vec<i64>>,
     card_edit_texts: Mutex<HashMap<i64, Vec<String>>>,
     send_messages: AtomicUsize,
+    plain_message_texts: Mutex<Vec<String>>,
     text_edits: AtomicUsize,
 }
 
@@ -103,6 +108,10 @@ impl MockHttpServer {
             complete: AtomicBool::new(false),
             qbit_adds: AtomicUsize::new(0),
             qbit_controls: AtomicUsize::new(0),
+            move_posts: AtomicUsize::new(0),
+            defer_move_materialization: AtomicBool::new(false),
+            last_move_request: Mutex::new(None),
+            reported_move_path: Mutex::new(None),
             paused: AtomicBool::new(false),
             catalog_records: Mutex::new(Vec::new()),
             export_attempts: AtomicUsize::new(0),
@@ -115,6 +124,7 @@ impl MockHttpServer {
             card_edit_messages: Mutex::new(Vec::new()),
             card_edit_texts: Mutex::new(HashMap::new()),
             send_messages: AtomicUsize::new(0),
+            plain_message_texts: Mutex::new(Vec::new()),
             text_edits: AtomicUsize::new(0),
         });
         let task_state = Arc::clone(&state);
@@ -256,7 +266,12 @@ async fn serve_one(mut stream: TcpStream, state: Arc<MockHttpState>) -> io::Resu
                     .clone()
                     .unwrap_or_else(|| state.default_save_path.clone())
             } else {
-                state.save_path.clone()
+                state
+                    .reported_move_path
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .unwrap_or_else(|| state.save_path.clone())
             };
             let total_size = state
                 .files
@@ -405,6 +420,55 @@ async fn serve_one(mut stream: TcpStream, state: Arc<MockHttpState>) -> io::Resu
         return respond(&mut stream, 200, "text/plain", b"").await;
     }
 
+    if request.method == "POST" && request.path.starts_with("/api/v2/torrents/setLocation") {
+        state.move_posts.fetch_add(1, Ordering::AcqRel);
+        let form = url::form_urlencoded::parse(&request.body)
+            .into_owned()
+            .collect::<HashMap<_, _>>();
+        let hash = form.get("hashes").expect("move request hash").clone();
+        let location = PathBuf::from(form.get("location").expect("move request location"));
+        assert_eq!(
+            hash, state.torrent_hash,
+            "move must target the selected torrent"
+        );
+        assert!(
+            location.is_absolute(),
+            "qBittorrent move destination should be absolute"
+        );
+        if !state.defer_move_materialization.load(Ordering::Acquire) {
+            let source_content = state.save_path.join("Album");
+            let destination_content = location.join("Album");
+            fs::rename(&source_content, &destination_content)
+                .expect("mock qBittorrent should relocate payload");
+            *state
+                .reported_move_path
+                .lock()
+                .expect("reported move path should not be poisoned") = Some(location.clone());
+            if let Some(record) = state
+                .catalog_records
+                .lock()
+                .expect("catalog records should not be poisoned")
+                .iter_mut()
+                .find(|record| {
+                    record
+                        .get("hash")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|value| value.eq_ignore_ascii_case(&hash))
+                })
+            {
+                record["save_path"] =
+                    serde_json::Value::String(location.to_string_lossy().into_owned());
+                record["content_path"] =
+                    serde_json::Value::String(destination_content.to_string_lossy().into_owned());
+            }
+        }
+        *state
+            .last_move_request
+            .lock()
+            .expect("move request should not be poisoned") = Some((hash, location));
+        return respond(&mut stream, 200, "text/plain", b"").await;
+    }
+
     if request.path.ends_with("/getFile") {
         let body = serde_json::to_vec(&serde_json::json!({
             "ok": true,
@@ -433,8 +497,14 @@ async fn serve_one(mut stream: TcpStream, state: Arc<MockHttpState>) -> io::Resu
             .expect("Telegram sendMessage payload should be JSON");
         let callbacks = keyboard_callbacks(&payload);
         let generation = if callbacks.is_empty() {
-            state.send_messages.fetch_add(1, Ordering::Relaxed);
-            1
+            if let Some(text) = payload.get("text").and_then(serde_json::Value::as_str) {
+                state
+                    .plain_message_texts
+                    .lock()
+                    .unwrap()
+                    .push(text.to_owned());
+            }
+            state.send_messages.fetch_add(1, Ordering::Relaxed) + 1
         } else {
             state
                 .last_keyboard_callbacks
@@ -2029,6 +2099,393 @@ async fn telegram_torrent_selection_snapshots_and_imports_only_the_confirmed_com
         Arc::clone(&backend_dyn),
     )
     .await;
+    wait_until_reopenable_torrent(torrent_settings).await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn filtered_catalog_move_requires_preview_confirmation_and_posts_once() {
+    let root = unique_test_root();
+    let source_root = root.join("qbit-downloads");
+    let source_content = source_root.join("Album");
+    fs::create_dir_all(&source_content).expect("source content should exist");
+    let fixture = TorrentFileFixture {
+        path: "Album/selected.m4a".into(),
+        bytes: b"complete synthetic payload".to_vec(),
+    };
+    fs::write(source_root.join(&fixture.path), &fixture.bytes).expect("source file should exist");
+    let destination = root.join("move destination");
+    fs::create_dir_all(&destination).expect("destination should exist");
+    let destination = destination
+        .canonicalize()
+        .expect("destination should resolve");
+    let (torrent_bytes, torrent_hash) = make_torrent(std::slice::from_ref(&fixture));
+    let mut record = catalog_record(
+        &torrent_hash,
+        "Move E2E Album",
+        &source_root,
+        fixture.bytes.len() as u64,
+    );
+    record["state"] = serde_json::Value::String("uploading".into());
+    record["progress"] = serde_json::json!(1.0);
+    record["amount_left"] = serde_json::json!(0);
+    let mock = MockHttpServer::start_existing(
+        torrent_bytes,
+        torrent_hash.clone(),
+        source_root.clone(),
+        vec![fixture.clone()],
+        vec![record],
+    )
+    .await;
+    mock.state.complete.store(true, Ordering::Release);
+    let telegram = mock.telegram();
+    let torrent_settings = torrent_settings(mock.base_url.clone(), root.join("qbit-state"));
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let torrent = TorrentService::new(
+        torrent_settings.clone(),
+        telegram.clone(),
+        None,
+        private_music_settings(&root).max_file_bytes,
+        shutdown_rx,
+    )
+    .expect("torrent service should use mock qBittorrent");
+    torrent.start();
+    let mut config = AppConfig::for_test();
+    config.telegram.allowed_chat_ids = vec![CHAT_ID];
+    config.downloads.video_dir = root.join("video-queue");
+    config.downloads.pdf_dir = root.join("pdf-queue");
+    fs::create_dir_all(&config.downloads.video_dir).expect("video queue should exist");
+    fs::create_dir_all(&config.downloads.pdf_dir).expect("PDF queue should exist");
+    let context = build_context(telegram, config, Arc::clone(&torrent));
+    let mut offset = None;
+    process_update(&context, serde_json::json!({"update_id": 8301, "message": {"message_id": 830, "chat": {"id": CHAT_ID, "type": "private"}, "from": {"id": CHAT_ID}, "text": "/torrents filter Move E2E Album"}}), &mut offset).await;
+    let catalog_message_id = mock_card_message_id(0);
+    let select = wait_for_catalog_callback(&mock, catalog_message_id, 0, 's').await;
+    process_catalog_callback(
+        &context,
+        &mut offset,
+        8302,
+        "move-select",
+        CHAT_ID,
+        catalog_message_id,
+        select,
+    )
+    .await;
+    let move_action = wait_for_catalog_callback(&mock, catalog_message_id, 0, 'm').await;
+    process_catalog_callback(
+        &context,
+        &mut offset,
+        8303,
+        "move-open-prompt",
+        CHAT_ID,
+        catalog_message_id,
+        move_action,
+    )
+    .await;
+
+    let prompt_message_id = 901;
+    assert_eq!(
+        mock.state.move_posts.load(Ordering::Acquire),
+        0,
+        "opening Move must not post to qBittorrent"
+    );
+    mock.state
+        .defer_move_materialization
+        .store(true, Ordering::Release);
+    process_update(&context, serde_json::json!({
+        "update_id": 8304,
+        "message": {"message_id": 831, "chat": {"id": CHAT_ID, "type": "private"}, "from": {"id": CHAT_ID}, "text": destination.to_string_lossy(), "reply_to_message": {"message_id": prompt_message_id, "chat": {"id": CHAT_ID, "type": "private"}, "text": "Reply with a destination folder"}}
+    }), &mut offset).await;
+    let preview_message_id = mock_card_message_id(1);
+    let confirm = tokio::time::timeout(MAX_TEST_WAIT, async {
+        loop {
+            if let Some(value) = keyboard_callbacks_for(&mock, preview_message_id)
+                .into_iter()
+                .find(|value| value.starts_with("tmove:") && value.ends_with(":confirm"))
+            {
+                break value;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("Move preview should be sent");
+    assert_eq!(
+        mock.state.move_posts.load(Ordering::Acquire),
+        0,
+        "preview must not submit the move"
+    );
+    process_update(&context, serde_json::json!({
+        "update_id": 8305,
+        "callback_query": {"id": "move-confirm", "from": {"id": CHAT_ID}, "message": {"message_id": preview_message_id, "chat": {"id": CHAT_ID, "type": "private"}}, "data": confirm}
+    }), &mut offset).await;
+
+    tokio::time::timeout(MAX_TEST_WAIT, async {
+        loop {
+            if mock.state.last_move_request.lock().unwrap().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("confirmed move should post once");
+    let request = mock
+        .state
+        .last_move_request
+        .lock()
+        .expect("move request should not be poisoned")
+        .clone()
+        .expect("move request should be captured");
+    assert_eq!(request.0, torrent_hash);
+    assert_eq!(request.1, destination);
+    tokio::time::timeout(MAX_TEST_WAIT, async {
+        loop {
+            let pending = mock
+                .state
+                .card_edit_texts
+                .lock()
+                .expect("edit log should not be poisoned")
+                .get(&preview_message_id)
+                .is_some_and(|texts| {
+                    texts
+                        .iter()
+                        .any(|text| text.contains("completion is still unconfirmed"))
+                });
+            if pending {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("Telegram should report the delayed move as pending");
+    let before_materialization = torrent
+        .remote_snapshot(torrent_hash.clone())
+        .await
+        .expect("old qBittorrent location should remain readable");
+    assert_eq!(before_materialization.save_path, source_root);
+    assert!(
+        source_content.exists(),
+        "delayed payload should remain at its original path"
+    );
+
+    let second_move = wait_for_catalog_callback(&mock, catalog_message_id, 0, 'm').await;
+    process_catalog_callback(
+        &context,
+        &mut offset,
+        8306,
+        "move-open-second-prompt",
+        CHAT_ID,
+        catalog_message_id,
+        second_move,
+    )
+    .await;
+    process_update(&context, serde_json::json!({
+        "update_id": 8307,
+        "message": {"message_id": 832, "chat": {"id": CHAT_ID, "type": "private"}, "from": {"id": CHAT_ID}, "text": destination.to_string_lossy(), "reply_to_message": {"message_id": 902, "chat": {"id": CHAT_ID, "type": "private"}, "text": "Reply with a destination folder"}}
+    }), &mut offset).await;
+    assert!(
+        mock.state
+            .plain_message_texts
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|text| {
+                text.contains("A previous move for this torrent or path still awaits verification.")
+            }),
+        "pending approval must report why it was blocked"
+    );
+    assert_eq!(
+        mock.state.move_posts.load(Ordering::Acquire),
+        1,
+        "same-path reapproval while pending must not post again"
+    );
+    assert!(
+        keyboard_callbacks_for(&mock, mock_card_message_id(2)).is_empty(),
+        "pending same-path preview must not offer a second confirmation"
+    );
+
+    fs::rename(&source_content, destination.join("Album"))
+        .expect("delayed qBittorrent move should materialize");
+    *mock
+        .state
+        .reported_move_path
+        .lock()
+        .expect("reported path should not be poisoned") = Some(destination.clone());
+    if let Some(record) = mock
+        .state
+        .catalog_records
+        .lock()
+        .expect("catalog records should not be poisoned")
+        .iter_mut()
+        .find(|record| {
+            record
+                .get("hash")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|hash| hash == torrent_hash)
+        })
+    {
+        record["save_path"] = serde_json::Value::String(destination.to_string_lossy().into_owned());
+        record["content_path"] =
+            serde_json::Value::String(destination.join("Album").to_string_lossy().into_owned());
+    }
+    assert_eq!(
+        fs::read(destination.join("Album/selected.m4a")).expect("relocated payload should exist"),
+        b"complete synthetic payload"
+    );
+    assert!(
+        !source_content.exists(),
+        "delayed relocation should remove the original payload path"
+    );
+    let observed = torrent
+        .remote_snapshot(torrent_hash.clone())
+        .await
+        .expect("qBittorrent location should read back");
+    assert_eq!(observed.save_path, destination);
+    assert_eq!(observed.state, "uploading");
+    tokio::time::timeout(MAX_TEST_WAIT, async {
+        loop {
+            let completed = mock
+                .state
+                .card_edit_texts
+                .lock()
+                .expect("edit log should not be poisoned")
+                .get(&preview_message_id)
+                .is_some_and(|texts| {
+                    texts
+                        .iter()
+                        .any(|text| text.contains("Torrent move verified at"))
+                });
+            if completed {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("Telegram should report reconciled move completion");
+    assert_eq!(mock.state.move_posts.load(Ordering::Acquire), 1);
+    process_update(&context, serde_json::json!({
+        "update_id": 8308,
+        "callback_query": {"id": "move-confirm-duplicate", "from": {"id": CHAT_ID}, "message": {"message_id": preview_message_id, "chat": {"id": CHAT_ID, "type": "private"}}, "data": confirm}
+    }), &mut offset).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        mock.state.move_posts.load(Ordering::Acquire),
+        1,
+        "replayed confirmation must not submit again"
+    );
+
+    let _ = shutdown_tx.send(true);
+    drop(context);
+    drop(torrent);
+    wait_until_reopenable_torrent(torrent_settings).await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn filtered_catalog_scans_past_api_page_and_opens_exact_match() {
+    let root = unique_test_root();
+    let source_root = root.join("qbit-downloads");
+    fs::create_dir_all(&source_root).expect("download folder should exist");
+    let fixture = TorrentFileFixture {
+        path: "Album/selected.m4a".into(),
+        bytes: b"synthetic source".to_vec(),
+    };
+    let (torrent_bytes, torrent_hash) = make_torrent(std::slice::from_ref(&fixture));
+    let mut catalog = (0..101)
+        .map(|index| {
+            catalog_record(
+                &format!("{:040x}", index + 1),
+                &format!("Unrelated task {index}"),
+                &source_root,
+                100,
+            )
+        })
+        .collect::<Vec<_>>();
+    catalog.push(catalog_record(
+        &torrent_hash,
+        "Rare Match After First Page",
+        &source_root,
+        fixture.bytes.len() as u64,
+    ));
+    let mock = MockHttpServer::start_existing(
+        torrent_bytes,
+        torrent_hash.clone(),
+        source_root,
+        vec![fixture],
+        catalog,
+    )
+    .await;
+    let telegram = mock.telegram();
+    let torrent_settings = torrent_settings(mock.base_url.clone(), root.join("qbit-state"));
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let torrent = TorrentService::new(
+        torrent_settings.clone(),
+        telegram.clone(),
+        None,
+        private_music_settings(&root).max_file_bytes,
+        shutdown_rx,
+    )
+    .expect("torrent service should use mock qBittorrent");
+    torrent.start();
+    let mut config = AppConfig::for_test();
+    config.telegram.allowed_chat_ids = vec![CHAT_ID];
+    config.downloads.video_dir = root.join("video-queue");
+    config.downloads.pdf_dir = root.join("pdf-queue");
+    fs::create_dir_all(&config.downloads.video_dir).expect("video queue should exist");
+    fs::create_dir_all(&config.downloads.pdf_dir).expect("PDF queue should exist");
+    let context = build_context(telegram, config, Arc::clone(&torrent));
+    let mut offset = None;
+    process_update(&context, serde_json::json!({
+        "update_id": 8201,
+        "message": {"message_id": 820, "chat": {"id": CHAT_ID, "type": "private"}, "from": {"id": CHAT_ID}, "text": "/torrents filter rare match after first page"}
+    }), &mut offset).await;
+
+    let list_message_id = mock_card_message_id(0);
+    let select = wait_for_catalog_callback(&mock, list_message_id, 0, 's').await;
+    let callbacks = keyboard_callbacks_for(&mock, list_message_id);
+    assert_eq!(
+        callbacks.len(),
+        1,
+        "only the exact matching task should be shown"
+    );
+    assert_eq!(callbacks[0], select);
+    process_catalog_callback(
+        &context,
+        &mut offset,
+        8202,
+        "select-filter-match",
+        CHAT_ID,
+        list_message_id,
+        select,
+    )
+    .await;
+    let detail_select = wait_for_catalog_callback(&mock, list_message_id, 0, 'o').await;
+    assert!(
+        keyboard_callbacks_for(&mock, list_message_id)
+            .iter()
+            .any(|callback| { callback.rsplit(':').next() == Some("m") }),
+        "selected task should expose Move"
+    );
+    let exact_detail = mock
+        .state
+        .card_edit_texts
+        .lock()
+        .expect("edit log should not be poisoned")
+        .get(&list_message_id)
+        .and_then(|texts| texts.last())
+        .is_some_and(|text| text.contains("Rare Match After First Page"));
+    assert!(
+        exact_detail,
+        "selected task should appear in its detail view"
+    );
+    assert_eq!(detail_select.rsplit(':').next(), Some("o"));
+
+    let _ = shutdown_tx.send(true);
+    drop(context);
+    drop(torrent);
     wait_until_reopenable_torrent(torrent_settings).await;
     let _ = fs::remove_dir_all(&root);
 }

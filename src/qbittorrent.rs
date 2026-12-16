@@ -12,6 +12,39 @@ use reqwest::{Method, Response, StatusCode, Url};
 use serde_json::Value;
 use tokio::sync::Mutex;
 
+#[derive(Debug)]
+pub enum QbittorrentRejected {
+    Http(u16),
+    Connection,
+}
+
+impl fmt::Display for QbittorrentRejected {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Http(status) => write!(
+                formatter,
+                "qBittorrent rejected the torrent move with HTTP {status}"
+            ),
+            Self::Connection => {
+                formatter.write_str("Could not establish the connection for the torrent move")
+            }
+        }
+    }
+}
+
+impl std::error::Error for QbittorrentRejected {}
+
+#[derive(Debug)]
+pub struct QbittorrentTorrentNotFound;
+
+impl fmt::Display for QbittorrentTorrentNotFound {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("qBittorrent torrent was not found")
+    }
+}
+
+impl std::error::Error for QbittorrentTorrentNotFound {}
+
 use crate::torrent_types::{
     DEFAULT_MAX_FILES, DEFAULT_MAX_TORRENT_BYTES, MAX_API_TORRENTS, RemoteTorrentFile,
     SubmitDisposition, SubmitResult, TorrentIdentity, TorrentRemoteSnapshot, TorrentSettings,
@@ -205,6 +238,38 @@ impl QbittorrentClient {
         Ok(())
     }
 
+    /// Move one exact torrent to a new local directory. The request is sent once; on any
+    /// transport error the caller must read back the task because the outcome is unknown.
+    pub async fn set_location(&self, hash: &str, location: &Path) -> Result<()> {
+        validate_hash_parameter(hash)?;
+        let location = validate_absolute_path_input(location)?;
+        let sid = self.sid.lock().await.clone();
+        let response = self
+            .request(Method::POST, "torrents/setLocation")
+            .maybe_cookie(sid.as_deref())
+            .form(&[("hashes", hash), ("location", location)])
+            .send()
+            .await
+            .map_err(|error| {
+                if error.is_connect() {
+                    QbittorrentRejected::Connection.into()
+                } else {
+                    anyhow!("qBittorrent move request failed")
+                }
+            })?;
+        let status = response.status();
+        if matches!(status.as_u16(), 400 | 401 | 403 | 404 | 409) {
+            return Err(QbittorrentRejected::Http(status.as_u16()).into());
+        }
+        let _body = read_limited(response, MAX_AUTH_RESPONSE_BYTES).await?;
+        ensure!(
+            status.is_success(),
+            "qBittorrent set location failed with HTTP {}",
+            status.as_u16()
+        );
+        Ok(())
+    }
+
     /// Submit exactly once. Callers must reconcile the identity with `lookup` regardless of
     /// response status or transport outcome; an HTTP success alone never proves admission.
     pub async fn submit(&self, raw_torrent: Vec<u8>, file_name: String) -> Result<SubmitResult> {
@@ -369,7 +434,7 @@ impl QbittorrentClient {
                     .and_then(Value::as_str)
                     .is_some_and(|value| value.eq_ignore_ascii_case(hash))
             })
-            .ok_or_else(|| anyhow!("qBittorrent torrent was not found"))?;
+            .ok_or(QbittorrentTorrentNotFound)?;
         self.finish_snapshot(parse_torrent_info(record)?).await
     }
 
@@ -382,6 +447,9 @@ impl QbittorrentClient {
         let records = response
             .as_array()
             .ok_or_else(|| anyhow!("qBittorrent returned an invalid torrent list"))?;
+        if records.is_empty() {
+            return Err(QbittorrentTorrentNotFound.into());
+        }
         let record = records
             .iter()
             .find(|record| {
@@ -390,7 +458,7 @@ impl QbittorrentClient {
                     .and_then(Value::as_str)
                     .is_some_and(|value| value.eq_ignore_ascii_case(hash))
             })
-            .ok_or_else(|| anyhow!("qBittorrent torrent was not found"))?;
+            .context("qBittorrent did not return the requested torrent in its summary")?;
         parse_torrent_info(record)
     }
 

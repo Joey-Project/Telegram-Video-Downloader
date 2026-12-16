@@ -330,6 +330,21 @@ pub(crate) async fn handle_command(
         return true;
     };
     match parts.as_slice() {
+        [_, "filter"] => {
+            send_or_log(&context.telegram, chat_id, "Usage: /torrents filter KEYWORDS.".into()).await;
+        }
+        [_, "filter", query @ ..] => {
+            if let Some(user_id) = user_id {
+                crate::torrent_catalog::open_filtered_catalog(
+                    context,
+                    update_id,
+                    user_id,
+                    chat_id,
+                    &query.join(" "),
+                )
+                .await;
+            }
+        }
         [_, "saved"] => match service.list(chat_id).await {
             Ok(mut tasks) => {
                 if tasks.is_empty() {
@@ -382,7 +397,7 @@ pub(crate) async fn handle_command(
                 send_or_log(&context.telegram, chat_id, "This torrent card could not be opened. Refresh /torrents and choose the task again.".into()).await;
             }
         }
-        _ => send_or_log(&context.telegram, chat_id, "Usage: /torrents or /torrents TASK_ID.".into()).await,
+        _ => send_or_log(&context.telegram, chat_id, "Usage: /torrents, /torrents filter KEYWORDS, /torrents saved, or /torrents TASK_ID.".into()).await,
     }
     true
 }

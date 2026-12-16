@@ -223,10 +223,7 @@ async fn dispatch_caps_total_active_workers_while_intents_are_blocked() {
         })
         .expect("hold active task deadlines while testing admission");
 
-    let due = manager
-        .store
-        .ready_task_ids(unix_seconds())
-        .expect("read due test tasks");
+    let due = manager.ready_task_ids().expect("read due test tasks");
     assert!(active_ids.iter().all(|task_id| !due.contains(task_id)));
     assert!(!due.is_empty(), "queued tasks should remain due");
 

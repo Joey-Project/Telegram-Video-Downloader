@@ -77,6 +77,8 @@ mod torrent_metainfo;
 mod torrent_miniapp;
 #[cfg(test)]
 pub(crate) mod torrent_miniapp_tests;
+mod torrent_move;
+mod torrent_move_bot;
 mod torrent_runtime;
 mod torrent_subtitle_files;
 mod torrent_subtitle_search;
@@ -8971,6 +8973,9 @@ async fn handle_telegram_message(
     update_id: i64,
     message: &telegram::Message,
 ) -> Result<()> {
+    if torrent_move_bot::handle_message(&context, message).await {
+        return Ok(());
+    }
     if torrent_subtitles::handle_document(&context, message).await {
         return Ok(());
     }
@@ -9337,7 +9342,7 @@ fn default_bot_commands() -> Vec<BotCommand> {
         },
         BotCommand {
             command: "torrents".to_string(),
-            description: "View torrent downloads and choose Music imports.".to_string(),
+            description: "Find, manage, and move torrent downloads.".to_string(),
         },
         BotCommand {
             command: "magnet".to_string(),
@@ -9487,7 +9492,10 @@ fn help_message() -> String {
         "/queue - View active tasks; use /queue history [page] for history.",
         "/preview TASK_ID - Refresh an Instagram preview from a completed task.",
         "/music - View music imports; /music retry TASK_ID or /music cancel TASK_ID.",
-        "/torrents - Manage qBittorrent tasks and choose music to import; /torrents saved shows retained imports.",
+        "/torrents - Manage qBittorrent tasks and choose music to import.",
+        "/torrents filter KEYWORDS - Search by name or hash. Example: /torrents filter sheep detective",
+        "To move a completed torrent, select it in the search results, tap Move, and reply with the destination folder. Review both paths and the collision check, then confirm or cancel.",
+        "/torrents saved - Show retained torrent records.",
         "/magnet LINK - Download a magnet link and wait for its file list.",
         "/bbdown login [web|tv|access-key] - Log in to Bilibili for BBDown downloads.",
         "/bbdown status - Check saved BBDown credentials.",
@@ -13932,6 +13940,9 @@ async fn queue_queued_task(
 }
 
 async fn handle_callback_query(context: BotContext, callback_query: CallbackQuery) {
+    if torrent_move_bot::handle_callback(&context, &callback_query).await {
+        return;
+    }
     if torrent_subtitles::handle_callback(&context, &callback_query).await {
         return;
     }
@@ -20747,6 +20758,11 @@ print(json.dumps({"ok": True}))
             "/pdf URL",
             "/html URL",
             "/story INSTAGRAM_PROFILE_URL",
+            "/torrents filter KEYWORDS",
+            "/torrents filter sheep detective",
+            "tap Move, and reply with the destination folder",
+            "then confirm or cancel",
+            "/torrents saved",
             "/bbdown login [web|tv|access-key]",
             "/bbdown status",
         ] {

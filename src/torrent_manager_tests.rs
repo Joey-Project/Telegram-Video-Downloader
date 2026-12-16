@@ -484,6 +484,69 @@ fn remote_snapshot(
     }
 }
 
+#[test]
+fn pending_torrent_move_survives_reopen_and_reserves_its_destination() {
+    let fixture = Fixture::new();
+    let mut first = remote_snapshot(&fixture.metainfo, &fixture.source_root, &[1.0; 2], 1.0, 0);
+    let top = first.files[0]
+        .relative_path
+        .iter()
+        .next()
+        .unwrap()
+        .to_os_string();
+    first.content_path = Some(first.save_path.join(&top));
+    let destination = fixture.state_dir.with_file_name("destination");
+    fs::create_dir(&destination).unwrap();
+    for file in &first.files {
+        let path = first.save_path.join(&file.relative_path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, vec![1; file.size as usize]).unwrap();
+    }
+    let plan = RelocationPlan::preview(&first, &destination).unwrap();
+    let backend = fixture.backend(Vec::new(), None);
+    let manager = TorrentManager::open(fixture.settings(), backend.clone()).unwrap();
+    let receipt = TorrentMoveMessage {
+        owner: 9001,
+        message_id: 42,
+    };
+    manager.record_pending_move(plan.clone(), receipt).unwrap();
+    drop(manager);
+
+    let reopened = TorrentManager::open(fixture.settings(), backend).unwrap();
+    let pending = reopened.pending_move_plans().unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].1, receipt);
+    assert!(
+        !reopened
+            .finish_pending_move(
+                plan.hash(),
+                TorrentMoveMessage {
+                    message_id: 40,
+                    ..receipt
+                }
+            )
+            .unwrap()
+    );
+    assert!(reopened.check_pending_move(&plan).is_err());
+
+    let mut other = first.clone();
+    other.hash = "b".repeat(40);
+    other.save_path = fixture.source_root.with_file_name("other-downloads");
+    let other_top = top.to_str().unwrap().to_ascii_uppercase();
+    other.content_path = Some(other.save_path.join(&other_top));
+    for file in &mut other.files {
+        file.relative_path =
+            Path::new(&other_top).join(file.relative_path.strip_prefix(&top).unwrap());
+        let path = other.save_path.join(&file.relative_path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, vec![2; file.size as usize]).unwrap();
+    }
+    let other = RelocationPlan::preview(&other, &destination).unwrap();
+    assert!(reopened.check_pending_move(&other).is_err());
+    assert!(reopened.finish_pending_move(plan.hash(), receipt).unwrap());
+    reopened.check_pending_move(&other).unwrap();
+}
+
 fn bencode_bytes(value: &[u8]) -> Vec<u8> {
     let mut output = format!("{}:", value.len()).into_bytes();
     output.extend_from_slice(value);
