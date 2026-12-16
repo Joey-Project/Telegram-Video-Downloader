@@ -16,35 +16,51 @@ use crate::social_media::{
 };
 use crate::telegram::TelegramClient;
 use anyhow::{Context, Result, ensure};
+use serde_json::value::RawValue;
 use serde_json::{Map, Value};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 const METADATA_DIR: &str = ".instagram-preview-metadata";
 const MAX_CARD_BYTES: usize = 24 * 1024 * 1024;
+const STORY_TEXT_FIELDS: &[&str] = &[
+    "username",
+    "fullname",
+    "date",
+    "audio_title",
+    "story_caption",
+];
+const POST_TEXT_FIELDS: &[&str] = &[
+    "username",
+    "fullname",
+    "date",
+    "post_date",
+    "location_name",
+    "description",
+    "item_caption",
+    "media_caption",
+    "audio_title",
+];
 
 fn preview_metadata(value: &Value, resolved_url: &str) -> Value {
     let mut metadata = Map::new();
-    for name in [
-        "username",
-        "fullname",
-        "date",
-        "post_date",
-        "location_name",
-        "description",
-        "item_caption",
-        "media_caption",
-        "audio_title",
-    ] {
-        let limit = if matches!(name, "description" | "item_caption" | "media_caption") {
+    let fields = if is_instagram_story(resolved_url) {
+        STORY_TEXT_FIELDS
+    } else {
+        POST_TEXT_FIELDS
+    };
+    for &name in fields {
+        let limit = if matches!(
+            name,
+            "description" | "item_caption" | "media_caption" | "story_caption"
+        ) {
             32 * 1024
         } else {
             4 * 1024
         };
-        if let Some(text) = value
-            .get(name)
-            .and_then(Value::as_str)
-            .filter(|text| text.len() <= limit)
-        {
+        if let Some(text) = value.get(name).and_then(Value::as_str).filter(|text| {
+            text.len() <= limit && (name != "story_caption" || !text.trim().is_empty())
+        }) {
             metadata.insert(name.to_owned(), text.into());
         }
     }
@@ -68,15 +84,29 @@ fn preview_metadata(value: &Value, resolved_url: &str) -> Value {
     if is_instagram_post(resolved_url) {
         metadata.insert("post_url".into(), resolved_url.into());
     }
-    if is_instagram_story(resolved_url)
-        && let Some(caption) = value
-            .get("story_caption")
-            .and_then(Value::as_str)
-            .filter(|text| !text.trim().is_empty() && text.len() <= 32 * 1024)
-    {
-        metadata.insert("story_caption".into(), caption.into());
-    }
     Value::Object(metadata)
+}
+
+pub(super) fn read_instagram_sidecar(bytes: &[u8], story: bool) -> Option<Value> {
+    if !story {
+        return serde_json::from_slice(bytes).ok();
+    }
+    // A provider may escape an invalid surrogate in an optional field. Decode
+    // each selected field on its own so a valid Story caption still survives.
+    let raw = serde_json::from_slice::<BTreeMap<String, &RawValue>>(bytes).ok()?;
+    let fields = raw
+        .into_iter()
+        .filter(|(name, _)| {
+            STORY_TEXT_FIELDS.contains(&name.as_str())
+                || matches!(name.as_str(), "user" | "audio_artist" | "media_id")
+        })
+        .filter_map(|(name, value)| {
+            serde_json::from_str(value.get())
+                .ok()
+                .map(|value| (name, value))
+        })
+        .collect::<Map<String, Value>>();
+    Some(Value::Object(fields))
 }
 
 fn metadata_name(index: usize) -> String {
@@ -95,6 +125,7 @@ pub(super) fn read_preview_sidecars(
 ) -> Result<PreviewSidecars> {
     let mut raw = Vec::new();
     let mut display = Vec::new();
+    let story = is_instagram_story(&originals.url);
     for (index, original) in originals.files.iter().enumerate() {
         let path = directory.join(format!("{}.json", original.name));
         let Some(file) = root.open_bound_file(&path)? else {
@@ -110,7 +141,7 @@ pub(super) fn read_preview_sidecars(
         if let Some(row) = file
             .read_limited(MAX_INSTAGRAM_METADATA)
             .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .and_then(|bytes| read_instagram_sidecar(&bytes, story))
         {
             display.push((index + 1, preview_metadata(&row, &originals.url)));
         }
@@ -129,25 +160,34 @@ pub(super) fn save_preview_metadata(
     let directory = archive.join(METADATA_DIR);
     root.create_dir(&directory, 0o700)?;
     private_directory_identity(root, &directory)?;
+    let mut result = Ok(());
     for (index, metadata) in items {
         let path = directory.join(metadata_name(index));
-        let bytes = serde_json::to_vec(&metadata)?;
-        ensure!(
-            bytes.len() <= MAX_INSTAGRAM_METADATA,
-            "Instagram preview metadata is too large"
-        );
-        if let Some(existing) = root.open_bound_file(&path)? {
-            existing.validate_private_single_link(0o600)?;
-            if existing.read_limited(MAX_INSTAGRAM_METADATA)? == bytes {
-                continue;
-            }
-            // A stopped render may have left a partially written file. The
-            // caller still has the raw sidecar until this save attempt finishes.
-            let entry = root.bind_entry(&path, false)?;
-            root.remove_bound_file_if_identity(&entry, existing.identity())?;
+        let row = save_preview_metadata_row(root, &path, &metadata);
+        if result.is_ok() {
+            result = row;
         }
-        root.create_new_bound_file(&path, &bytes, 0o600)?;
     }
+    result
+}
+
+fn save_preview_metadata_row(root: &RootedFs, path: &Path, metadata: &Value) -> Result<()> {
+    let bytes = serde_json::to_vec(metadata)?;
+    ensure!(
+        bytes.len() <= MAX_INSTAGRAM_METADATA,
+        "Instagram preview metadata is too large"
+    );
+    if let Some(existing) = root.open_bound_file(path)? {
+        existing.validate_private_single_link(0o600)?;
+        if existing.read_limited(MAX_INSTAGRAM_METADATA)? == bytes {
+            return Ok(());
+        }
+        // A stopped render may have left a partially written file. The raw
+        // sidecar is still available while repairing it.
+        let entry = root.bind_entry(path, false)?;
+        root.remove_bound_file_if_identity(&entry, existing.identity())?;
+    }
+    root.create_new_bound_file(path, &bytes, 0o600)?;
     Ok(())
 }
 
@@ -317,7 +357,7 @@ fn refresh_inputs(
     originals: &Originals,
     scratch_root: &RootedFs,
     scratch: &Path,
-) -> Result<(Vec<PathBuf>, Option<String>, bool)> {
+) -> Result<(Vec<PathBuf>, Option<String>, bool, bool)> {
     let directory = archive.join(METADATA_DIR);
     let archive_identity = private_directory_identity(root, archive)?;
     let has_saved_metadata = root.entry_identity_if_parent_exists(&directory)?.is_some();
@@ -327,6 +367,7 @@ fn refresh_inputs(
     let mut files = Vec::with_capacity(originals.files.len());
     let mut metadata = Vec::new();
     let mut author = None;
+    let mut damaged_metadata = false;
     for (index, original) in originals.files.iter().enumerate() {
         let path = archive.join(&original.name);
         let file = root
@@ -337,15 +378,17 @@ fn refresh_inputs(
             "An archived Instagram original changed since download"
         );
         files.push(path);
-        let stored = if has_saved_metadata {
-            root.open_bound_file(&directory.join(metadata_name(index + 1)))?
-                .map(|file| -> Result<Value> {
-                    file.validate_private_single_link(0o600)?;
-                    Ok(serde_json::from_slice(
-                        &file.read_limited(MAX_INSTAGRAM_METADATA)?,
-                    )?)
-                })
-                .transpose()?
+        let stored = if has_saved_metadata
+            && let Some(file) = root.open_bound_file(&directory.join(metadata_name(index + 1)))?
+        {
+            file.validate_private_single_link(0o600)?;
+            let row = file
+                .read_limited(MAX_INSTAGRAM_METADATA)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                .filter(Value::is_object);
+            damaged_metadata |= row.is_none();
+            row
         } else {
             None
         };
@@ -364,7 +407,7 @@ fn refresh_inputs(
         "The Instagram archive changed during preview refresh"
     );
     save_preview_metadata(scratch_root, scratch, metadata)?;
-    Ok((files, author, !has_saved_metadata))
+    Ok((files, author, !has_saved_metadata, damaged_metadata))
 }
 
 fn refreshed_filename(archive_file: Option<&Path>, card_name: &str, item: usize) -> String {
@@ -400,7 +443,7 @@ pub(crate) async fn refresh_instagram_preview(
     let stage = scratch.path().to_owned();
     let output = stage.join("cards");
     scratch_root.create_dir(&output, 0o700)?;
-    let (files, author, legacy) = tokio::task::spawn_blocking({
+    let (files, author, legacy, damaged_metadata) = tokio::task::spawn_blocking({
         let archive = archive.clone();
         let stage = stage.clone();
         let scratch_root = scratch_root.clone();
@@ -410,6 +453,9 @@ pub(crate) async fn refresh_instagram_preview(
     .context("Instagram preview input verification did not finish")??;
 
     let mut diagnostics: Vec<String> = Vec::new();
+    if damaged_metadata {
+        diagnostics.push("metadata_unavailable".into());
+    }
     let avatar = if let Some(author) = author.as_deref() {
         match instagram_preview_avatar(config, author, None).await {
             Ok(avatar) => Some(avatar),
@@ -539,6 +585,25 @@ mod tests {
     }
 
     #[test]
+    fn instagram_preview_saves_other_rows_after_one_save_fails() {
+        let source = private_instagram_avatar_directory().unwrap();
+        let root = RootedFs::new(source.path()).unwrap();
+        let metadata_dir = source.path().join(METADATA_DIR);
+        root.create_dir(&metadata_dir, 0o700).unwrap();
+        root.create_dir(&metadata_dir.join(metadata_name(1)), 0o700)
+            .unwrap();
+        let rows = vec![
+            (1, serde_json::json!({"story_caption":"Blocked"})),
+            (2, serde_json::json!({"story_caption":"Saved"})),
+        ];
+        assert!(save_preview_metadata(&root, source.path(), rows).is_err());
+        let row: Value =
+            serde_json::from_slice(&std::fs::read(metadata_dir.join(metadata_name(2))).unwrap())
+                .unwrap();
+        assert_eq!(row["story_caption"], "Saved");
+    }
+
+    #[test]
     fn instagram_preview_refresh_reuses_metadata_and_rejects_changed_originals() {
         let source = private_instagram_avatar_directory().unwrap();
         let root = RootedFs::new(source.path()).unwrap();
@@ -576,11 +641,12 @@ mod tests {
             .unwrap();
         let scratch = private_instagram_avatar_directory().unwrap();
         let scratch_root = RootedFs::new(scratch.path()).unwrap();
-        let (files, author, legacy) =
+        let (files, author, legacy, damaged_metadata) =
             refresh_inputs(&root, &archive, &originals, &scratch_root, scratch.path()).unwrap();
         assert_eq!(files.as_slice(), std::slice::from_ref(&media));
         assert_eq!(author.as_deref(), Some("example_user"));
         assert!(!legacy);
+        assert!(!damaged_metadata);
         let sidecar = scratch.path().join(METADATA_DIR).join(metadata_name(1));
         let copied: Value = serde_json::from_slice(&std::fs::read(sidecar).unwrap()).unwrap();
         assert_eq!(copied["description"], "Original caption");
@@ -589,6 +655,13 @@ mod tests {
             root.open_bound_file(&media).unwrap().unwrap().identity(),
             identity
         );
+
+        let damaged = archive.join(METADATA_DIR).join(metadata_name(1));
+        std::fs::write(&damaged, b"{").unwrap();
+        let (_, author, _, damaged_metadata) =
+            refresh_inputs(&root, &archive, &originals, &scratch_root, scratch.path()).unwrap();
+        assert!(damaged_metadata);
+        assert_eq!(author.as_deref(), Some("example_user"));
 
         std::fs::write(&media, b"modified").unwrap();
         let error =

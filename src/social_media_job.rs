@@ -1156,7 +1156,7 @@ fn instagram_preview_plan(
         let item = file
             .read_limited(MAX_INSTAGRAM_METADATA)
             .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .and_then(|bytes| preview_retry::read_instagram_sidecar(&bytes, story))
             .map(|value| InstagramNamingMetadata::from_sidecar(&value, story))
             .unwrap_or_default();
         metadata.push(item);
@@ -2532,7 +2532,7 @@ printf 'synthetic card' > "$output/item-001.jpg"
             .unwrap();
         root.create_new_bound_file(
             &sidecar,
-            r#"{"date":"2026-12-15 12:02:03","media_id":"456","story_caption":"古早视频两条"}"#
+            r#"{"date":"2026-12-15 12:02:03","media_id":"456","story_caption":"古早视频两条","description":"\ud800","post_date":"2026-12-14 12:02:03"}"#
                 .as_bytes(),
             0o600,
         )
@@ -2561,6 +2561,8 @@ printf 'synthetic card' > "$output/item-001.jpg"
         )
         .unwrap();
         assert_eq!(archived["story_caption"], "古早视频两条");
+        assert!(archived.get("description").is_none());
+        assert!(archived.get("post_date").is_none());
     }
 
     #[tokio::test]
