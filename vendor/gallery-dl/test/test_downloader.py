@@ -167,6 +167,28 @@ class TestDownloaderConfig(unittest.TestCase):
         self.assertEqual(dl.rate(), 42)
         self.assertEqual(dl.part, False)
 
+    def test_config_http_zero_sleep_retries(self):
+        config.set(("downloader", "http"), "sleep-retries", 0)
+        config.set(("downloader", "http"), "sleep-429", 2)
+        config.set(("downloader", "http"), "retries", 2)
+        config.set(("downloader", "http"), "part", False)
+
+        job = FakeJob()
+        dl = downloader.find("http")(job)
+        responses = [
+            Mock(status_code=429, reason="Too Many Requests", headers={}),
+            Mock(status_code=503, reason="Service Unavailable", headers={}),
+            Mock(status_code=503, reason="Service Unavailable", headers={}),
+        ]
+
+        with patch.object(dl.session, "request", side_effect=responses) as req, \
+                patch("gallery_dl.downloader.http.time.sleep") as sleep:
+            result = dl.download("https://example.org/file", job.pathfmt)
+
+        self.assertFalse(result)
+        self.assertEqual(req.call_count, 3)
+        sleep.assert_called_once_with(2)
+
 
 class TestDownloaderBase(unittest.TestCase):
 

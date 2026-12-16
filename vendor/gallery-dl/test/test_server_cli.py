@@ -9,11 +9,13 @@
 
 import logging
 import os
+import queue
+import struct
 import sys
 import unittest
 from unittest.mock import patch
 
-from gallery_dl import config, output, server
+from gallery_dl import config, output, server, util
 import gallery_dl
 
 
@@ -46,6 +48,85 @@ class TestServerCLI(unittest.TestCase):
         manager.close()
 
         self.assertEqual(next(manager), "https://example.org/")
+
+    def test_listener_rejects_incomplete_and_failed_connections(self):
+        class Connection:
+            def __init__(self, chunks):
+                self.chunks = list(chunks)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                pass
+
+            def settimeout(self, timeout):
+                self.timeout = timeout
+
+            def recv(self, size):
+                if not self.chunks:
+                    return b""
+                chunk = self.chunks.pop(0)
+                if isinstance(chunk, BaseException):
+                    raise chunk
+                if len(chunk) > size:
+                    self.chunks.insert(0, chunk[size:])
+                    chunk = chunk[:size]
+                return chunk
+
+        class Listener:
+            def __init__(self, connections):
+                self.connections = list(connections)
+                self.accepted = 0
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                pass
+
+            def setsockopt(self, *args):
+                pass
+
+            def bind(self, *args):
+                pass
+
+            def listen(self):
+                pass
+
+            def settimeout(self, *args):
+                pass
+
+            def accept(self):
+                self.accepted += 1
+                return self.connections.pop(0), None
+
+        payload = util.json_dumps("https://example.org/").encode()
+        frame = server.KEY + struct.pack(">I", len(payload)) + payload
+        partial_payload_header = server.KEY + struct.pack(">I", 5)
+        timed_out = Connection((server.KEY[:3], server.socket.timeout()))
+        listener = Listener((
+            Connection((server.KEY[:2], server.KEY[2:] + b"\x00", b"")),
+            Connection((partial_payload_header, b"{")),
+            timed_out,
+            Connection((ConnectionResetError("reset"),)),
+            Connection((frame[:1], frame[1:4], frame[4:9], frame[9:])),
+        ))
+
+        class StopAfterFiveConnections:
+            def is_set(self):
+                return listener.accepted == 5
+
+        queue_obj = queue.Queue()
+        with patch.object(server.socket, "socket", return_value=listener):
+            with patch.object(server, "stop_event",
+                              StopAfterFiveConnections()):
+                with patch.object(server.log, "info"):
+                    server.listen(queue_obj)
+
+        self.assertEqual(timed_out.timeout, server.CLIENT_TIMEOUT)
+        self.assertEqual(queue_obj.get_nowait(), "https://example.org/")
+        self.assertIs(queue_obj.get_nowait(), util.SENTINEL)
 
     def test_server_send_exit_status(self):
         for sent, expected in ((True, 0), (False, 1)):
