@@ -86,6 +86,7 @@ struct StoryCheckpoint {
 struct InstagramPreviewPlan {
     prefixes: Vec<String>,
     author: Option<String>,
+    avatar_author: Option<String>,
     owner_avatar_url: Option<String>,
 }
 
@@ -1165,12 +1166,22 @@ fn instagram_preview_plan(
         .iter()
         .find_map(|item| item.username.as_deref())
         .or_else(|| instagram_story_owner(&originals.url));
+    let avatar_author = if story
+        && !story_avatar_author_allowed(
+            metadata.iter().map(|item| item.username.as_deref()),
+            author,
+        ) {
+        None
+    } else {
+        author
+    };
     let owner_avatar_url =
-        instagram_post_owner_avatar_url(&metadata, author, story).map(ToOwned::to_owned);
+        instagram_owner_avatar_url(&metadata, avatar_author).map(ToOwned::to_owned);
     let prefixes = instagram_attachment_prefixes(originals, &metadata, author, story)?;
     Ok(InstagramPreviewPlan {
         prefixes,
         author: author.map(ToOwned::to_owned),
+        avatar_author: avatar_author.map(ToOwned::to_owned),
         owner_avatar_url,
     })
 }
@@ -1192,6 +1203,7 @@ async fn prepare_instagram_previews_with_plan(
     let InstagramPreviewPlan {
         prefixes,
         author,
+        avatar_author,
         owner_avatar_url,
     } = plan;
     if sidecars.raw.is_empty() && !story {
@@ -1203,8 +1215,8 @@ async fn prepare_instagram_previews_with_plan(
         tracing::warn!("Instagram preview metadata could not be retained for refresh");
         diagnostics.push("metadata_save_failed".into());
     }
-    let avatar = if let Some(author) = author.as_deref() {
-        match instagram_preview_avatar(config, author, owner_avatar_url.as_deref()).await {
+    let avatar = if let Some(avatar_author) = avatar_author.as_deref() {
+        match instagram_preview_avatar(config, avatar_author, owner_avatar_url.as_deref()).await {
             Ok(avatar) => Some(avatar),
             Err(issue) => {
                 diagnostics.push(issue.into());
@@ -1290,13 +1302,45 @@ impl InstagramNamingMetadata {
         } else {
             &["post_date", "date"]
         };
+        let username = [value.get("username"), value.pointer("/user/username")]
+            .into_iter()
+            .flatten()
+            .filter_map(serde_json::Value::as_str)
+            .find(|username| valid_instagram_username(username))
+            .map(str::to_owned);
+        let story_avatar_username = if story {
+            value
+                .pointer("/user/username")
+                .and_then(serde_json::Value::as_str)
+                .filter(|username| valid_instagram_username(username))
+        } else {
+            None
+        };
+        let owner_avatar_url = if story {
+            let normalized_avatar = value
+                .get("username")
+                .and_then(serde_json::Value::as_str)
+                .filter(|username| valid_instagram_username(username))
+                .and_then(|_| value.get("owner_avatar_url"))
+                .and_then(serde_json::Value::as_str)
+                .filter(|url| url.len() <= MAX_INSTAGRAM_AVATAR_URL_BYTES)
+                .filter(|url| trusted_instagram_avatar_url(url).is_some());
+            let nested_avatar = story_avatar_username
+                .filter(|avatar_owner| username.as_deref() == Some(*avatar_owner))
+                .and_then(|_| value.pointer("/user/profile_pic_url"))
+                .and_then(serde_json::Value::as_str)
+                .filter(|url| url.len() <= MAX_INSTAGRAM_AVATAR_URL_BYTES)
+                .filter(|url| trusted_instagram_avatar_url(url).is_some());
+            normalized_avatar.or(nested_avatar).map(str::to_owned)
+        } else {
+            value
+                .get("owner_avatar_url")
+                .and_then(serde_json::Value::as_str)
+                .filter(|url| url.len() <= MAX_INSTAGRAM_AVATAR_URL_BYTES)
+                .map(str::to_owned)
+        };
         Self {
-            username: [value.get("username"), value.pointer("/user/username")]
-                .into_iter()
-                .flatten()
-                .filter_map(serde_json::Value::as_str)
-                .find(|username| valid_instagram_username(username))
-                .map(str::to_owned),
+            username,
             time: time_keys
                 .iter()
                 .find_map(|&field| value.get(field)?.as_str().and_then(instagram_filename_time)),
@@ -1310,33 +1354,32 @@ impl InstagramNamingMetadata {
             } else {
                 None
             },
-            owner_avatar_url: if story {
-                None
-            } else {
-                value
-                    .get("owner_avatar_url")
-                    .and_then(serde_json::Value::as_str)
-                    .filter(|url| url.len() <= MAX_INSTAGRAM_AVATAR_URL_BYTES)
-                    .map(str::to_owned)
-            },
+            owner_avatar_url,
         }
     }
 }
 
-fn instagram_post_owner_avatar_url<'a>(
+fn instagram_owner_avatar_url<'a>(
     metadata: &'a [InstagramNamingMetadata],
     author: Option<&str>,
-    story: bool,
 ) -> Option<&'a str> {
-    if story {
-        return None;
-    }
     let author = author?;
     metadata
         .iter()
         .filter(|item| item.username.as_deref() == Some(author))
         .filter_map(|item| item.owner_avatar_url.as_deref())
         .find(|url| trusted_instagram_avatar_url(url).is_some())
+}
+
+fn story_avatar_author_allowed<'a>(
+    mut row_authors: impl ExactSizeIterator<Item = Option<&'a str>>,
+    selected_author: Option<&str>,
+) -> bool {
+    match row_authors.len() {
+        0 => false,
+        1 => selected_author.is_some(),
+        _ => selected_author.is_some_and(|author| row_authors.all(|row| row == Some(author))),
+    }
 }
 
 fn valid_instagram_username(username: &str) -> bool {
@@ -2362,27 +2405,19 @@ mod tests {
             ),
         ];
         assert_eq!(
-            instagram_post_owner_avatar_url(&metadata, Some("owner"), false),
+            instagram_owner_avatar_url(&metadata, Some("owner")),
             Some(selected_url)
         );
         assert_eq!(
-            instagram_post_owner_avatar_url(&metadata, Some("other"), false),
+            instagram_owner_avatar_url(&metadata, Some("other")),
             Some(selected_url)
         );
         assert_eq!(
-            instagram_post_owner_avatar_url(&metadata, Some("someone-else"), false),
-            None
-        );
-        let story = [InstagramNamingMetadata::from_sidecar(
-            &serde_json::json!({"username":"owner","owner_avatar_url":selected_url}),
-            true,
-        )];
-        assert_eq!(
-            instagram_post_owner_avatar_url(&story, Some("owner"), true),
+            instagram_owner_avatar_url(&metadata, Some("someone-else")),
             None
         );
         assert_eq!(
-            instagram_post_owner_avatar_url(
+            instagram_owner_avatar_url(
                 &[InstagramNamingMetadata::from_sidecar(
                     &serde_json::json!({
                         "username":"owner",
@@ -2391,10 +2426,238 @@ mod tests {
                     false,
                 )],
                 Some("owner"),
-                false,
             ),
             None
         );
+    }
+
+    #[test]
+    fn instagram_story_avatar_uses_matching_user_profile_pic_from_trusted_cdn() {
+        let selected_url = "https://scontent.cdninstagram.com/avatar.jpg?stp=dst-jpg";
+        let read_story_sidecar = |value: &serde_json::Value| {
+            let bytes = serde_json::to_vec(value).unwrap();
+            preview_retry::read_instagram_sidecar(&bytes, true)
+                .expect("valid Story sidecar should be read")
+        };
+
+        let matching = read_story_sidecar(&serde_json::json!({
+            "user": {
+                "username": "owner",
+                "profile_pic_url": selected_url,
+            },
+            "story_caption": "A saved Story caption",
+            "url": "https://scontent.cdninstagram.com/story-media.jpg?token=media",
+        }));
+        assert_eq!(matching["user"]["profile_pic_url"], selected_url);
+        assert_eq!(matching["story_caption"], "A saved Story caption");
+        let metadata = [InstagramNamingMetadata::from_sidecar(&matching, true)];
+        assert_eq!(
+            instagram_owner_avatar_url(&metadata, Some("owner")),
+            Some(selected_url)
+        );
+
+        let normalized_url = "https://scontent.cdninstagram.com/normalized-avatar.jpg?stp=dst-jpg";
+        let normalized = read_story_sidecar(&serde_json::json!({
+            "username": "owner",
+            "owner_avatar_url": normalized_url,
+            "user": {
+                "username": "owner",
+                "profile_pic_url": "https://scontent.cdninstagram.com/nested-avatar.jpg",
+            },
+        }));
+        assert_eq!(
+            instagram_owner_avatar_url(
+                &[InstagramNamingMetadata::from_sidecar(&normalized, true)],
+                Some("owner"),
+            ),
+            Some(normalized_url),
+            "a trusted normalized reel avatar takes precedence over the nested profile"
+        );
+
+        let mismatched = read_story_sidecar(&serde_json::json!({
+            "username": "owner",
+            "user": {
+                "username": "someone_else",
+                "profile_pic_url": selected_url,
+            },
+        }));
+        assert_eq!(
+            instagram_owner_avatar_url(
+                &[InstagramNamingMetadata::from_sidecar(&mismatched, true)],
+                Some("owner"),
+            ),
+            None
+        );
+
+        let untrusted = read_story_sidecar(&serde_json::json!({
+            "user": {
+                "username": "owner",
+                "profile_pic_url": "https://cdn.invalid/avatar.jpg?token=secret",
+            },
+        }));
+        assert_eq!(
+            instagram_owner_avatar_url(
+                &[InstagramNamingMetadata::from_sidecar(&untrusted, true)],
+                Some("owner"),
+            ),
+            None
+        );
+
+        let untrusted_normalized = read_story_sidecar(&serde_json::json!({
+            "username": "owner",
+            "owner_avatar_url": "https://cdn.invalid/avatar.jpg?token=secret",
+            "user": {
+                "username": "owner",
+                "profile_pic_url": selected_url,
+            },
+        }));
+        assert_eq!(
+            instagram_owner_avatar_url(
+                &[InstagramNamingMetadata::from_sidecar(
+                    &untrusted_normalized,
+                    true
+                )],
+                Some("owner"),
+            ),
+            Some(selected_url),
+            "an untrusted normalized URL falls back to the matching nested profile"
+        );
+
+        let media_or_unbound_avatar = read_story_sidecar(&serde_json::json!({
+            "user": {"username": "owner"},
+            "url": selected_url,
+            "owner_avatar_url": selected_url,
+        }));
+        assert_eq!(
+            instagram_owner_avatar_url(
+                &[InstagramNamingMetadata::from_sidecar(
+                    &media_or_unbound_avatar,
+                    true
+                )],
+                Some("owner"),
+            ),
+            None,
+            "media URLs and unbound normalized avatars are not Story profile avatars"
+        );
+    }
+
+    #[test]
+    fn instagram_story_preview_plan_uses_normalized_avatar_and_sanitizes_display_metadata() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = RootedFs::new(directory.path()).unwrap();
+        let staging = root.logical_root_path().join("staging");
+        root.create_dir(&staging, 0o700).unwrap();
+        let avatar_url =
+            "https://scontent.cdninstagram.com/avatar.jpg?stp=dst-jpg&opaque=avatar-fixture";
+        let sidecar_bytes = serde_json::to_vec(&serde_json::json!({
+            "username": "owner",
+            "owner_avatar_url": avatar_url,
+            "user": {
+                "username": "owner",
+            },
+            "story_caption": "Saved caption",
+            "url": "https://scontent.cdninstagram.com/story-media.jpg?opaque=media-fixture",
+        }))
+        .unwrap();
+        root.create_new_bound_file(&staging.join("001.jpg.json"), &sidecar_bytes, 0o600)
+            .unwrap();
+        let originals = Originals {
+            version: INSTAGRAM_ALBUM_MANIFEST_VERSION,
+            chat_id: 100,
+            message_id: 200,
+            url: "https://www.instagram.com/stories/owner/123456/".into(),
+            files: vec![Original {
+                name: "001.jpg".into(),
+                sha256: "a".repeat(64),
+            }],
+            previews: Vec::new(),
+            preview_diagnostics: Vec::new(),
+        };
+
+        let plan = instagram_preview_plan(&root, &staging, &originals).unwrap();
+        assert_eq!(plan.author.as_deref(), Some("owner"));
+        assert_eq!(plan.avatar_author.as_deref(), Some("owner"));
+        assert_eq!(plan.owner_avatar_url.as_deref(), Some(avatar_url));
+
+        let sidecars = preview_retry::read_preview_sidecars(&root, &staging, &originals).unwrap();
+        assert_eq!(sidecars.display.len(), 1);
+        let display = &sidecars.display[0].1;
+        assert_eq!(display["story_caption"], "Saved caption");
+        let display_json = display.to_string();
+        assert!(!display_json.contains("profile_pic_url"));
+        assert!(!display_json.contains("cdninstagram.com"));
+        assert!(!display_json.contains("avatar-fixture"));
+        assert!(!display_json.contains("media-fixture"));
+    }
+
+    #[test]
+    fn instagram_story_preview_plan_suppresses_shared_avatar_for_mixed_authors() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = RootedFs::new(directory.path()).unwrap();
+        let staging = root.logical_root_path().join("staging");
+        root.create_dir(&staging, 0o700).unwrap();
+        let items = [
+            (
+                "001.jpg",
+                "owner",
+                "https://scontent.cdninstagram.com/owner.jpg?stp=dst-jpg",
+                "101",
+            ),
+            (
+                "002.jpg",
+                "someone_else",
+                "https://scontent.cdninstagram.com/someone-else.jpg?stp=dst-jpg",
+                "202",
+            ),
+        ];
+        for (name, username, avatar_url, media_id) in items {
+            let bytes = serde_json::to_vec(&serde_json::json!({
+                "username": username,
+                "owner_avatar_url": avatar_url,
+                "user": {"username": username},
+                "media_id": media_id,
+            }))
+            .unwrap();
+            root.create_new_bound_file(&staging.join(format!("{name}.json")), &bytes, 0o600)
+                .unwrap();
+        }
+        let originals = Originals {
+            version: INSTAGRAM_ALBUM_MANIFEST_VERSION,
+            chat_id: 100,
+            message_id: 200,
+            url: "https://www.instagram.com/stories/me/".into(),
+            files: items
+                .iter()
+                .map(|(name, _, _, _)| Original {
+                    name: (*name).into(),
+                    sha256: "a".repeat(64),
+                })
+                .collect(),
+            previews: Vec::new(),
+            preview_diagnostics: Vec::new(),
+        };
+
+        let plan = instagram_preview_plan(&root, &staging, &originals).unwrap();
+        assert_eq!(plan.author.as_deref(), Some("owner"));
+        assert_eq!(plan.avatar_author, None);
+        assert_eq!(plan.owner_avatar_url, None);
+        assert_eq!(plan.prefixes, ["owner_story_101", "someone_else_story_202"]);
+
+        let incomplete_staging = root.logical_root_path().join("incomplete-staging");
+        root.create_dir(&incomplete_staging, 0o700).unwrap();
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "username": "owner",
+            "owner_avatar_url": items[0].2,
+            "user": {"username": "owner"},
+        }))
+        .unwrap();
+        root.create_new_bound_file(&incomplete_staging.join("001.jpg.json"), &bytes, 0o600)
+            .unwrap();
+        let incomplete_plan =
+            instagram_preview_plan(&root, &incomplete_staging, &originals).unwrap();
+        assert_eq!(incomplete_plan.author.as_deref(), Some("owner"));
+        assert_eq!(incomplete_plan.avatar_author, None);
+        assert_eq!(incomplete_plan.owner_avatar_url, None);
     }
 
     #[test]
@@ -2532,7 +2795,7 @@ printf 'synthetic card' > "$output/item-001.jpg"
             .unwrap();
         root.create_new_bound_file(
             &sidecar,
-            r#"{"date":"2026-12-15 12:02:03","media_id":"456","story_caption":"古早视频两条","description":"\ud800","post_date":"2026-12-14 12:02:03"}"#
+            r#"{"date":"2026-12-15 12:02:03","media_id":"456","story_caption":"古早视频两条","story_author_comments":["第一条作者评论","Second author comment"],"description":"\ud800","post_date":"2026-12-14 12:02:03"}"#
                 .as_bytes(),
             0o600,
         )
@@ -2561,6 +2824,10 @@ printf 'synthetic card' > "$output/item-001.jpg"
         )
         .unwrap();
         assert_eq!(archived["story_caption"], "古早视频两条");
+        assert_eq!(
+            archived["story_author_comments"],
+            serde_json::json!(["第一条作者评论", "Second author comment"])
+        );
         assert!(archived.get("description").is_none());
         assert!(archived.get("post_date").is_none());
     }

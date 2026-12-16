@@ -21,6 +21,14 @@ superseded_by:
   captions and macOS Chromium cookie handling. Downloads and session recovery
   use the same installed version.
 
+- Initial Story previews prefer the author's avatar URL supplied with the reel,
+  after verifying the author and CDN host. The extractor retains that URL when
+  the profile lookup replaces the nested user object.
+- Single Story links and profile Story queues save the first page of verified
+  comments by each Story's author in provider order, within the archive limits.
+  The existing bubble uses the native caption when present or the first saved
+  comment otherwise. Each Story retains its own comment list and preview text.
+
 ## Evidence
 
 - [Upstream gallery-dl release](https://codeberg.org/mikf/gallery-dl/releases/tag/v1.32.22)
