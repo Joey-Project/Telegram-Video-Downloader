@@ -3,8 +3,8 @@
 use crate::config::AppConfig;
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
-use std::io::Read;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::io::{Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
@@ -15,9 +15,45 @@ use url::Url;
 pub(crate) const MAX_FILES: usize = 64;
 pub(crate) const MAX_STORY_FILES: usize = 100;
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const PREVIEW_RENDER_TIMEOUT: Duration = Duration::from_secs(120);
 const SESSION_STATUS_TIMEOUT: Duration = Duration::from_secs(4);
+const INSTAGRAM_SHARE_RESOLUTION_TIMEOUT: Duration = Duration::from_secs(12);
+const MAX_INSTAGRAM_SHARE_REDIRECTS: usize = 5;
+const GALLERY_VERSION_OUTPUT_LIMIT: u64 = 64;
 const DIAGNOSTIC_LIMIT: u64 = 128 * 1024;
+const INSTAGRAM_SHARE_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const INSTAGRAM_SESSION_HELPER: &str = include_str!("../scripts/instagram_session.py");
+const INSTAGRAM_POST_PREVIEW: &str = include_str!("../scripts/instagram_post_preview.py");
+const INSTAGRAM_CAROUSEL_CAPTIONS: &str = include_str!("../scripts/instagram_carousel_captions.py");
+
+const INSTAGRAM_SHARE_UNAVAILABLE: &str =
+    "Instagram could not resolve this share link. It may be stale, unavailable, or require login.";
+
+const INSTAGRAM_PREVIEW_DIAGNOSTIC_CODES: &[&str] = &[
+    "media_timeout",
+    "media_spawn_error",
+    "media_decode_error",
+    "media_no_frame",
+    "avatar_timeout",
+    "avatar_spawn_error",
+    "avatar_decode_error",
+    "avatar_no_frame",
+    "avatar_input_invalid",
+    "render_failed",
+];
+
+#[derive(Default)]
+pub(crate) struct InstagramPreviewOptions<'a> {
+    pub(crate) avatar: Option<&'a Path>,
+    pub(crate) story: bool,
+    pub(crate) story_username: Option<&'a str>,
+    pub(crate) metadata_dir: Option<&'a Path>,
+}
+
+pub(crate) struct InstagramPreviewRender {
+    pub(crate) success: bool,
+    pub(crate) diagnostics: Vec<&'static str>,
+}
 
 pub(crate) fn canonicalize_story_homepage(raw: &str) -> Option<String> {
     let url = Url::parse(raw).ok()?;
@@ -50,7 +86,8 @@ fn canonical_story_collection_url(raw: &str) -> Option<&str> {
 fn valid_instagram_homepage_owner(owner: &str) -> bool {
     valid_user(owner)
         && ![
-            "about", "accounts", "api", "direct", "explore", "p", "reel", "s", "stories", "tv",
+            "about", "accounts", "api", "direct", "explore", "p", "reel", "s", "share", "stories",
+            "tv",
         ]
         .contains(&owner)
 }
@@ -88,6 +125,9 @@ pub(crate) fn canonicalize_url(raw: &str) -> Option<String> {
         }
         "instagram.com" | "www.instagram.com" | "m.instagram.com" => {
             let base = "https://www.instagram.com";
+            if let Some(share_path) = instagram_share_path(&path.join("/")) {
+                return Some(format!("{base}/{share_path}/"));
+            }
             match path.as_slice() {
                 [kind @ ("p" | "reel" | "tv"), id] if media_code(id) => {
                     Some(format!("{base}/{kind}/{id}/"))
@@ -111,6 +151,166 @@ pub(crate) fn canonicalize_url(raw: &str) -> Option<String> {
     }
 }
 
+pub(crate) fn is_instagram_share_url(url: &str) -> bool {
+    url.strip_prefix("https://www.instagram.com/")
+        .and_then(|path| path.strip_suffix('/'))
+        .is_some_and(|path| instagram_share_path(path).is_some())
+}
+
+pub(crate) async fn resolve_instagram_share_url(raw: &str) -> Result<String> {
+    let Some(mut current) = canonical_instagram_share_url(raw) else {
+        bail!("{INSTAGRAM_SHARE_UNAVAILABLE}");
+    };
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(INSTAGRAM_SHARE_RESOLUTION_TIMEOUT)
+        .user_agent(INSTAGRAM_SHARE_USER_AGENT)
+        .build()
+        .map_err(|_| anyhow::anyhow!("{INSTAGRAM_SHARE_UNAVAILABLE}"))?;
+
+    let deadline = tokio::time::Instant::now() + INSTAGRAM_SHARE_RESOLUTION_TIMEOUT;
+    for _ in 0..=MAX_INSTAGRAM_SHARE_REDIRECTS {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            bail!("{INSTAGRAM_SHARE_UNAVAILABLE}");
+        }
+        let request = client
+            .get(current.clone())
+            .timeout(remaining)
+            .header(reqwest::header::ACCEPT, "text/html,application/xhtml+xml")
+            .header(
+                reqwest::header::HeaderName::from_static("sec-fetch-dest"),
+                "empty",
+            )
+            .header(
+                reqwest::header::HeaderName::from_static("sec-fetch-mode"),
+                "navigate",
+            )
+            .header(
+                reqwest::header::HeaderName::from_static("sec-fetch-site"),
+                "same-origin",
+            );
+        let response = request
+            .send()
+            .await
+            .map_err(|_| anyhow::anyhow!("{INSTAGRAM_SHARE_UNAVAILABLE}"))?;
+        if !is_instagram_redirect(response.status()) {
+            bail!("{INSTAGRAM_SHARE_UNAVAILABLE}");
+        }
+
+        let mut locations = response.headers().get_all(reqwest::header::LOCATION).iter();
+        let Some(location) = locations.next() else {
+            bail!("{INSTAGRAM_SHARE_UNAVAILABLE}");
+        };
+        if locations.next().is_some() {
+            bail!("{INSTAGRAM_SHARE_UNAVAILABLE}");
+        }
+        let location = location
+            .to_str()
+            .map_err(|_| anyhow::anyhow!("{INSTAGRAM_SHARE_UNAVAILABLE}"))?;
+        match instagram_share_redirect_target(&current, location) {
+            Some(InstagramShareRedirect::Share(next)) => current = next,
+            Some(InstagramShareRedirect::Content(canonical)) => return Ok(canonical),
+            None => bail!("{INSTAGRAM_SHARE_UNAVAILABLE}"),
+        }
+    }
+
+    bail!("{INSTAGRAM_SHARE_UNAVAILABLE}");
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum InstagramShareRedirect {
+    Share(Url),
+    Content(String),
+}
+
+fn canonical_instagram_share_url(raw: &str) -> Option<Url> {
+    let url = Url::parse(raw).ok()?;
+    if !trusted_instagram_https_url(&url) {
+        return None;
+    }
+    let share_path = instagram_share_path(url.path().trim_matches('/'))?;
+    Url::parse(&format!("https://www.instagram.com/{share_path}/")).ok()
+}
+
+fn instagram_share_path(path: &str) -> Option<String> {
+    let segments = path.split('/').collect::<Vec<_>>();
+    match segments.as_slice() {
+        ["share", code] if media_code(code) && !is_instagram_share_kind(code) => {
+            Some(format!("share/{code}"))
+        }
+        ["share", kind @ ("p" | "reel" | "reels" | "tv"), code] if media_code(code) => {
+            Some(format!("share/{kind}/{code}"))
+        }
+        _ => None,
+    }
+}
+
+fn is_instagram_share_kind(value: &str) -> bool {
+    matches!(value, "p" | "reel" | "reels" | "tv")
+}
+
+fn trusted_instagram_https_url(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.port().is_none()
+        && matches!(
+            url.host_str(),
+            Some("instagram.com" | "www.instagram.com" | "m.instagram.com")
+        )
+}
+
+fn is_instagram_redirect(status: reqwest::StatusCode) -> bool {
+    matches!(
+        status,
+        reqwest::StatusCode::MOVED_PERMANENTLY
+            | reqwest::StatusCode::FOUND
+            | reqwest::StatusCode::SEE_OTHER
+            | reqwest::StatusCode::TEMPORARY_REDIRECT
+            | reqwest::StatusCode::PERMANENT_REDIRECT
+    )
+}
+
+fn instagram_share_redirect_target(
+    current: &Url,
+    location: &str,
+) -> Option<InstagramShareRedirect> {
+    if !trusted_instagram_https_url(current)
+        || instagram_share_path(current.path().trim_matches('/')).is_none()
+    {
+        return None;
+    }
+    let mut target = current.join(location).ok()?;
+    if !trusted_instagram_https_url(&target) {
+        return None;
+    }
+    if let Some(content) = canonical_instagram_content_url(&target) {
+        return Some(InstagramShareRedirect::Content(content));
+    }
+    instagram_share_path(target.path().trim_matches('/'))?;
+    target.set_fragment(None);
+    Some(InstagramShareRedirect::Share(target))
+}
+
+fn canonical_instagram_content_url(url: &Url) -> Option<String> {
+    let segments = url.path().trim_matches('/').split('/').collect::<Vec<_>>();
+    let (kind, code) = match segments.as_slice() {
+        [kind @ ("p" | "reel" | "reels" | "tv"), code] => (*kind, *code),
+        [owner, kind @ ("p" | "reel" | "reels" | "tv"), code]
+            if valid_instagram_homepage_owner(owner) =>
+        {
+            (*kind, *code)
+        }
+        _ => return None,
+    };
+    if !media_code(code) {
+        return None;
+    }
+    let kind = if kind == "reels" { "reel" } else { kind };
+    Some(format!("https://www.instagram.com/{kind}/{code}/"))
+}
+
 fn numeric_id(value: &str) -> bool {
     !value.is_empty() && value.len() <= 24 && value.bytes().all(|byte| byte.is_ascii_digit())
 }
@@ -121,6 +321,38 @@ fn media_code(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+}
+
+pub(crate) fn is_instagram_post(url: &str) -> bool {
+    let Some(shortcode) = url
+        .strip_prefix("https://www.instagram.com/p/")
+        .and_then(|path| path.strip_suffix('/'))
+    else {
+        return false;
+    };
+    media_code(shortcode)
+}
+
+pub(crate) fn is_instagram_story(url: &str) -> bool {
+    if canonical_story_collection_url(url).is_some() {
+        return true;
+    }
+    if let Some(story) = url
+        .strip_prefix("https://www.instagram.com/stories/")
+        .and_then(|path| path.strip_suffix('/'))
+    {
+        let mut parts = story.split('/');
+        return parts.next().is_some_and(valid_user)
+            && parts.next().is_some_and(numeric_id)
+            && parts.next().is_none();
+    }
+    let Some((highlight, story_id)) = url
+        .strip_prefix("https://www.instagram.com/s/")
+        .and_then(|path| path.split_once("?story_media_id="))
+    else {
+        return false;
+    };
+    highlight.starts_with("aGlnaGxpZ2h0") && media_code(highlight) && numeric_id(story_id)
 }
 
 fn valid_user(value: &str) -> bool {
@@ -266,7 +498,7 @@ pub(crate) async fn download(
                 worker_failure_detail("yt-dlp", &outcome, None)
             );
         }
-        return media_files(staging, false);
+        return media_files(staging, false, false);
     }
 
     let profiles = tokio::task::spawn_blocking(instagram_profiles).await??;
@@ -293,7 +525,11 @@ async fn download_instagram(
     .await?;
     let staging_is_empty = std::fs::read_dir(staging)?.next().is_none();
     if primary.status.success() && !staging_is_empty {
-        return media_files(staging, story_collection);
+        return media_files(
+            staging,
+            story_collection,
+            is_instagram_post(url) || is_instagram_story(url),
+        );
     }
     if primary.diagnostics.failure == InstagramFailure::Account
         && let Some(fallback) = &profiles.fallback
@@ -311,7 +547,11 @@ async fn download_instagram(
         .await?;
         let staging_is_empty = std::fs::read_dir(staging)?.next().is_none();
         if fallback_outcome.status.success() && !staging_is_empty {
-            return media_files(staging, story_collection);
+            return media_files(
+                staging,
+                story_collection,
+                is_instagram_post(url) || is_instagram_story(url),
+            );
         }
         let primary_logout = primary.auth_summary.filter(|summary| {
             !matches!(summary.diagnosis, InstagramAuthDiagnosis::CheckUnavailable)
@@ -361,7 +601,38 @@ async fn run_instagram_with_recovery(
         valid_chrome_profile_path(&selected_path),
         "Resolved Instagram browser profile path is invalid"
     );
-    let mut outcome = run_instagram(config, url, staging, &selected_path, story_collection).await?;
+    // Keep the private extractor directory alive for both the normal download
+    // and its optional authenticated backup restore.
+    let carousel_extractors = if is_instagram_post(url) {
+        match create_instagram_carousel_extractors(staging) {
+            Ok(extractors) => Some(extractors),
+            Err(_) => {
+                tracing::warn!(
+                    "Instagram carousel caption extractor setup failed; using the built-in extractor"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let direct_extractors = match &carousel_extractors {
+        Some(extractors)
+            if gallery_dl_supports_carousel_extractors(&config.tools.gallery_dl, staging).await =>
+        {
+            Some(extractors.path.as_path())
+        }
+        _ => None,
+    };
+    let mut outcome = run_instagram(
+        config,
+        url,
+        staging,
+        &selected_path,
+        story_collection,
+        direct_extractors,
+    )
+    .await?;
     let staging_is_empty = std::fs::read_dir(staging)?.next().is_none();
     let provider_login_rejected = outcome.diagnostics.provider_login_rejected;
 
@@ -418,7 +689,13 @@ async fn run_instagram_with_recovery(
     ]);
     command.arg(url).arg("--directory").arg(staging);
     command.args(["--range", &range, "--filename", filename]);
+    if is_instagram_post(url) || is_instagram_story(url) {
+        command.arg("--write-metadata");
+    }
     command.arg("--profile-path").arg(&selected_path);
+    if let Some(extractors) = &carousel_extractors {
+        command.arg("--extractors").arg(&extractors.path);
+    }
 
     // The bot owns this directory so cancellation also removes the cookie copy.
     let restored = match tempfile::tempdir() {
@@ -524,6 +801,7 @@ async fn run_instagram(
     staging: &Path,
     profile: &Path,
     story_collection: bool,
+    extractors: Option<&Path>,
 ) -> Result<WorkerOutcome> {
     let mut command = tokio::process::Command::new(&config.tools.gallery_dl);
     let (range, filename) = instagram_download_limits(story_collection);
@@ -536,10 +814,213 @@ async fn run_instagram(
         &range,
     ]);
     command.arg("--directory").arg(staging);
-    command.args(["--filename", filename, "--cookies-from-browser"]);
+    command.args(["--filename", filename]);
+    if is_instagram_post(url) || is_instagram_story(url) {
+        command.arg("--write-metadata");
+    }
+    if let Some(extractors) = extractors {
+        command.arg("--extractors").arg(extractors);
+    }
+    command.arg("--cookies-from-browser");
     command.arg(format!("chrome/instagram.com:{}", profile.display()));
     command.arg("--").arg(url);
     run_worker(command, staging).await
+}
+
+async fn gallery_dl_supports_carousel_extractors(executable: &Path, staging: &Path) -> bool {
+    let mut command = tokio::process::Command::new(executable);
+    command
+        .arg("--version")
+        .current_dir(staging)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .kill_on_drop(true);
+    let Ok(mut child) = command.spawn() else {
+        return false;
+    };
+    let mut group = ProcessGroup(child.id().and_then(|id| i32::try_from(id).ok()));
+    let Some(stdout) = child.stdout.take() else {
+        return false;
+    };
+
+    let mut version_output = Vec::new();
+    let mut limited_stdout = stdout.take(GALLERY_VERSION_OUTPUT_LIMIT + 1);
+    let result = tokio::time::timeout(SESSION_STATUS_TIMEOUT, async {
+        limited_stdout.read_to_end(&mut version_output).await?;
+        if version_output.len() as u64 > GALLERY_VERSION_OUTPUT_LIMIT {
+            return Ok::<_, std::io::Error>(None);
+        }
+        child.wait().await.map(Some)
+    })
+    .await;
+    let Ok(Ok(Some(status))) = result else {
+        return false;
+    };
+    group.0 = None;
+
+    status.success() && version_output == b"1.32.21\n"
+}
+
+struct InstagramCarouselExtractors {
+    _directory: tempfile::TempDir,
+    path: PathBuf,
+}
+
+fn create_instagram_carousel_extractors(staging: &Path) -> Result<InstagramCarouselExtractors> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().canonicalize()?;
+    let staging = staging.canonicalize()?;
+    ensure!(
+        !path.starts_with(staging),
+        "Instagram extractor directory overlaps media staging"
+    );
+
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))?;
+    let directory_metadata = std::fs::symlink_metadata(&path)?;
+    ensure!(
+        directory_metadata.is_dir() && directory_metadata.mode() & 0o7777 == 0o700,
+        "Instagram extractor directory is not private"
+    );
+
+    let script_path = path.join("instagram_carousel_captions.py");
+    let mut script = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&script_path)?;
+    script.write_all(INSTAGRAM_CAROUSEL_CAPTIONS.as_bytes())?;
+    script.sync_all()?;
+
+    let script_metadata = std::fs::symlink_metadata(&script_path)?;
+    ensure!(
+        script_metadata.is_file()
+            && script_metadata.uid() == directory_metadata.uid()
+            && script_metadata.nlink() == 1
+            && script_metadata.mode() & 0o7777 == 0o600,
+        "Instagram carousel caption extractor is not private"
+    );
+
+    Ok(InstagramCarouselExtractors {
+        _directory: directory,
+        path,
+    })
+}
+
+pub(crate) async fn render_instagram_preview(
+    config: &AppConfig,
+    staging: &Path,
+    output_dir: &Path,
+    files: &[PathBuf],
+    options: InstagramPreviewOptions<'_>,
+) -> InstagramPreviewRender {
+    if files.is_empty() {
+        return failed_instagram_preview(Vec::new());
+    }
+    let project = config.resolve_project_path(Path::new("."));
+    let chrome = config.resolve_project_path(&config.tools.chrome);
+    let configured_ffmpeg = &config.tools.ffmpeg;
+    let ffmpeg = if configured_ffmpeg.components().count() > 1 {
+        config.resolve_project_path(configured_ffmpeg)
+    } else {
+        configured_ffmpeg.clone()
+    };
+    let mut command = tokio::process::Command::new(&config.tools.uv);
+    command
+        .args([
+            "run",
+            "--offline",
+            "--no-sync",
+            "--no-python-downloads",
+            "--project",
+        ])
+        .arg(project)
+        .args(["python", "-I", "-c", INSTAGRAM_POST_PREVIEW, "--chrome"])
+        .arg(chrome)
+        .arg("--ffmpeg")
+        .arg(ffmpeg)
+        .arg("--input-dir")
+        .arg(staging)
+        .arg("--output-dir")
+        .arg(output_dir);
+    if let Some(metadata_dir) = options.metadata_dir {
+        command.arg("--metadata-dir").arg(metadata_dir);
+    }
+    if let Some(avatar) = options.avatar {
+        command.arg("--avatar").arg(avatar);
+    }
+    if options.story {
+        command.arg("--story");
+        if let Some(username) = options.story_username {
+            command.arg("--username").arg(username);
+        }
+    }
+    command.arg("--files");
+    for file in files {
+        if file.parent() != Some(staging) {
+            return failed_instagram_preview(Vec::new());
+        }
+        let Some(name) = file.file_name().and_then(|name| name.to_str()) else {
+            return failed_instagram_preview(Vec::new());
+        };
+        if name.is_empty() || name.starts_with('.') || name.chars().any(char::is_control) {
+            return failed_instagram_preview(Vec::new());
+        }
+        command.arg(name);
+    }
+    let timeout = if options.story {
+        // A Story collection renders one card per item in the same browser.
+        PREVIEW_RENDER_TIMEOUT + Duration::from_secs(15 * files.len() as u64)
+    } else {
+        PREVIEW_RENDER_TIMEOUT
+    };
+    let result = tokio::time::timeout(timeout, run_worker(command, staging)).await;
+    match result {
+        Ok(Ok(outcome)) => {
+            let diagnostics = outcome.preview_diagnostics;
+            if outcome.status.success() && !diagnostics.contains(&"render_failed") {
+                InstagramPreviewRender {
+                    success: true,
+                    diagnostics,
+                }
+            } else {
+                failed_instagram_preview(diagnostics)
+            }
+        }
+        Ok(Err(_)) => failed_instagram_preview(Vec::new()),
+        Err(_) => failed_instagram_preview(vec!["render_timeout"]),
+    }
+}
+
+fn failed_instagram_preview(mut diagnostics: Vec<&'static str>) -> InstagramPreviewRender {
+    if !diagnostics.contains(&"render_failed") {
+        diagnostics.push("render_failed");
+    }
+    InstagramPreviewRender {
+        success: false,
+        diagnostics,
+    }
+}
+
+fn parse_instagram_preview_diagnostics(stderr: &str) -> Vec<&'static str> {
+    let mut diagnostics = Vec::new();
+    for line in stderr.lines() {
+        let Some(code) = line.strip_prefix("instagram-preview: ") else {
+            continue;
+        };
+        let Some(code) = INSTAGRAM_PREVIEW_DIAGNOSTIC_CODES
+            .iter()
+            .copied()
+            .find(|candidate| *candidate == code)
+        else {
+            continue;
+        };
+        if !diagnostics.contains(&code) {
+            diagnostics.push(code);
+        }
+    }
+    diagnostics
 }
 
 fn instagram_download_limits(story_collection: bool) -> (String, &'static str) {
@@ -624,6 +1105,7 @@ impl WorkerDiagnostics {
 struct WorkerOutcome {
     status: ExitStatus,
     diagnostics: WorkerDiagnostics,
+    preview_diagnostics: Vec<&'static str>,
     auth_summary: Option<InstagramAuthSummary>,
 }
 
@@ -1050,40 +1532,48 @@ async fn run_worker(mut command: tokio::process::Command, staging: &Path) -> Res
     Ok(WorkerOutcome {
         status,
         diagnostics: WorkerDiagnostics::parse(&stderr),
+        preview_diagnostics: parse_instagram_preview_diagnostics(&stderr),
         auth_summary: None,
     })
 }
 
-fn media_files(directory: &Path, story_collection: bool) -> Result<Vec<PathBuf>> {
+fn media_files(
+    directory: &Path,
+    story_collection: bool,
+    collect_metadata: bool,
+) -> Result<Vec<PathBuf>> {
     let maximum = if story_collection {
         MAX_STORY_FILES
     } else {
         MAX_FILES
     };
     let mut files = Vec::new();
+    let mut metadata_sidecars = Vec::new();
     for entry in std::fs::read_dir(directory)? {
         let entry = entry?;
         let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_str().unwrap_or_default();
+        ensure!(
+            entry.file_type()?.is_file(),
+            "A social media download left an unsupported or incomplete file"
+        );
+        if collect_metadata
+            && let Some(original_name) = name.strip_suffix(".json")
+            && supported_media_name(original_name)
+        {
+            if metadata_sidecars.len() == maximum {
+                bail!("Instagram metadata sidecars exceed the attachment count limit");
+            }
+            metadata_sidecars.push(original_name.to_owned());
+            continue;
+        }
         let extension = path
             .extension()
             .and_then(|ext| ext.to_str())
             .unwrap_or_default();
         ensure!(
-            entry.file_type()?.is_file()
-                && !entry.file_name().to_string_lossy().starts_with('.')
-                && matches!(
-                    extension.to_ascii_lowercase().as_str(),
-                    "mp4"
-                        | "webm"
-                        | "mov"
-                        | "mkv"
-                        | "jpg"
-                        | "jpeg"
-                        | "png"
-                        | "webp"
-                        | "avif"
-                        | "gif"
-                ),
+            !name.starts_with('.') && supported_media_extension(extension),
             "A social media download left an unsupported or incomplete file"
         );
         if files.len() == maximum {
@@ -1098,6 +1588,17 @@ fn media_files(directory: &Path, story_collection: bool) -> Result<Vec<PathBuf>>
         }
         files.push(path);
     }
+    if collect_metadata {
+        for original_name in metadata_sidecars {
+            ensure!(
+                files.iter().any(|path| {
+                    path.file_name()
+                        .is_some_and(|name| name == std::ffi::OsStr::new(&original_name))
+                }),
+                "Instagram metadata sidecar has no matching original media file"
+            );
+        }
+    }
     ensure!(
         !files.is_empty(),
         if story_collection {
@@ -1110,9 +1611,33 @@ fn media_files(directory: &Path, story_collection: bool) -> Result<Vec<PathBuf>>
     Ok(files)
 }
 
+fn supported_media_name(name: &str) -> bool {
+    !name.starts_with('.')
+        && Path::new(name)
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(supported_media_extension)
+}
+
+fn supported_media_extension(extension: &str) -> bool {
+    matches!(
+        extension.to_ascii_lowercase().as_str(),
+        "mp4" | "webm" | "mov" | "mkv" | "jpg" | "jpeg" | "png" | "webp" | "avif" | "gif"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn instagram_preview_diagnostics_are_whitelisted_and_deduplicated() {
+        let stderr = "noise\ninstagram-preview: media_timeout\ninstagram-preview: media_timeout\ninstagram-preview: avatar_no_frame\ninstagram-preview: unknown\n instagram-preview: media_decode_error\ninstagram-preview: render_failed extra\ninstagram-preview: render_failed\n";
+        assert_eq!(
+            parse_instagram_preview_diagnostics(stderr),
+            ["media_timeout", "avatar_no_frame", "render_failed"]
+        );
+    }
 
     fn mock_instagram_session_python(
         directory: &Path,
@@ -1141,12 +1666,19 @@ case "$4" in
         [ -d "$8" ] || exit 33
         [ "$9" = --range ] || exit 34
         [ "${{11}}" = --filename ] || exit 36
-        [ "${{13}}" = --profile-path ] && [ -d "$TMPDIR" ] || exit 38
         case "$6" in
             'https://www.instagram.com/p/Example/')
-                [ "${{10}}" = 1-65 ] && [ "${{12}}" = '{{num:0>3}}.{{extension}}' ] || exit 35 ;;
+                [ "${{10}}" = 1-65 ] && [ "${{12}}" = '{{num:0>3}}.{{extension}}' ] || exit 35
+                [ "${{13}}" = --write-metadata ] && [ "${{14}}" = --profile-path ] || exit 38
+                [ -d "$TMPDIR" ] && [ "${{16}}" = --extractors ] || exit 38
+                [ -d "${{17}}" ] && [ -f "${{17}}/instagram_carousel_captions.py" ] || exit 38 ;;
+            'https://www.instagram.com/stories/creator/123/' | 'https://www.instagram.com/s/aGlnaGxpZ2h0OjEy?story_media_id=456')
+                [ "${{10}}" = 1-65 ] && [ "${{12}}" = '{{num:0>3}}.{{extension}}' ] || exit 35
+                [ "${{13}}" = --write-metadata ] && [ "${{14}}" = --profile-path ] || exit 38
+                [ -d "$TMPDIR" ] && [ -z "${{16}}" ] || exit 38 ;;
             'https://www.instagram.com/stories/creator/')
-                [ "${{10}}" = 1-101 ] && [ "${{12}}" = '{{num:0>3}}-{{media_id}}.{{extension}}' ] || exit 35 ;;
+                [ "${{10}}" = 1-101 ] && [ "${{12}}" = '{{num:0>3}}-{{media_id}}.{{extension}}' ] || exit 35
+                [ "${{13}}" = --write-metadata ] && [ "${{14}}" = --profile-path ] && [ -d "$TMPDIR" ] && [ -z "${{16}}" ] || exit 38 ;;
             *) exit 31 ;;
         esac
         {restore_body}
@@ -1185,6 +1717,158 @@ exit 39
         assert_eq!(
             canonicalize_url("http://twitter.com/creator/status/12345?unused=1"),
             Some("https://x.com/creator/status/12345".into())
+        );
+        assert!(is_instagram_post("https://www.instagram.com/p/Example/"));
+        for story in [
+            "https://www.instagram.com/stories/creator/",
+            "https://www.instagram.com/stories/creator/123/",
+            "https://www.instagram.com/s/aGlnaGxpZ2h0OjEy?story_media_id=456",
+        ] {
+            assert!(is_instagram_story(story), "{story}");
+        }
+        for non_story in [
+            "https://www.instagram.com/p/Example/",
+            "https://www.instagram.com/stories/creator/123/extra/",
+            "https://www.instagram.com/stories/creator/abc/",
+            "https://www.instagram.com/s/aGlnaGxpZ2h0OjEy",
+            "https://www.instagram.com/s/aGlnaGxpZ2h0OjEy?story_media_id=456&tracking=1",
+        ] {
+            assert!(!is_instagram_story(non_story), "{non_story}");
+        }
+        for non_post in [
+            "https://www.instagram.com/reel/Example/",
+            "https://www.instagram.com/tv/Example/",
+            "https://www.instagram.com/stories/creator/123/",
+            "https://www.instagram.com/s/aGlnaGxpZ2h0OjEy?story_media_id=456",
+            "https://www.instagram.com/creator/avatar/",
+            "https://www.instagram.com/p/Example/?tracking=1",
+            "https://instagram.com/p/Example/",
+        ] {
+            assert!(!is_instagram_post(non_post), "{non_post}");
+        }
+    }
+
+    #[test]
+    fn instagram_share_links_canonicalize_tracking_and_reserve_share() {
+        for (input, expected) in [
+            (
+                "https://instagram.com/share/ShareSyntheticCode?igsh=tracking&utm_source=private#fragment",
+                "https://www.instagram.com/share/ShareSyntheticCode/",
+            ),
+            (
+                "http://m.instagram.com/share/p/TypedShareSynthetic?fbclid=tracking",
+                "https://www.instagram.com/share/p/TypedShareSynthetic/",
+            ),
+            (
+                "https://www.instagram.com/share/reels/ReelsShareSynthetic/?igsh=tracking",
+                "https://www.instagram.com/share/reels/ReelsShareSynthetic/",
+            ),
+        ] {
+            assert_eq!(
+                canonicalize_url(input).as_deref(),
+                Some(expected),
+                "{input}"
+            );
+            assert!(is_instagram_share_url(expected), "{expected}");
+        }
+
+        for unsupported in [
+            "https://www.instagram.com/share/",
+            "https://www.instagram.com/share",
+            "https://www.instagram.com/share/p/",
+            "https://www.instagram.com/share/Bad%2FCode/",
+            "https://www.instagram.com:8443/share/ShareSyntheticCode/",
+            "https://user@www.instagram.com/share/ShareSyntheticCode/",
+            "https://www.instagram.com.example.com/share/ShareSyntheticCode/",
+        ] {
+            assert_eq!(canonicalize_url(unsupported), None, "{unsupported}");
+            assert!(!is_instagram_share_url(unsupported), "{unsupported}");
+        }
+        let tracked = "https://instagram.com/share/ShareSyntheticCode/?igsh=tracking";
+        assert_eq!(
+            canonicalize_url(tracked).as_deref(),
+            Some("https://www.instagram.com/share/ShareSyntheticCode/")
+        );
+        assert!(!is_instagram_share_url(tracked));
+        assert_eq!(
+            canonicalize_url("https://www.instagram.com/share/"),
+            None,
+            "share must not be treated as a profile homepage"
+        );
+        assert_eq!(
+            canonicalize_story_homepage("https://www.instagram.com/share/"),
+            None,
+            "share must not be treated as a Story homepage"
+        );
+    }
+
+    #[test]
+    fn instagram_share_redirects_accept_only_bounded_trusted_destinations() {
+        let typed = Url::parse("https://www.instagram.com/share/p/TypedShareSynthetic/").unwrap();
+        assert_eq!(
+            instagram_share_redirect_target(&typed, "/p/ResolvedPostSynthetic/"),
+            Some(InstagramShareRedirect::Content(
+                "https://www.instagram.com/p/ResolvedPostSynthetic/".into()
+            ))
+        );
+
+        let bare = Url::parse("https://www.instagram.com/share/BareShareSynthetic/").unwrap();
+        assert_eq!(
+            instagram_share_redirect_target(&bare, "../../reel/ResolvedReelSynthetic/"),
+            Some(InstagramShareRedirect::Content(
+                "https://www.instagram.com/reel/ResolvedReelSynthetic/".into()
+            ))
+        );
+        assert_eq!(
+            instagram_share_redirect_target(
+                &bare,
+                "https://m.instagram.com/creator/reels/ResolvedUserReelSynthetic/?igsh=tracking"
+            ),
+            Some(InstagramShareRedirect::Content(
+                "https://www.instagram.com/reel/ResolvedUserReelSynthetic/".into()
+            ))
+        );
+
+        assert_eq!(
+            instagram_share_redirect_target(&bare, "/share/p/NextShareSynthetic/"),
+            Some(InstagramShareRedirect::Share(
+                Url::parse("https://www.instagram.com/share/p/NextShareSynthetic/").unwrap()
+            ))
+        );
+        assert_eq!(
+            instagram_share_redirect_target(
+                &bare,
+                "https://m.instagram.com/share/p/NextShareSynthetic?step=2#fragment"
+            ),
+            Some(InstagramShareRedirect::Share(
+                Url::parse("https://m.instagram.com/share/p/NextShareSynthetic?step=2").unwrap()
+            ))
+        );
+
+        for location in [
+            "/accounts",
+            "/accounts/login/",
+            "/accounts/p/ResolvedPostSynthetic/",
+            "/explore/",
+            "/share/p/",
+            "/p/Bad%2FCode/",
+            "http://www.instagram.com/p/ResolvedPostSynthetic/",
+            "https://www.instagram.com:8443/p/ResolvedPostSynthetic/",
+            "https://user@www.instagram.com/p/ResolvedPostSynthetic/",
+            "https://instagram.example/p/ResolvedPostSynthetic/",
+        ] {
+            assert_eq!(
+                instagram_share_redirect_target(&bare, location),
+                None,
+                "{location}"
+            );
+        }
+
+        let not_share = Url::parse("https://www.instagram.com/accounts/").unwrap();
+        assert_eq!(
+            instagram_share_redirect_target(&not_share, "/share/NextShareSynthetic/"),
+            None,
+            "only an intermediate share route may be followed"
         );
     }
 
@@ -1269,7 +1953,7 @@ exit 39
         for name in ["002-story-c.mp4", "001-story-b.mp4", "001-story-a.jpg"] {
             std::fs::write(fixture.path().join(name), b"story").unwrap();
         }
-        let files = media_files(fixture.path(), true).unwrap();
+        let files = media_files(fixture.path(), true, false).unwrap();
         assert_eq!(
             files
                 .iter()
@@ -1288,7 +1972,7 @@ exit 39
             )
             .unwrap();
         }
-        let error = media_files(over_limit.path(), true).unwrap_err();
+        let error = media_files(over_limit.path(), true, false).unwrap_err();
         assert!(error.to_string().contains("100-item limit"));
 
         let generic_over_limit = tempfile::tempdir().unwrap();
@@ -1300,11 +1984,396 @@ exit 39
             .unwrap();
         }
         assert!(
-            media_files(generic_over_limit.path(), false)
+            media_files(generic_over_limit.path(), false, false)
                 .unwrap_err()
                 .to_string()
                 .contains("attachment count limit")
         );
+    }
+
+    #[test]
+    fn only_paired_regular_post_metadata_sidecars_are_ignored() {
+        use std::os::unix::fs::symlink;
+
+        let fixture = tempfile::tempdir().unwrap();
+        for name in ["002.mp4", "001.jpg"] {
+            std::fs::write(fixture.path().join(name), b"media").unwrap();
+            std::fs::write(fixture.path().join(format!("{name}.json")), b"{}").unwrap();
+        }
+        assert_eq!(
+            media_files(fixture.path(), false, true).unwrap(),
+            [
+                fixture.path().join("001.jpg"),
+                fixture.path().join("002.mp4")
+            ]
+        );
+        assert!(
+            media_files(fixture.path(), false, false)
+                .unwrap_err()
+                .to_string()
+                .contains("unsupported or incomplete file")
+        );
+
+        let orphan = tempfile::tempdir().unwrap();
+        std::fs::write(orphan.path().join("001.jpg.json"), b"{}").unwrap();
+        assert!(
+            media_files(orphan.path(), false, true)
+                .unwrap_err()
+                .to_string()
+                .contains("no matching original")
+        );
+
+        let unrecognized = tempfile::tempdir().unwrap();
+        std::fs::write(unrecognized.path().join("001.jpg"), b"media").unwrap();
+        std::fs::write(unrecognized.path().join("notes.json"), b"{}").unwrap();
+        assert!(
+            media_files(unrecognized.path(), false, true)
+                .unwrap_err()
+                .to_string()
+                .contains("unsupported or incomplete file")
+        );
+
+        let symlinked = tempfile::tempdir().unwrap();
+        std::fs::write(symlinked.path().join("001.jpg"), b"media").unwrap();
+        let target = fixture.path().join("002.mp4.json");
+        symlink(target, symlinked.path().join("001.jpg.json")).unwrap();
+        assert!(
+            media_files(symlinked.path(), false, true)
+                .unwrap_err()
+                .to_string()
+                .contains("unsupported or incomplete file")
+        );
+    }
+
+    #[tokio::test]
+    async fn gallery_metadata_is_enabled_for_posts_and_supported_stories() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fixture = tempfile::tempdir().unwrap();
+        let log = fixture.path().join("gallery-args.log");
+        let log = format!("'{}'", log.to_string_lossy().replace('\'', "'\\''"));
+        let version_log = fixture.path().join("gallery-version.log");
+        let version_log = format!("'{}'", version_log.to_string_lossy().replace('\'', "'\\''"));
+        let worker = fixture.path().join("gallery-fixture");
+        let script = r#"#!/bin/sh
+if [ "$#" -eq 1 ] && [ "$1" = --version ]; then
+    printf 'probe\n' >> @VERSION_LOG@
+    printf '1.32.21\n'
+    exit 0
+fi
+metadata=0
+after_delimiter=0
+expect_extractors=0
+extractors=
+url=
+for arg do
+    if [ "$expect_extractors" = 1 ]; then
+        extractors="$arg"
+        expect_extractors=0
+        continue
+    fi
+    if [ "$arg" = --extractors ]; then
+        expect_extractors=1
+        continue
+    fi
+    [ "$arg" = --write-metadata ] && metadata=1
+    if [ "$after_delimiter" = 1 ]; then url="$arg"; break; fi
+    [ "$arg" = -- ] && after_delimiter=1
+done
+case "$url" in
+    https://www.instagram.com/p/*)
+        [ -n "$extractors" ] && [ "${extractors#/}" != "$extractors" ] || exit 41
+        [ -f "$extractors/instagram_carousel_captions.py" ] || exit 42
+        ;;
+    *) [ -z "$extractors" ] || exit 43 ;;
+esac
+printf '%s\t%s\t%s\n' "$metadata" "$([ -n "$extractors" ] && echo 1 || echo 0)" "$url" >> @LOG@
+printf 'synthetic media' >001.jpg
+if [ "$metadata" = 1 ]; then printf '%s\n' '{}' >001.jpg.json; fi
+"#
+        .replace("@LOG@", &log)
+        .replace("@VERSION_LOG@", &version_log);
+        std::fs::write(&worker, script).unwrap();
+        std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut config = AppConfig::for_test();
+        config.tools.gallery_dl = worker;
+        let profiles = InstagramProfiles {
+            primary: BrowserProfile {
+                cookies_from_browser: format!("chrome:{}", fixture.path().join("Chrome").display()),
+            },
+            fallback: None,
+        };
+        let urls = [
+            ("https://www.instagram.com/p/Example/", false, true),
+            ("https://www.instagram.com/reel/Example/", false, false),
+            ("https://www.instagram.com/tv/Example/", false, false),
+            (
+                "https://www.instagram.com/stories/creator/123/",
+                false,
+                true,
+            ),
+            (
+                "https://www.instagram.com/s/aGlnaGxpZ2h0OjEy?story_media_id=456",
+                false,
+                true,
+            ),
+            ("https://www.instagram.com/stories/creator/", true, true),
+            ("https://www.instagram.com/creator/avatar/", false, false),
+        ];
+        for (index, (url, story_collection, expected_metadata)) in urls.iter().enumerate() {
+            let staging = fixture.path().join(format!("staging-{index}"));
+            std::fs::create_dir(&staging).unwrap();
+            assert_eq!(
+                download_instagram(&config, url, &staging, &profiles, *story_collection)
+                    .await
+                    .unwrap(),
+                [staging.join("001.jpg")]
+            );
+            assert_eq!(
+                staging.join("001.jpg.json").exists(),
+                *expected_metadata,
+                "{url}"
+            );
+        }
+        let observed = std::fs::read_to_string(fixture.path().join("gallery-args.log")).unwrap();
+        let version_probes =
+            std::fs::read_to_string(fixture.path().join("gallery-version.log")).unwrap();
+        assert_eq!(version_probes, "probe\n");
+        assert_eq!(
+            observed.lines().collect::<Vec<_>>(),
+            urls.iter()
+                .map(|(url, _, metadata)| {
+                    format!(
+                        "{}\t{}\t{}",
+                        u8::from(*metadata),
+                        u8::from(is_instagram_post(url)),
+                        url
+                    )
+                })
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn instagram_carousel_extractors_are_private_and_outside_staging() {
+        let fixture = tempfile::tempdir().unwrap();
+        let staging = fixture.path().join("staging");
+        std::fs::create_dir(&staging).unwrap();
+        let extractors = create_instagram_carousel_extractors(&staging).unwrap();
+
+        assert!(extractors.path.is_absolute());
+        assert!(!extractors.path.starts_with(&staging));
+        let directory_metadata = std::fs::symlink_metadata(&extractors.path).unwrap();
+        assert_eq!(directory_metadata.mode() & 0o7777, 0o700);
+        let script = extractors.path.join("instagram_carousel_captions.py");
+        let script_metadata = std::fs::symlink_metadata(&script).unwrap();
+        assert!(script_metadata.is_file());
+        assert_eq!(script_metadata.mode() & 0o7777, 0o600);
+        assert_eq!(
+            std::fs::read_to_string(script).unwrap(),
+            INSTAGRAM_CAROUSEL_CAPTIONS
+        );
+    }
+
+    #[tokio::test]
+    async fn unsupported_gallery_version_downloads_without_carousel_extractor_or_recovery() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fixture = tempfile::tempdir().unwrap();
+        let worker = fixture.path().join("gallery-old-version");
+        let log = fixture.path().join("gallery-old-version.log");
+        let log_arg = format!("'{}'", log.to_string_lossy().replace('\'', "'\\''"));
+        let script = format!(
+            r#"#!/bin/sh
+if [ "$#" -eq 1 ] && [ "$1" = --version ]; then
+    printf 'version\n' >> {log}
+    printf '1.32.20\n'
+    exit 0
+fi
+extractors=0
+for arg do
+    [ "$arg" = --extractors ] && extractors=1
+done
+[ "$extractors" = 0 ] || exit 42
+printf 'download\n' >> {log}
+printf 'synthetic media' >001.jpg
+printf '{{}}\n' >001.jpg.json
+"#,
+            log = log_arg,
+        );
+        std::fs::write(&worker, script).unwrap();
+        std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let (python, python_log) =
+            mock_instagram_session_python(fixture.path(), "python-must-not-run", 20, "exit 39");
+        let mut config = AppConfig::for_test();
+        config.tools.gallery_dl = worker;
+        config.tools.instagram_session_python = Some(python);
+        let staging = fixture.path().join("staging");
+        std::fs::create_dir(&staging).unwrap();
+        let profiles = InstagramProfiles {
+            primary: BrowserProfile {
+                cookies_from_browser: "chrome:/test/primary".into(),
+            },
+            fallback: None,
+        };
+
+        assert_eq!(
+            download_instagram(
+                &config,
+                "https://www.instagram.com/p/Example/",
+                &staging,
+                &profiles,
+                false,
+            )
+            .await
+            .unwrap(),
+            [staging.join("001.jpg")]
+        );
+        assert_eq!(std::fs::read_to_string(log).unwrap(), "version\ndownload\n");
+        assert!(
+            !python_log.exists(),
+            "successful direct download must not probe or restore"
+        );
+    }
+
+    #[tokio::test]
+    async fn instagram_preview_wrapper_passes_paths_and_hides_renderer_diagnostics() {
+        use std::os::unix::fs::PermissionsExt;
+
+        fn shell_quote(value: &Path) -> String {
+            format!("'{}'", value.to_string_lossy().replace('\'', "'\\''"))
+        }
+
+        let fixture = tempfile::tempdir().unwrap();
+        let staging = fixture.path().join("staging");
+        let output = fixture.path().join("previews");
+        let avatar = fixture.path().join("avatar.png");
+        std::fs::create_dir(&staging).unwrap();
+        std::fs::create_dir(&output).unwrap();
+        std::fs::write(staging.join("001.jpg"), b"first").unwrap();
+        std::fs::write(staging.join("002.mp4"), b"second").unwrap();
+        std::fs::write(&avatar, b"avatar").unwrap();
+
+        let log = fixture.path().join("uv-args.log");
+        let logger = fixture.path().join("fake-uv");
+        let logger_script = format!(
+            r#"#!/bin/sh
+skip_script=0
+for arg do
+    if [ "$skip_script" = 1 ]; then
+        printf '%s\n' '<embedded>' >> {log}
+        skip_script=0
+        continue
+    fi
+    printf '%s\n' "$arg" >> {log}
+    [ "$arg" = -c ] && skip_script=1
+done
+exit 0
+"#,
+            log = shell_quote(&log),
+        );
+        std::fs::write(&logger, logger_script).unwrap();
+        std::fs::set_permissions(&logger, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut config = AppConfig::for_test();
+        config.tools.uv = logger;
+        config.tools.chrome = fixture.path().join("Chrome.app");
+        config.tools.ffmpeg = fixture.path().join("ffmpeg");
+        let files = [staging.join("001.jpg"), staging.join("002.mp4")];
+        let metadata = fixture.path().join("metadata");
+        let rendered = render_instagram_preview(
+            &config,
+            &staging,
+            &output,
+            &files,
+            InstagramPreviewOptions {
+                avatar: Some(&avatar),
+                story: true,
+                story_username: Some("creator"),
+                metadata_dir: Some(&metadata),
+            },
+        )
+        .await;
+        assert!(rendered.success);
+        assert!(rendered.diagnostics.is_empty());
+        let args = std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            &args[..4],
+            ["run", "--offline", "--no-sync", "--no-python-downloads"]
+        );
+        assert_eq!(args[4], "--project");
+        assert_eq!(
+            args[5],
+            config
+                .resolve_project_path(Path::new("."))
+                .to_string_lossy()
+                .to_string()
+        );
+        assert_eq!(
+            args[6..10].iter().map(String::as_str).collect::<Vec<_>>(),
+            ["python", "-I", "-c", "<embedded>"]
+        );
+        assert_eq!(args[10], "--chrome");
+        assert_eq!(args[11], config.tools.chrome.to_string_lossy().to_string());
+        assert_eq!(args[12], "--ffmpeg");
+        assert_eq!(args[13], config.tools.ffmpeg.to_string_lossy().to_string());
+        assert_eq!(args[14], "--input-dir");
+        assert_eq!(args[15], staging.to_string_lossy().to_string());
+        assert_eq!(args[16], "--output-dir");
+        assert_eq!(args[17], output.to_string_lossy().to_string());
+        assert_eq!(args[18], "--metadata-dir");
+        assert_eq!(args[19], metadata.to_string_lossy().to_string());
+        assert_eq!(args[20], "--avatar");
+        assert_eq!(args[21], avatar.to_string_lossy().to_string());
+        assert_eq!(
+            args[22..].iter().map(String::as_str).collect::<Vec<_>>(),
+            [
+                "--story",
+                "--username",
+                "creator",
+                "--files",
+                "001.jpg",
+                "002.mp4"
+            ]
+        );
+
+        let failure = fixture.path().join("failing-uv");
+        std::fs::write(
+            &failure,
+            "#!/bin/sh\nprintf '%s\\n' 'instagram-preview: media_timeout' 'instagram-preview: media_timeout' 'private caption token' >&2\nexit 5\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&failure, std::fs::Permissions::from_mode(0o700)).unwrap();
+        config.tools.uv = failure;
+        let failure_render = render_instagram_preview(
+            &config,
+            &staging,
+            &output,
+            &files,
+            InstagramPreviewOptions::default(),
+        )
+        .await;
+        assert!(!failure_render.success);
+        assert_eq!(
+            failure_render.diagnostics,
+            ["media_timeout", "render_failed"]
+        );
+        assert!(!format!("{:?}", failure_render.diagnostics).contains("private caption token"));
+
+        let empty_render = render_instagram_preview(
+            &config,
+            &staging,
+            &output,
+            &[],
+            InstagramPreviewOptions::default(),
+        )
+        .await;
+        assert!(!empty_render.success);
+        assert_eq!(empty_render.diagnostics, ["render_failed"]);
     }
 
     #[tokio::test]
@@ -1317,6 +2386,7 @@ exit 39
         std::fs::write(
             &worker,
             r#"#!/bin/sh
+if [ "$#" -eq 1 ] && [ "$1" = --version ]; then printf '1.32.21\n'; exit 0; fi
 for arg do
     case "$arg" in
         'chrome/instagram.com:/test/primary-access') echo '[instagram][error] Login required' >&2; exit 1 ;;
@@ -1532,6 +2602,12 @@ exit 2
         std::fs::write(
             &worker,
             r#"#!/bin/sh
+# The direct CLI is older. The separately configured recovery command can
+# still receive the extractor directory and decide if its version supports it.
+if [ "$#" -eq 1 ] && [ "$1" = --version ]; then printf '1.32.20\n'; exit 0; fi
+for arg do
+    [ "$arg" != --extractors ] || exit 43
+done
 for arg do
     case "$arg" in
         'chrome/instagram.com:/test/keyerror') echo "[instagram][error] An unexpected error occurred: KeyError - 'query'" >&2; exit 7 ;;
@@ -1557,6 +2633,7 @@ exit 2
             20,
             "printf 'recovered' >\"$8/001.jpg\"; exit 0",
         );
+        let recovered_python_path = recovered_python.0.clone();
         let config_with = |python| {
             let mut config = AppConfig::for_test();
             config.tools.gallery_dl = worker.clone();
@@ -1575,7 +2652,7 @@ exit 2
         };
         assert_eq!(
             download_instagram(
-                &config_with(recovered_python.0),
+                &config_with(recovered_python_path.clone()),
                 url,
                 &recovered_staging,
                 &recovered_profiles,
@@ -1585,9 +2662,36 @@ exit 2
             .unwrap(),
             [recovered_staging.join("001.jpg")]
         );
+        for (index, (story_url, story_collection)) in [
+            ("https://www.instagram.com/stories/creator/123/", false),
+            (
+                "https://www.instagram.com/s/aGlnaGxpZ2h0OjEy?story_media_id=456",
+                false,
+            ),
+            ("https://www.instagram.com/stories/creator/", true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let staging = temp.join(format!("recovered-story-{index}"));
+            std::fs::create_dir(&staging).unwrap();
+            assert_eq!(
+                download_instagram(
+                    &config_with(recovered_python_path.clone()),
+                    story_url,
+                    &staging,
+                    &recovered_profiles,
+                    story_collection,
+                )
+                .await
+                .unwrap(),
+                [staging.join("001.jpg")],
+                "{story_url}"
+            );
+        }
         assert_eq!(
             std::fs::read_to_string(recovered_python.1).unwrap(),
-            "status:primary\nrestore:primary\n"
+            "status:primary\nrestore:primary\n".repeat(4)
         );
 
         let readable_python = mock_instagram_session_python(

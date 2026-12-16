@@ -4231,7 +4231,7 @@ impl QueueManager {
         media_paths: &[PathBuf],
         hashes: BTreeMap<String, String>,
     ) -> Result<TaskRecord> {
-        self.complete_if_generation_inner(id, None, saved_location, media_paths, hashes)?
+        self.complete_if_generation_inner(id, None, saved_location, Some(media_paths), hashes)?
             .ok_or_else(|| anyhow!("persistent task {id} was missing at completion"))
     }
 
@@ -4247,7 +4247,28 @@ impl QueueManager {
             id,
             Some(expected_generation),
             saved_location,
-            media_paths,
+            Some(media_paths),
+            hashes,
+        )
+    }
+
+    /// Complete a social task whose verified output lives outside the queue's media root.
+    ///
+    /// The task record still moves through the queue's normal terminal-history path. `None`
+    /// media paths explicitly suppresses the legacy media-adjacent task sidecar migration;
+    /// output paths and hashes have already been verified by the social-media publisher.
+    pub(crate) fn complete_detached_social_if_generation(
+        &self,
+        id: &str,
+        expected_generation: u64,
+        saved_location: String,
+        hashes: BTreeMap<String, String>,
+    ) -> Result<Option<TaskRecord>> {
+        self.complete_if_generation_inner(
+            id,
+            Some(expected_generation),
+            saved_location,
+            None,
             hashes,
         )
     }
@@ -4257,7 +4278,7 @@ impl QueueManager {
         id: &str,
         expected_generation: Option<u64>,
         saved_location: String,
-        media_paths: &[PathBuf],
+        media_paths: Option<&[PathBuf]>,
         hashes: BTreeMap<String, String>,
     ) -> Result<Option<TaskRecord>> {
         let result = self.complete_if_generation_unnotified(
@@ -4280,7 +4301,7 @@ impl QueueManager {
         id: &str,
         expected_generation: Option<u64>,
         saved_location: String,
-        media_paths: &[PathBuf],
+        media_paths: Option<&[PathBuf]>,
         hashes: BTreeMap<String, String>,
     ) -> Result<Option<TaskRecord>> {
         let _guard = self.operation_lock.lock().map_err(poisoned_lock)?;
@@ -4296,10 +4317,17 @@ impl QueueManager {
         if expected_generation.is_some_and(|generation| record.generation != generation) {
             return Ok(None);
         }
+        if media_paths.is_none() && !matches!(&record.job, JobRequest::Social { .. }) {
+            bail!("detached media completion is only supported for social tasks");
+        }
         let media_paths = media_paths
-            .iter()
-            .map(|path| store.normalize_media_path(path))
-            .collect::<Result<Vec<_>>>()?;
+            .map(|paths| {
+                paths
+                    .iter()
+                    .map(|path| store.normalize_media_path(path))
+                    .collect::<Result<Vec<_>>>()
+            })
+            .transpose()?;
         let (persisted_hashes, hash_manifest) = persist_media_hashes(hashes)?;
         if record.status == TaskStatus::Completed {
             if record.saved_location.as_deref() != Some(saved_location.as_str())
@@ -4308,7 +4336,10 @@ impl QueueManager {
             {
                 bail!("task {id} was already completed with different published outputs");
             }
-            let destination = sidecar_destination(&store.root_path, &record, &media_paths)?;
+            let destination = match media_paths.as_deref() {
+                Some(media_paths) => sidecar_destination(&store.root_path, &record, media_paths)?,
+                None => None,
+            };
             return self
                 .finish_completed_record_sidecar(&store, record, entry, destination)
                 .map(Some);
@@ -4344,7 +4375,10 @@ impl QueueManager {
             record.media_entries_failed = 0;
         }
         let record_path = entry.record_path.clone();
-        let destination = sidecar_destination(&store.root_path, &record, &media_paths)?;
+        let destination = match media_paths.as_deref() {
+            Some(media_paths) => sidecar_destination(&store.root_path, &record, media_paths)?,
+            None => None,
+        };
         record.cancel_requested = false;
         let Some(destination) = destination else {
             return self
@@ -8471,6 +8505,117 @@ mod tests {
         fs::create_dir_all(&config.downloads.video_dir).unwrap();
         fs::create_dir_all(&config.downloads.pdf_dir).unwrap();
         config
+    }
+
+    #[test]
+    fn detached_social_completion_keeps_history_in_the_queue_root() {
+        let temp_root = temp_queue_root("detached-social-completion");
+        let config = test_video_config(&temp_root);
+        let queue = QueueManager::open(&config).expect("task queue should open");
+        let id = "task-detached-social-completion";
+        assert!(
+            queue
+                .create(test_task(
+                    id,
+                    JobRequest::Social {
+                        url: "https://x.com/example/status/12345".into(),
+                    },
+                ))
+                .expect("social task should persist")
+        );
+        queue
+            .set_status(id, TaskStatus::Verifying, None)
+            .expect("social task should enter verification");
+
+        let saved_location = temp_root.join("Pictures").join(id);
+        let media_path = saved_location.join("post.mp4");
+        let hashes = BTreeMap::from([(media_path.display().to_string(), "a".repeat(64))]);
+        let completed = queue
+            .complete_detached_social_if_generation(
+                id,
+                0,
+                saved_location.display().to_string(),
+                hashes.clone(),
+            )
+            .expect("detached social completion should persist")
+            .expect("current social task should complete");
+
+        assert_eq!(completed.status, TaskStatus::Completed);
+        assert_eq!(
+            completed.saved_location.as_deref(),
+            Some(saved_location.to_string_lossy().as_ref())
+        );
+        assert_eq!(completed.primary_media_hashes, hashes);
+        let history_path = queue
+            .video
+            .terminal_history_path(id)
+            .expect("queue history path should resolve");
+        let entry = queue
+            .video
+            .read_index()
+            .expect("queue index should load")
+            .tasks
+            .remove(id)
+            .expect("completed task should remain indexed");
+        assert_eq!(entry.record_path, history_path);
+        assert!(history_path.is_file());
+
+        drop(queue);
+        let reopened = QueueManager::open(&config).expect("task queue should reopen");
+        let recovered = reopened
+            .get(id)
+            .expect("completed record should load after restart")
+            .expect("completed record should remain in history");
+        assert_eq!(recovered.status, TaskStatus::Completed);
+        assert_eq!(recovered.saved_location, completed.saved_location);
+        assert_eq!(recovered.primary_media_hashes, hashes);
+
+        drop(reopened);
+        fs::remove_dir_all(temp_root).expect("test directory should clean");
+    }
+
+    #[test]
+    fn detached_completion_rejects_non_social_tasks() {
+        let temp_root = temp_queue_root("detached-non-social-completion");
+        let config = test_video_config(&temp_root);
+        let queue = QueueManager::open(&config).expect("task queue should open");
+        let id = "task-detached-non-social-completion";
+        assert!(
+            queue
+                .create(test_task(
+                    id,
+                    JobRequest::Youtube {
+                        url: "https://www.youtube.com/watch?v=abcdefghijk".into(),
+                    },
+                ))
+                .expect("video task should persist")
+        );
+        queue
+            .set_status(id, TaskStatus::Verifying, None)
+            .expect("video task should enter verification");
+
+        let error = queue
+            .complete_if_generation_inner(
+                id,
+                Some(0),
+                temp_root.join("Pictures").display().to_string(),
+                None,
+                BTreeMap::new(),
+            )
+            .expect_err("detached completion should require a social task");
+        assert!(
+            error
+                .to_string()
+                .contains("only supported for social tasks")
+        );
+        let current = queue
+            .get(id)
+            .expect("video task should load")
+            .expect("video task should remain present");
+        assert_eq!(current.status, TaskStatus::Verifying);
+
+        drop(queue);
+        fs::remove_dir_all(temp_root).expect("test directory should clean");
     }
 
     fn pgc_backfill_library_binding(queue: &QueueManager, library_id: &str) -> String {

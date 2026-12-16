@@ -83,6 +83,7 @@ mod torrent_subtitle_search;
 mod torrent_subtitles;
 mod torrent_types;
 mod torrent_widget;
+mod zhihu_local;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque, hash_map::RandomState};
 use std::future::Future;
@@ -181,6 +182,7 @@ static PENDING_BILIBILI_SELECTION_JOBS: OnceLock<Mutex<HashMap<u64, PendingBilib
     OnceLock::new();
 static PENDING_COLLECTION_DETAILS: OnceLock<Mutex<HashMap<u64, PendingCollectionDetails>>> =
     OnceLock::new();
+static INSTAGRAM_PREVIEW_REFRESH_GATE: Semaphore = Semaphore::const_new(1);
 const CLOUD_STATE_UPLOAD_SOFT_LIMIT_BYTES: usize = 10 * 1024 * 1024;
 const MAX_BILIBILI_AUTH_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 const CLOUD_STATE_RETRY_BACKOFF_MAX: Duration = Duration::from_secs(5 * 60);
@@ -355,6 +357,15 @@ async fn main() -> Result<()> {
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
     if args
         .first()
+        .is_some_and(|arg| arg == std::ffi::OsStr::new("--zhihu-local-pdf"))
+    {
+        if args.len() != 3 {
+            bail!("usage: --zhihu-local-pdf CONFIG URL");
+        }
+        return run_zhihu_local_pdf_cli(Path::new(&args[1]), &args[2].to_string_lossy()).await;
+    }
+    if args
+        .first()
         .is_some_and(|arg| arg == std::ffi::OsStr::new("--music-recover-local-source"))
     {
         let apply = args
@@ -468,6 +479,19 @@ async fn main() -> Result<()> {
     let (shutdown_sender, shutdown_receiver) = watch::channel(false);
     let worker_result = spawn_bot_runtime_worker(run_bot(config_path, shutdown_receiver))?;
     supervise_bot_runtime(worker_result, shutdown_sender, shutdown_signal()).await
+}
+
+async fn run_zhihu_local_pdf_cli(config_path: &Path, url: &str) -> Result<()> {
+    let config = AppConfig::load(config_path)?;
+    if !downloader::uses_zhihu_local_pdf(&config, url, true) {
+        bail!(
+            "local Zhihu PDF requires an enabled provider, the bundled helper, and a supported article or answer URL"
+        );
+    }
+    config.ensure_runtime_dirs()?;
+    let report = run_pdf_job(&config, url, true, None).await?;
+    println!("{}", report.saved_location);
+    Ok(())
 }
 
 async fn run_bot(config_path: PathBuf, shutdown_receiver: watch::Receiver<bool>) -> Result<()> {
@@ -9136,6 +9160,19 @@ async fn handle_message(
         return Ok(());
     }
 
+    if let Some(command) = parse_preview_command(text) {
+        handle_preview_command(
+            &context,
+            chat_id,
+            submitter_user_id,
+            is_private_chat,
+            message_id,
+            command,
+        )
+        .await?;
+        return Ok(());
+    }
+
     if is_file_command(text) {
         handle_file_command(&telegram, &config, chat_id, is_private_chat).await?;
         return Ok(());
@@ -9281,6 +9318,10 @@ fn default_bot_commands() -> Vec<BotCommand> {
         BotCommand {
             command: "queue".to_string(),
             description: "View, resume, retry, or cancel saved tasks.".to_string(),
+        },
+        BotCommand {
+            command: "preview".to_string(),
+            description: "Refresh an Instagram preview from a completed task.".to_string(),
         },
         BotCommand {
             command: "file".to_string(),
@@ -9444,6 +9485,7 @@ fn help_message() -> String {
         "/file - Open the private file manager in a private chat.",
         "/settings - Manage media libraries and download defaults in a private chat.",
         "/queue - View active tasks; use /queue history [page] for history.",
+        "/preview TASK_ID - Refresh an Instagram preview from a completed task.",
         "/music - View music imports; /music retry TASK_ID or /music cancel TASK_ID.",
         "/torrents - Manage qBittorrent tasks and choose music to import; /torrents saved shows retained imports.",
         "/magnet LINK - Download a magnet link and wait for its file list.",
@@ -9458,6 +9500,12 @@ fn help_message() -> String {
 struct QueueCommand {
     history: bool,
     page: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PreviewCommand {
+    Refresh(String),
+    Usage,
 }
 
 #[derive(Debug, Clone)]
@@ -9510,6 +9558,168 @@ fn parse_queue_command(text: &str) -> Option<QueueCommand> {
     .unwrap_or(1)
     .saturating_sub(1);
     Some(QueueCommand { history, page })
+}
+
+fn parse_preview_command(text: &str) -> Option<PreviewCommand> {
+    let mut parts = text.split_whitespace();
+    let command = parts.next()?.to_ascii_lowercase();
+    if command != "/preview" && !command.starts_with("/preview@") {
+        return None;
+    }
+    match (parts.next(), parts.next()) {
+        (Some(task_id), None)
+            if !task_id.is_empty()
+                && task_id.len() <= 128
+                && task_id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-') =>
+        {
+            Some(PreviewCommand::Refresh(task_id.to_owned()))
+        }
+        _ => Some(PreviewCommand::Usage),
+    }
+}
+
+fn completed_instagram_preview_task_matches(
+    config: &AppConfig,
+    chat_id: i64,
+    task: &TaskRecord,
+) -> bool {
+    let JobRequest::Social { url } = &task.job else {
+        return false;
+    };
+    task.chat_id == chat_id
+        && task.status == TaskStatus::Completed
+        && (social_media::is_instagram_post(url)
+            || social_media::is_instagram_share_url(url)
+            || social_media::is_instagram_story(url))
+        && social_media_job::owner_matches(
+            config,
+            task.chat_id,
+            task.submitter_user_id,
+            task.message_id,
+        )
+        && social_media_job::bot_id(config).is_some_and(|bot_id| task.social_bot_id == Some(bot_id))
+}
+
+fn preview_command_owner_matches(
+    config: &AppConfig,
+    chat_id: i64,
+    submitter_user_id: Option<i64>,
+    is_private_chat: bool,
+    message_id: i64,
+) -> bool {
+    is_private_chat
+        && social_media_job::owner_matches(config, chat_id, submitter_user_id, message_id)
+}
+
+async fn handle_preview_command(
+    context: &BotContext,
+    chat_id: i64,
+    submitter_user_id: Option<i64>,
+    is_private_chat: bool,
+    message_id: i64,
+    command: PreviewCommand,
+) -> Result<()> {
+    if !preview_command_owner_matches(
+        &context.config,
+        chat_id,
+        submitter_user_id,
+        is_private_chat,
+        message_id,
+    ) {
+        return Ok(());
+    }
+
+    let task_id = match command {
+        PreviewCommand::Refresh(task_id) => task_id,
+        PreviewCommand::Usage => {
+            send_or_log(
+                &context.telegram,
+                chat_id,
+                "Usage: /preview TASK_ID".to_string(),
+            )
+            .await;
+            return Ok(());
+        }
+    };
+    let permit = match INSTAGRAM_PREVIEW_REFRESH_GATE.try_acquire() {
+        Ok(permit) => permit,
+        Err(_) => {
+            send_or_log(
+                &context.telegram,
+                chat_id,
+                "Another Instagram preview refresh is running. Try again after it finishes."
+                    .to_string(),
+            )
+            .await;
+            return Ok(());
+        }
+    };
+
+    let task_label = task_id.clone();
+    let base_config = Arc::clone(&context.config);
+    let queue = Arc::clone(&context.queue);
+    let telegram = context.telegram.clone();
+    tokio::spawn(async move {
+        let _permit = permit;
+        let lookup_id = task_label.clone();
+        let lookup =
+            tokio::task::spawn_blocking(move || -> Result<Option<(TaskRecord, AppConfig)>> {
+                let Some(task) = queue.get(&lookup_id)? else {
+                    return Ok(None);
+                };
+                if !completed_instagram_preview_task_matches(&base_config, chat_id, &task) {
+                    return Ok(None);
+                }
+                let config = if base_config.downloads.social_archive_dir.is_some() {
+                    (*base_config).clone()
+                } else {
+                    queue
+                        .task_config(&base_config, &task.id)?
+                        .context("saved task media library is unavailable")?
+                };
+                Ok(Some((task, config)))
+            })
+            .await;
+        let result = match lookup {
+            Ok(Ok(Some((task, config)))) => {
+                send_or_log(
+                    &telegram,
+                    chat_id,
+                    format!("Instagram preview refresh started for task {task_label}."),
+                )
+                .await;
+                social_media_job::refresh_instagram_preview(&config, &task, &telegram, message_id)
+                    .await
+            }
+            Ok(Ok(None)) => {
+                send_or_log(
+                    &telegram,
+                    chat_id,
+                    "That task is unavailable for Instagram preview refresh. Use a completed Instagram task ID from /queue history.".to_string(),
+                )
+                .await;
+                return;
+            }
+            Ok(Err(error)) => Err(error),
+            Err(error) => Err(anyhow::anyhow!("task lookup worker failed: {error}")),
+        };
+        if let Err(error) = result {
+            warn!(
+                task_id = %task_label,
+                error = %redact_sensitive_text(&format!("{error:#}")),
+                "completed Instagram preview refresh failed"
+            );
+            send_or_log(
+                    &telegram,
+                    chat_id,
+                    "The Instagram preview could not be refreshed. Check that the completed task is still available, then try again.".to_string(),
+                )
+                .await;
+        }
+    });
+    Ok(())
 }
 
 fn parse_queue_callback_data(data: &str) -> Option<QueueCallbackAction> {
@@ -14985,13 +15195,23 @@ async fn complete_published_task_with_retry(
 ) -> Result<Option<TaskRecord>> {
     let mut reported_file_provider_error = false;
     loop {
-        match queue.complete_if_generation(
-            completion.task_id,
-            completion.generation,
-            completion.saved_location.to_string(),
-            completion.media_paths,
-            completion.hashes.clone(),
-        ) {
+        let result = if let Some(media_paths) = completion.media_paths {
+            queue.complete_if_generation(
+                completion.task_id,
+                completion.generation,
+                completion.saved_location.to_string(),
+                media_paths,
+                completion.hashes.clone(),
+            )
+        } else {
+            queue.complete_detached_social_if_generation(
+                completion.task_id,
+                completion.generation,
+                completion.saved_location.to_string(),
+                completion.hashes.clone(),
+            )
+        };
+        match result {
             Ok(record) => return Ok(record),
             Err(error) if is_file_provider_access_error(&error) => {
                 warn!(
@@ -15034,7 +15254,8 @@ struct PublishedTaskCompletion<'a> {
     task_id: &'a str,
     generation: u64,
     saved_location: &'a str,
-    media_paths: &'a [PathBuf],
+    // Social jobs with an independent archive still store terminal records in their task queue.
+    media_paths: Option<&'a [PathBuf]>,
     hashes: BTreeMap<String, String>,
     is_collection: bool,
     collection_status_message_id: Option<i64>,
@@ -15635,13 +15856,13 @@ async fn run_queued_job(
                     )
                     .await;
                 }
-                let media_root = if job.is_document() {
-                    config.downloads.pdf_dir.clone()
-                } else {
-                    config.downloads.video_dir.clone()
+                let media_root = match &job {
+                    JobRequest::Social { .. } => social_media_job::published_media_root(&config),
+                    _ if job.is_document() => config.downloads.pdf_dir.as_path(),
+                    _ => config.downloads.video_dir.as_path(),
                 };
                 validate_existing_bilibili_report_for_completion(&config, &report).await?;
-                let hashes = hash_and_validate_published_media(&media_root, &report).await?;
+                let hashes = hash_and_validate_published_media(media_root, &report).await?;
                 if let JobRequest::Social { url } = &job {
                     social_media_job::verify_completed_hashes(
                         &config,
@@ -15659,7 +15880,13 @@ async fn run_queued_job(
                         task_id: &task_id,
                         generation,
                         saved_location: &report.saved_location,
-                        media_paths: &report.primary_media_paths,
+                        media_paths: if matches!(&job, JobRequest::Social { .. })
+                            && config.downloads.social_archive_dir.is_some()
+                        {
+                            None
+                        } else {
+                            Some(&report.primary_media_paths)
+                        },
                         hashes,
                         is_collection,
                         collection_status_message_id: if is_collection {
@@ -15676,6 +15903,21 @@ async fn run_queued_job(
             match finalize {
                 Ok(Some(completed_record)) => {
                     final_outcome = CollectionFinalOutcome::Verified;
+                    if matches!(&job, JobRequest::Social { .. })
+                        && let Err(error) = social_media_job::send_preview_diagnostics(
+                            &config,
+                            &completed_record,
+                            &telegram,
+                        )
+                        .await
+                    {
+                        warn!(
+                            task_id,
+                            generation,
+                            error = %redact_sensitive_text(&format!("{error:#}")),
+                            "completed social task diagnostics could not be attached"
+                        );
+                    }
                     if job.is_document() && updated_task.pdf_reply_bot_id.is_some() {
                         let reply_format = if job.is_html_document() {
                             "HTML archive"
@@ -19844,6 +20086,29 @@ mod tests {
 
     #[tokio::test]
     async fn social_media_original_reply_partial_send_and_queue_retry_e2e() {
+        social_media_original_reply_partial_send_and_queue_retry_e2e_for_url(
+            "https://x.com/creator/status/12345",
+            false,
+            true,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn instagram_legacy_v1_original_reply_partial_send_and_queue_retry_e2e() {
+        social_media_original_reply_partial_send_and_queue_retry_e2e_for_url(
+            "https://www.instagram.com/p/LegacyPost/",
+            true,
+            false,
+        )
+        .await;
+    }
+
+    async fn social_media_original_reply_partial_send_and_queue_retry_e2e_for_url(
+        url: &str,
+        use_legacy_instagram_archive: bool,
+        use_dedicated_archive: bool,
+    ) {
         let temp = tempfile::tempdir().expect("test directory");
         let root = temp.path();
         let mut config = AppConfig::for_test();
@@ -19856,6 +20121,53 @@ mod tests {
         config.telegram.allow_all_chats = false;
         fs::create_dir(&config.downloads.video_dir).unwrap();
         fs::create_dir(&config.downloads.pdf_dir).unwrap();
+        let legacy_archive_parent = config
+            .downloads
+            .video_dir
+            .join(".telegram-video-downloader-social");
+        let archive_parent = if use_dedicated_archive {
+            let pictures = root.join("pictures");
+            fs::create_dir(&pictures).unwrap();
+            let archive = pictures.join(".telegram-video-downloader-social");
+            config.downloads.social_archive_dir = Some(archive.clone());
+            archive
+        } else {
+            legacy_archive_parent.clone()
+        };
+
+        if use_legacy_instagram_archive {
+            let archive = archive_parent.join("u2002-0");
+            fs::create_dir(&archive_parent).unwrap();
+            fs::set_permissions(&archive_parent, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::create_dir(&archive).unwrap();
+            fs::set_permissions(&archive, fs::Permissions::from_mode(0o700)).unwrap();
+            let mut files = Vec::new();
+            for (name, content) in [
+                ("001.mp4", "first original"),
+                ("002.mp4", "second original"),
+                ("003.mp4", "large original"),
+                ("004.mp4", "fourth original"),
+            ] {
+                let path = archive.join(name);
+                fs::write(&path, content.as_bytes()).unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+                let sha256 = Sha256::digest(content.as_bytes())
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>();
+                files.push(serde_json::json!({ "name": name, "sha256": sha256 }));
+            }
+            let manifest = serde_json::json!({
+                "version": 1,
+                "chat_id": chat_id,
+                "message_id": 34,
+                "url": url,
+                "files": files,
+            });
+            let manifest_path = archive.join(".telegram-video-downloader-social-originals.json");
+            fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+            fs::set_permissions(&manifest_path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
 
         let downloader = root.join("fake-yt-dlp");
         fs::write(
@@ -19934,7 +20246,7 @@ print(json.dumps({"ok": True}))
                         "message_id": 34,
                         "chat": {"id": chat_id, "type": "private"},
                         "from": {"id": chat_id},
-                        "text": "https://x.com/creator/status/12345"
+                        "text": url
                     }
                 }),
             ])
@@ -19983,10 +20295,7 @@ print(json.dumps({"ok": True}))
                 .await
                 .unwrap_err();
         assert!(wrong_bot_error.to_string().contains("Bot that received"));
-        let archive = root
-            .join("video")
-            .join(".telegram-video-downloader-social")
-            .join(id);
+        let archive = archive_parent.join(id);
         assert_eq!(
             fs::read(archive.join("001.mp4")).unwrap(),
             b"first original"
@@ -20034,6 +20343,21 @@ print(json.dumps({"ok": True}))
         let complete = queue.get(id).unwrap().unwrap();
         assert_eq!(complete.status, TaskStatus::Completed);
         assert_eq!(complete.primary_media_hashes.len(), 4);
+        assert_eq!(complete.saved_location.as_deref(), archive.to_str());
+        assert!(
+            complete
+                .primary_media_hashes
+                .keys()
+                .all(|path| Path::new(path).starts_with(&archive))
+        );
+        if use_dedicated_archive {
+            assert!(!legacy_archive_parent.exists());
+            assert!(
+                root.join("video/.telegram-video-downloader-queue/history")
+                    .join(format!("task-{id}.json"))
+                    .is_file()
+            );
+        }
         let calls = fs::read_to_string(root.join("replies.jsonl"))
             .unwrap()
             .lines()
@@ -20051,6 +20375,326 @@ print(json.dumps({"ok": True}))
                 .iter()
                 .all(|call| { call["chat_id"] == chat_id && call["reply_to_message_id"] == 34 })
         );
+        stop_fake_telegram_api(shutdown, server).await;
+    }
+
+    #[tokio::test]
+    async fn instagram_post_attachments_are_sent_as_ordered_album_groups_and_retry_as_units_e2e() {
+        instagram_album_delivery_e2e("https://www.instagram.com/p/CarouselExample/").await;
+    }
+
+    #[tokio::test]
+    async fn instagram_share_link_retries_saved_post_album_without_resolving_it_again_e2e() {
+        instagram_album_delivery_e2e("https://www.instagram.com/share/CarouselShare/").await;
+    }
+
+    async fn instagram_album_delivery_e2e(url: &str) {
+        let temp = tempfile::tempdir().expect("test directory");
+        let root = temp.path();
+        let mut config = AppConfig::for_test();
+        config.downloads.video_dir = root.join("video");
+        config.downloads.pdf_dir = root.join("pdf");
+        let chat_id = 123_456_789;
+        let bot_id = 987_654;
+        let message_id = 3401;
+        let update_id = 23_001;
+        let task_id = format!("u{update_id}-0");
+        config.telegram.token = format!("{bot_id}:{}", config.telegram.token);
+        config.telegram.allowed_chat_ids = vec![chat_id];
+        config.telegram.allow_all_chats = false;
+        fs::create_dir_all(&config.downloads.video_dir).unwrap();
+        fs::create_dir_all(&config.downloads.pdf_dir).unwrap();
+
+        // A verified archive lets this E2E exercise the normal queue and reply path
+        // without reading browser profiles or contacting Instagram.
+        let archive_parent = config
+            .downloads
+            .video_dir
+            .join(".telegram-video-downloader-social");
+        let archive = archive_parent.join(&task_id);
+        fs::create_dir(&archive_parent).unwrap();
+        fs::set_permissions(&archive_parent, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::create_dir(&archive).unwrap();
+        fs::set_permissions(&archive, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut manifest_files = Vec::new();
+        for index in 1..=23 {
+            let name = format!("{index:03}.jpg");
+            let content = format!("synthetic Instagram original {index:03}").into_bytes();
+            let path = archive.join(&name);
+            fs::write(&path, &content).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            let sha256 = Sha256::digest(&content)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
+            manifest_files.push(serde_json::json!({ "name": name, "sha256": sha256 }));
+        }
+        let preview_dir = archive.join(".instagram-previews");
+        fs::create_dir(&preview_dir).unwrap();
+        fs::set_permissions(&preview_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut manifest_previews = Vec::new();
+        for (name, item) in [("post.heic", None), ("item-002.jpg", Some(2))] {
+            let content = format!("synthetic rendered preview {name}");
+            let path = preview_dir.join(name);
+            fs::write(&path, content.as_bytes()).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            let sha256 = Sha256::digest(content.as_bytes())
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
+            manifest_previews.push(serde_json::json!({
+                "name": name, "sha256": sha256, "item": item
+            }));
+        }
+        let manifest = serde_json::json!({
+            "version": 2,
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "url": url,
+            "files": manifest_files,
+            "previews": manifest_previews,
+        });
+        let manifest_path = archive.join(".telegram-video-downloader-social-originals.json");
+        fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        fs::set_permissions(&manifest_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let sender = root.join("fake-mtproto-python");
+        fs::write(
+            &sender,
+            r#"#!/usr/bin/env python3
+import hashlib
+import json
+from pathlib import Path
+import sys
+
+request = json.load(sys.stdin)
+assert request.pop("bot_token").split(":") == ["987654", "test-token"]
+files = request.pop("files")
+assert request["chat_id"] == 123456789
+assert request["reply_to_message_id"] == 3401
+assert 2 <= len(files) <= 10
+for item in files:
+    file = Path(item["file_path"])
+    assert hashlib.sha256(file.read_bytes()).hexdigest() == item["expected_sha256"]
+    assert file.name == item["file_name"]
+    assert isinstance(item["random_id"], int) and item["random_id"] != 0
+request["files"] = files
+log = Path(__file__).with_name("album-replies.jsonl")
+with log.open("a") as stream:
+    stream.write(json.dumps(request) + "\n")
+calls = [json.loads(line) for line in log.read_text().splitlines()]
+first_group_attempts = sum(
+    call["files"][0]["file_name"] == "post.heic" for call in calls
+)
+if files[0]["file_name"] == "post.heic" and first_group_attempts == 1:
+    print(json.dumps({
+        "ok": False,
+        "error": "delivery_unknown",
+        "phase": "final_send",
+        "diagnostic": {"kind": "rpc_error", "rpc_code": 500},
+    }))
+    sys.exit(1)
+if files[0]["file_name"] == "post.heic" and first_group_attempts == 2:
+    print(json.dumps({
+        "ok": False,
+        "error": "delivery_unknown",
+        "phase": "final_send",
+        "diagnostic": {"kind": "random_id_duplicate", "rpc_code": 500},
+    }))
+    sys.exit(1)
+print(json.dumps({"ok": True}))
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&sender, fs::Permissions::from_mode(0o700)).unwrap();
+        config.music.helper_python = sender;
+        let queue = Arc::new(QueueManager::open(&config).expect("queue should open"));
+        let (telegram, mut requests, updates, shutdown, server) = spawn_fake_telegram_api().await;
+        let context = BotContext {
+            telegram: telegram.clone(),
+            config: Arc::new(config),
+            job_dispatch: JobDispatch {
+                download_semaphore: Arc::new(Semaphore::new(1)),
+                duplicate_scan_semaphore: Arc::new(Semaphore::new(1)),
+            },
+            next_job_id: Arc::new(AtomicU64::new(1)),
+            queue: Arc::clone(&queue),
+            queue_start_retry_delay: QUEUE_START_FILE_PROVIDER_RETRY_DELAY,
+            music: None,
+            torrent: None,
+        };
+        updates
+            .send(vec![serde_json::json!({
+                "update_id": update_id,
+                "message": {
+                    "message_id": message_id,
+                    "chat": {"id": chat_id, "type": "private"},
+                    "from": {"id": chat_id},
+                    "text": format!("{url}?igsh=fixture")
+                }
+            })])
+            .unwrap();
+        let updates = telegram.get_updates(None, 0).await.unwrap();
+        let mut offset = None;
+        process_telegram_updates_with_context(&context, updates, &mut offset)
+            .await
+            .unwrap();
+        assert_eq!(offset, Some(update_id + 1));
+
+        tokio_timeout(Duration::from_secs(30), async {
+            loop {
+                let request = requests.recv().await.expect("fake Telegram API ended");
+                if request.body["text"].as_str().is_some_and(|text| {
+                    text.contains("Telegram did not confirm delivery of 10 file(s)")
+                }) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("an unknown album delivery should leave a retryable queue error");
+
+        let failed = queue.get(&task_id).unwrap().unwrap();
+        assert_eq!(failed.status, TaskStatus::Failed);
+        assert_eq!(failed.message_id, message_id);
+        assert_eq!(failed.social_bot_id, Some(bot_id));
+        assert!(failed.error.as_deref().unwrap().contains("RPC 500"));
+
+        let callback = serde_json::from_value(serde_json::json!({
+            "id": "instagram-album-queue-retry",
+            "from": {"id": chat_id},
+            "data": queue_callback_data("retry", &task_id, failed.generation),
+            "message": {
+                "message_id": 999,
+                "chat": {"id": chat_id, "type": "private"}
+            }
+        }))
+        .unwrap();
+        handle_callback_query(context.clone(), callback).await;
+
+        tokio_timeout(Duration::from_secs(30), async {
+            loop {
+                if queue.get(&task_id).unwrap().is_some_and(|task| {
+                    task.status == TaskStatus::Failed
+                        && task
+                            .error
+                            .as_deref()
+                            .is_some_and(|error| error.contains("1 Instagram attachment group(s)"))
+                }) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("a duplicate random ID should leave one group awaiting confirmation");
+
+        let duplicate_failed = queue.get(&task_id).unwrap().unwrap();
+        assert_eq!(duplicate_failed.status, TaskStatus::Failed);
+        assert!(
+            duplicate_failed
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("duplicate random ID")
+        );
+
+        let callback = serde_json::from_value(serde_json::json!({
+            "id": "instagram-album-queue-retry-final",
+            "from": {"id": chat_id},
+            "data": queue_callback_data("retry", &task_id, duplicate_failed.generation),
+            "message": {
+                "message_id": 999,
+                "chat": {"id": chat_id, "type": "private"}
+            }
+        }))
+        .unwrap();
+        handle_callback_query(context, callback).await;
+
+        tokio_timeout(Duration::from_secs(30), async {
+            loop {
+                if queue
+                    .get(&task_id)
+                    .unwrap()
+                    .is_some_and(|task| task.status == TaskStatus::Completed)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the retry should finish only the unconfirmed album group");
+
+        let complete = queue.get(&task_id).unwrap().unwrap();
+        assert_eq!(complete.status, TaskStatus::Completed);
+        assert_eq!(complete.primary_media_hashes.len(), 23);
+        let calls = fs::read_to_string(root.join("album-replies.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            calls
+                .iter()
+                .map(|call| call["files"].as_array().unwrap().len())
+                .collect::<Vec<_>>(),
+            vec![10, 10, 10, 5, 10]
+        );
+        assert!(calls.iter().all(|call| {
+            call["chat_id"] == chat_id && call["reply_to_message_id"] == message_id
+        }));
+        let names = |call: &serde_json::Value| {
+            call["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|file| file["file_name"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(&calls[0]),
+            [
+                "post.heic",
+                "001.jpg",
+                "002.jpg",
+                "item-002.jpg",
+                "003.jpg",
+                "004.jpg",
+                "005.jpg",
+                "006.jpg",
+                "007.jpg",
+                "008.jpg",
+            ]
+        );
+        assert_eq!(names(&calls[1]), names(&calls[0]));
+        assert_eq!(calls[0]["files"], calls[1]["files"]);
+        assert_eq!(
+            names(&calls[2]),
+            (9..=18).map(|n| format!("{n:03}.jpg")).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            names(&calls[3]),
+            (19..=23).map(|n| format!("{n:03}.jpg")).collect::<Vec<_>>()
+        );
+        assert_eq!(calls[0]["files"], calls[4]["files"]);
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|call| call["files"] == calls[3]["files"])
+                .count(),
+            1,
+            "the last group should be sent once and skipped on the final retry"
+        );
+        let attachment_random_ids = calls[0]["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .chain(calls[2]["files"].as_array().unwrap())
+            .chain(calls[3]["files"].as_array().unwrap())
+            .map(|file| file["random_id"].as_i64().unwrap())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(attachment_random_ids.len(), 25);
         stop_fake_telegram_api(shutdown, server).await;
     }
 
@@ -20541,8 +21185,8 @@ print(json.dumps({"ok": True}))
                 .map(|command| command.command.as_str())
                 .collect::<Vec<_>>(),
             vec![
-                "help", "pdf", "html", "story", "queue", "file", "settings", "music", "torrents",
-                "magnet", "bbdown"
+                "help", "pdf", "html", "story", "queue", "preview", "file", "settings", "music",
+                "torrents", "magnet", "bbdown"
             ]
         );
         assert_eq!(
@@ -20552,6 +21196,192 @@ print(json.dumps({"ok": True}))
                 .map(|command| command.description.as_str()),
             Some("Open the private file manager.")
         );
+    }
+
+    #[test]
+    fn instagram_preview_command_parser_requires_one_safe_task_id() {
+        assert_eq!(
+            parse_preview_command("/preview u123-0"),
+            Some(PreviewCommand::Refresh("u123-0".into()))
+        );
+        assert_eq!(
+            parse_preview_command("/preview@DownloaderBot u123-0"),
+            Some(PreviewCommand::Refresh("u123-0".into()))
+        );
+        assert_eq!(
+            parse_preview_command("/preview"),
+            Some(PreviewCommand::Usage)
+        );
+        assert_eq!(
+            parse_preview_command("/preview ../private"),
+            Some(PreviewCommand::Usage)
+        );
+        assert_eq!(
+            parse_preview_command("/preview u123-0 extra"),
+            Some(PreviewCommand::Usage)
+        );
+        assert_eq!(parse_preview_command("/queue history"), None);
+    }
+
+    #[test]
+    fn instagram_preview_request_requires_the_private_owner_completed_task_and_original_bot() {
+        let chat_id = 123_456_789;
+        let bot_id = 987_654;
+        let mut config = AppConfig::for_test();
+        let token_suffix = config.telegram.token.clone();
+        config.telegram.token = format!("{bot_id}:{token_suffix}");
+        config.telegram.allowed_chat_ids = vec![chat_id];
+        config.telegram.allow_all_chats = false;
+        assert!(preview_command_owner_matches(
+            &config,
+            chat_id,
+            Some(chat_id),
+            true,
+            44
+        ));
+        assert!(!preview_command_owner_matches(
+            &config,
+            chat_id,
+            Some(chat_id + 1),
+            true,
+            44
+        ));
+        assert!(!preview_command_owner_matches(
+            &config,
+            chat_id,
+            Some(chat_id),
+            false,
+            44
+        ));
+        config.telegram.allow_all_chats = true;
+        assert!(!preview_command_owner_matches(
+            &config,
+            chat_id,
+            Some(chat_id),
+            true,
+            44
+        ));
+
+        config.telegram.allow_all_chats = false;
+        let mut task = TaskRecord::new(
+            "u123-0".into(),
+            123,
+            44,
+            chat_id,
+            Some(chat_id),
+            0,
+            JobRequest::Social {
+                url: "https://www.instagram.com/p/Example/".into(),
+            },
+        );
+        task.status = TaskStatus::Completed;
+        task.social_bot_id = Some(bot_id);
+        assert!(completed_instagram_preview_task_matches(
+            &config, chat_id, &task
+        ));
+
+        let mut changed = task.clone();
+        changed.status = TaskStatus::Failed;
+        assert!(!completed_instagram_preview_task_matches(
+            &config, chat_id, &changed
+        ));
+        let mut changed = task.clone();
+        changed.social_bot_id = Some(bot_id + 1);
+        assert!(!completed_instagram_preview_task_matches(
+            &config, chat_id, &changed
+        ));
+        let mut changed = task.clone();
+        changed.job = JobRequest::Social {
+            url: "https://x.com/example/status/123".into(),
+        };
+        assert!(!completed_instagram_preview_task_matches(
+            &config, chat_id, &changed
+        ));
+        assert!(!completed_instagram_preview_task_matches(
+            &config,
+            chat_id + 1,
+            &task
+        ));
+    }
+
+    #[tokio::test]
+    async fn instagram_preview_command_routes_once_for_the_private_owner() {
+        let temp = tempfile::tempdir().expect("test directory");
+        let mut config = AppConfig::for_test();
+        config.downloads.video_dir = temp.path().join("video");
+        config.downloads.pdf_dir = temp.path().join("pdf");
+        let token_suffix = config.telegram.token.clone();
+        config.telegram.token = format!("987654:{token_suffix}");
+        config.telegram.allowed_chat_ids = vec![123_456_789];
+        config.telegram.allow_all_chats = false;
+        fs::create_dir_all(&config.downloads.video_dir).unwrap();
+        fs::create_dir_all(&config.downloads.pdf_dir).unwrap();
+        let queue = Arc::new(QueueManager::open(&config).expect("queue should open"));
+        let (telegram, mut requests, _updates, shutdown, server) = spawn_fake_telegram_api().await;
+        let context = BotContext {
+            telegram: telegram.clone(),
+            config: Arc::new(config),
+            job_dispatch: JobDispatch {
+                download_semaphore: Arc::new(Semaphore::new(1)),
+                duplicate_scan_semaphore: Arc::new(Semaphore::new(1)),
+            },
+            next_job_id: Arc::new(AtomicU64::new(1)),
+            queue,
+            queue_start_retry_delay: QUEUE_START_FILE_PROVIDER_RETRY_DELAY,
+            music: None,
+            torrent: None,
+        };
+
+        handle_message(
+            context.clone(),
+            1,
+            44,
+            Some(123_456_790),
+            123_456_789,
+            true,
+            Some("/preview missing-task"),
+        )
+        .await
+        .expect("spoofed owner command should be ignored");
+        assert!(requests.try_recv().is_err());
+
+        handle_message(
+            context,
+            2,
+            45,
+            Some(123_456_789),
+            123_456_789,
+            true,
+            Some("/preview missing-task"),
+        )
+        .await
+        .expect("owner command should dispatch asynchronously");
+        let response = tokio_timeout(Duration::from_secs(5), async {
+            loop {
+                let request = requests.recv().await.expect("fake Telegram API ended");
+                if request.method == "sendMessage" {
+                    break request;
+                }
+            }
+        })
+        .await
+        .expect("the owner should receive one task lookup result");
+        assert_eq!(
+            response.body["text"],
+            "That task is unavailable for Instagram preview refresh. Use a completed Instagram task ID from /queue history."
+        );
+        tokio_timeout(Duration::from_secs(5), async {
+            while INSTAGRAM_PREVIEW_REFRESH_GATE.available_permits() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("preview refresh gate should be released");
+        assert!(
+            requests.try_recv().is_err(),
+            "one command should send one response"
+        );
+        stop_fake_telegram_api(shutdown, server).await;
     }
 
     #[test]
@@ -23331,7 +24161,7 @@ print(json.dumps({"ok": True}))
                     generation: 0,
                     is_collection: false,
                     saved_location: &saved_location,
-                    media_paths: std::slice::from_ref(&output),
+                    media_paths: Some(std::slice::from_ref(&output)),
                     hashes: BTreeMap::new(),
                     collection_status_message_id: None,
                 },
@@ -23475,7 +24305,7 @@ print(json.dumps({"ok": True}))
                 generation: 0,
                 is_collection: false,
                 saved_location: &published.display().to_string(),
-                media_paths: &media_paths,
+                media_paths: Some(&media_paths),
                 hashes: hashes.clone(),
                 collection_status_message_id: None,
             },

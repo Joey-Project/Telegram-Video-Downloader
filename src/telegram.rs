@@ -762,8 +762,80 @@ impl TelegramClient {
         telegram_optional_result(response, "sendPhoto")
     }
 
+    pub(crate) async fn send_document_reply(
+        &self,
+        chat_id: i64,
+        reply_message_id: i64,
+        filename: &str,
+        caption: &str,
+        bytes: Vec<u8>,
+    ) -> Result<()> {
+        if filename.is_empty()
+            || filename.starts_with('.')
+            || !filename
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        {
+            bail!("telegram document filename is invalid");
+        }
+
+        let caption = redact_sensitive_text(caption);
+        info!(
+            chat_id,
+            reply_message_id,
+            caption = %redact_sensitive_text(&caption),
+            document_bytes = bytes.len(),
+            "telegram outbound document reply"
+        );
+        let document = Part::bytes(bytes)
+            .file_name(filename.to_string())
+            .mime_str(telegram_document_mime(filename))
+            .context("failed to build Telegram document part")?;
+        let reply_parameters = serde_json::json!({"message_id": reply_message_id}).to_string();
+        let form = Form::new()
+            .text("chat_id", chat_id.to_string())
+            .text("reply_parameters", reply_parameters)
+            .text("caption", caption)
+            .part("document", document);
+
+        let response = self
+            .file_client
+            .post(self.api_url("sendDocument"))
+            .multipart(form)
+            .timeout(Duration::from_secs(30))
+            .send()
+            .await
+            .map_err(strip_reqwest_url)
+            .context("telegram sendDocument request failed")?
+            .error_for_status()
+            .map_err(strip_reqwest_url)
+            .context("telegram sendDocument returned HTTP error")?
+            .json::<ApiResponse<serde::de::IgnoredAny>>()
+            .await
+            .map_err(strip_reqwest_url)
+            .context("failed to decode telegram sendDocument response")?;
+
+        telegram_optional_result(response, "sendDocument")
+            .map_err(|error| anyhow::anyhow!("{}", redact_sensitive_text(&format!("{error:#}"))))
+    }
+
     fn api_url(&self, method: &str) -> String {
         format!("{}/bot{}/{method}", self.api_base_url, self.token)
+    }
+}
+
+fn telegram_document_mime(filename: &str) -> &'static str {
+    let extension = filename.rsplit_once('.').map(|(_, extension)| extension);
+    match extension {
+        Some(extension) if extension.eq_ignore_ascii_case("heic") => "image/heic",
+        Some(extension) if extension.eq_ignore_ascii_case("heif") => "image/heif",
+        Some(extension)
+            if extension.eq_ignore_ascii_case("jpg") || extension.eq_ignore_ascii_case("jpeg") =>
+        {
+            "image/jpeg"
+        }
+        Some(extension) if extension.eq_ignore_ascii_case("log") => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
     }
 }
 
@@ -980,6 +1052,36 @@ mod tests {
                 stream.write_all(&reply.body).await.unwrap();
             }
             requests
+        });
+        (
+            TelegramClient::with_test_api_base_url(
+                SYNTHETIC_TELEGRAM_API_KEY.to_string(),
+                format!("http://{address}"),
+            ),
+            server,
+        )
+    }
+
+    async fn fake_api_raw(
+        reply: MockReply,
+    ) -> (TelegramClient, tokio::task::JoinHandle<(String, Vec<u8>)>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = read_mock_request(&mut stream).await.unwrap();
+            let mut headers = format!(
+                "HTTP/1.1 {}\r\n{}connection: close\r\n",
+                reply.status, reply.headers
+            );
+            if reply.close_delimited {
+                headers.push_str("\r\n");
+            } else {
+                headers.push_str(&format!("content-length: {}\r\n\r\n", reply.body.len()));
+            }
+            stream.write_all(headers.as_bytes()).await.unwrap();
+            stream.write_all(&reply.body).await.unwrap();
+            request
         });
         (
             TelegramClient::with_test_api_base_url(
@@ -1226,6 +1328,60 @@ mod tests {
             requests[3].1["caption"],
             "Torrent changed; reopen with /torrents"
         );
+    }
+
+    #[tokio::test]
+    async fn document_reply_uses_multipart_reply_parameters_and_extension_mime() {
+        let (client, server) = fake_api_raw(MockReply::json(serde_json::json!({
+            "ok": true,
+            "result": {"message_id": 74}
+        })))
+        .await;
+        client
+            .send_document_reply(
+                5,
+                73,
+                "preview.heic",
+                "Preview caption",
+                b"image-bytes".to_vec(),
+            )
+            .await
+            .unwrap();
+
+        let (path, body) = server.await.unwrap();
+        assert_eq!(path, "/botcodex_synth_v1_api_key_a/sendDocument");
+        let body = String::from_utf8_lossy(&body);
+        assert!(body.contains("name=\"chat_id\"\r\n\r\n5"));
+        assert!(body.contains("name=\"reply_parameters\"\r\n\r\n{\"message_id\":73}"));
+        assert!(body.contains("name=\"caption\"\r\n\r\nPreview caption"));
+        assert!(body.contains("name=\"document\"; filename=\"preview.heic\""));
+        assert!(
+            body.to_ascii_lowercase()
+                .contains("content-type: image/heic")
+        );
+        assert!(body.contains("image-bytes"));
+        assert_eq!(
+            telegram_document_mime("diagnostics.log"),
+            "text/plain; charset=utf-8"
+        );
+    }
+
+    #[tokio::test]
+    async fn document_reply_http_errors_do_not_expose_the_bot_token_url() {
+        let (client, server) = fake_api_raw(MockReply {
+            status: "500 Internal Server Error",
+            headers: "content-type: application/json\r\n",
+            body: br#"{"ok":false,"description":"temporary failure"}"#.to_vec(),
+            close_delimited: false,
+        })
+        .await;
+        let error = client
+            .send_document_reply(5, 73, "preview.jpg", "Preview", b"image".to_vec())
+            .await
+            .unwrap_err();
+        let request = server.await.unwrap();
+        assert_eq!(request.0, "/botcodex_synth_v1_api_key_a/sendDocument");
+        assert!(!format!("{error:#}").contains(SYNTHETIC_TELEGRAM_API_KEY));
     }
 
     #[tokio::test]

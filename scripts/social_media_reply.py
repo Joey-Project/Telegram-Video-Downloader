@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import logging
@@ -18,7 +19,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-
 MAX_REQUEST_BYTES = 64 * 1024
 MAX_CREDENTIAL_BYTES = 8 * 1024
 REQUEST_READ_TIMEOUT_SECONDS = 10
@@ -28,6 +28,7 @@ MAX_FILE_PARTS = 4000
 MAX_FILE_BYTES = PART_SIZE * MAX_FILE_PARTS
 BIG_FILE_THRESHOLD = 10 * 1024 * 1024
 MAX_DEADLINE_SECONDS = 30 * 60
+MAX_ALBUM_FILES = 10
 RPC_TIMEOUT_SECONDS = 45
 DISCONNECT_TIMEOUT_SECONDS = 5
 UPLOAD_CONCURRENCY = 4
@@ -68,6 +69,14 @@ REQUEST_FIELDS = frozenset(
         "expected_sha256",
     }
 )
+SINGLE_IMAGE_REQUEST_FIELDS = REQUEST_FIELDS | {"image_document"}
+OUTER_REQUEST_FIELDS = frozenset(
+    {"bot_token", "credentials_path", "chat_id", "reply_to_message_id"}
+)
+FILE_REQUEST_FIELDS = frozenset(
+    {"random_id", "file_path", "file_name", "expected_sha256"}
+)
+ALBUM_REQUEST_FIELDS = OUTER_REQUEST_FIELDS | {"files"}
 
 
 class ReplyError(Exception):
@@ -80,11 +89,13 @@ class ReplyError(Exception):
         phase: str | None = None,
         diagnostic_kind: str | None = None,
         rpc_code: int | None = None,
+        file_index: int | None = None,
     ):
         self.category = category
         self.phase = phase
         self.diagnostic_kind = diagnostic_kind
         self.rpc_code = rpc_code
+        self.file_index = file_index
         super().__init__(category)
 
 
@@ -98,6 +109,24 @@ class ReplyRequest:
     file_path: Path
     file_name: str
     expected_sha256: str
+    image_document: bool = False
+
+
+@dataclass(frozen=True)
+class ReplyFileRequest:
+    random_id: int
+    file_path: Path
+    file_name: str
+    expected_sha256: str
+
+
+@dataclass(frozen=True)
+class ReplyAlbumRequest:
+    bot_token: str
+    credentials_path: Path
+    chat_id: int
+    reply_to_message_id: int
+    files: tuple[ReplyFileRequest, ...]
 
 
 @dataclass(frozen=True)
@@ -110,6 +139,11 @@ class TelegramBindings:
     document_attribute_filename_type: type
     input_reply_to_message_type: type
     send_media_request_type: type
+    upload_media_request_type: type
+    send_multi_media_request_type: type
+    input_document_type: type
+    input_media_document_type: type
+    input_single_media_type: type
     save_file_part_request_type: type
     save_big_file_part_request_type: type
     input_file_type: type
@@ -121,18 +155,25 @@ def _load_telethon() -> TelegramBindings:
         from telethon import TelegramClient
         from telethon.errors import UserMigrateError
         from telethon.sessions import MemorySession
-        from telethon.tl.functions.messages import SendMediaRequest
+        from telethon.tl.functions.messages import (
+            SendMediaRequest,
+            SendMultiMediaRequest,
+            UploadMediaRequest,
+        )
         from telethon.tl.functions.upload import (
             SaveBigFilePartRequest,
             SaveFilePartRequest,
         )
         from telethon.tl.types import (
             DocumentAttributeFilename,
+            InputDocument,
             InputFile,
             InputFileBig,
+            InputMediaDocument,
             InputMediaUploadedDocument,
             InputPeerUser,
             InputReplyToMessage,
+            InputSingleMedia,
         )
     except Exception:
         raise ReplyError("dependency_unavailable") from None
@@ -145,6 +186,11 @@ def _load_telethon() -> TelegramBindings:
         document_attribute_filename_type=DocumentAttributeFilename,
         input_reply_to_message_type=InputReplyToMessage,
         send_media_request_type=SendMediaRequest,
+        upload_media_request_type=UploadMediaRequest,
+        send_multi_media_request_type=SendMultiMediaRequest,
+        input_document_type=InputDocument,
+        input_media_document_type=InputMediaDocument,
+        input_single_media_type=InputSingleMedia,
         save_file_part_request_type=SaveFilePartRequest,
         save_big_file_part_request_type=SaveBigFilePartRequest,
         input_file_type=InputFile,
@@ -175,16 +221,10 @@ def _path_text(value: Any, category: str = "invalid_request") -> Path:
     return path
 
 
-def validate_request(value: Any, home: Path | None = None) -> ReplyRequest:
-    if not isinstance(value, dict) or set(value) != REQUEST_FIELDS:
-        raise ReplyError("invalid_request")
-    home = home or _real_home()
+def _validate_outer_request(value: dict[str, Any], home: Path) -> tuple[str, Path, int, int]:
     token = value["bot_token"]
     chat_id = value["chat_id"]
     reply_id = value["reply_to_message_id"]
-    random_id = value["random_id"]
-    file_name = value["file_name"]
-    expected_sha256 = value["expected_sha256"]
     if (
         not isinstance(token, str)
         or not token
@@ -196,6 +236,21 @@ def validate_request(value: Any, home: Path | None = None) -> ReplyRequest:
         raise ReplyError("invalid_request")
     if type(reply_id) is not int or not 0 < reply_id <= (1 << 31) - 1:
         raise ReplyError("invalid_request")
+
+    credentials_path = _path_text(value["credentials_path"], "credentials_unavailable")
+    expected_credentials = home / ".config/telegram-video-downloader/mtproto.json"
+    if credentials_path != expected_credentials:
+        raise ReplyError("invalid_request")
+
+    return token, credentials_path, chat_id, reply_id
+
+
+def _validate_file_request(value: Any) -> ReplyFileRequest:
+    if not isinstance(value, dict) or set(value) != FILE_REQUEST_FIELDS:
+        raise ReplyError("invalid_request")
+    random_id = value["random_id"]
+    file_name = value["file_name"]
+    expected_sha256 = value["expected_sha256"]
     if type(random_id) is not int or not -(1 << 63) <= random_id < (1 << 63) or random_id == 0:
         raise ReplyError("invalid_request")
     if (
@@ -215,20 +270,55 @@ def validate_request(value: Any, home: Path | None = None) -> ReplyRequest:
     if not isinstance(expected_sha256, str) or not SHA256.fullmatch(expected_sha256):
         raise ReplyError("invalid_request")
 
-    credentials_path = _path_text(value["credentials_path"], "credentials_unavailable")
-    expected_credentials = home / ".config/telegram-video-downloader/mtproto.json"
-    if credentials_path != expected_credentials:
-        raise ReplyError("invalid_request")
-
-    return ReplyRequest(
-        bot_token=token,
-        credentials_path=credentials_path,
-        chat_id=chat_id,
-        reply_to_message_id=reply_id,
+    return ReplyFileRequest(
         random_id=random_id,
         file_path=_path_text(value["file_path"]),
         file_name=file_name,
         expected_sha256=expected_sha256,
+    )
+
+
+def validate_request(value: Any, home: Path | None = None) -> ReplyRequest | ReplyAlbumRequest:
+    if not isinstance(value, dict):
+        raise ReplyError("invalid_request")
+    home = home or _real_home()
+    fields = set(value)
+    if fields in (REQUEST_FIELDS, SINGLE_IMAGE_REQUEST_FIELDS):
+        image_document = value.get("image_document", False)
+        if type(image_document) is not bool:
+            raise ReplyError("invalid_request")
+        token, credentials_path, chat_id, reply_id = _validate_outer_request(value, home)
+        file_request = _validate_file_request(
+            {field: value[field] for field in FILE_REQUEST_FIELDS}
+        )
+        return ReplyRequest(
+            bot_token=token,
+            credentials_path=credentials_path,
+            chat_id=chat_id,
+            reply_to_message_id=reply_id,
+            random_id=file_request.random_id,
+            file_path=file_request.file_path,
+            file_name=file_request.file_name,
+            expected_sha256=file_request.expected_sha256,
+            image_document=image_document,
+        )
+    if fields != ALBUM_REQUEST_FIELDS:
+        raise ReplyError("invalid_request")
+
+    files_value = value["files"]
+    if not isinstance(files_value, list) or not 2 <= len(files_value) <= MAX_ALBUM_FILES:
+        raise ReplyError("invalid_request")
+    files = tuple(_validate_file_request(item) for item in files_value)
+    if len({item.random_id for item in files}) != len(files):
+        raise ReplyError("invalid_request")
+
+    token, credentials_path, chat_id, reply_id = _validate_outer_request(value, home)
+    return ReplyAlbumRequest(
+        bot_token=token,
+        credentials_path=credentials_path,
+        chat_id=chat_id,
+        reply_to_message_id=reply_id,
+        files=files,
     )
 
 
@@ -402,6 +492,12 @@ def _safe_rpc_error(error: BaseException, phase: str) -> ReplyError:
 def _failure_response(error: ReplyError) -> dict[str, Any]:
     category = error.category if error.category in REPLY_CATEGORIES else "internal_error"
     result: dict[str, Any] = {"ok": False, "error": category}
+    if (
+        category == "file_too_large"
+        and type(error.file_index) is int
+        and 0 <= error.file_index < 10
+    ):
+        result["file_index"] = error.file_index
     if error.phase in REPLY_PHASES:
         result["phase"] = error.phase
     if error.diagnostic_kind in DIAGNOSTIC_KINDS:
@@ -410,6 +506,12 @@ def _failure_response(error: ReplyError) -> dict[str, Any]:
             diagnostic["rpc_code"] = error.rpc_code
         result["diagnostic"] = diagnostic
     return result
+
+
+def _album_work_budget_seconds(file_count: int) -> int:
+    if not 2 <= file_count <= MAX_ALBUM_FILES:
+        raise ReplyError("invalid_request")
+    return file_count * MAX_DEADLINE_SECONDS + 2 * RPC_TIMEOUT_SECONDS
 
 
 def _bot_id_from_token(token: str) -> int | None:
@@ -518,6 +620,57 @@ async def _authenticate_bot(client: Any, token: str, bindings: TelegramBindings)
     return await client.get_me()
 
 
+def _create_reply_client(
+    token: str,
+    credentials: dict[str, Any],
+    bindings: TelegramBindings,
+) -> tuple[Any, int]:
+    token_bot_id = _bot_id_from_token(token)
+    if token_bot_id is None:
+        raise ReplyError("invalid_request")
+    logging.getLogger("telethon").disabled = True
+    client = bindings.client_type(
+        bindings.memory_session_type(),
+        credentials["api_id"],
+        credentials["api_hash"],
+        timeout=RPC_TIMEOUT_SECONDS,
+        request_retries=0,
+        connection_retries=0,
+        retry_delay=0,
+        auto_reconnect=False,
+        flood_sleep_threshold=0,
+        raise_last_call_error=True,
+        receive_updates=False,
+        catch_up=False,
+    )
+    return client, token_bot_id
+
+
+async def _authenticate_reply_client(
+    client: Any,
+    token: str,
+    token_bot_id: int,
+    bindings: TelegramBindings,
+    deadline: float,
+) -> None:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise ReplyError("deadline_exceeded")
+    try:
+        bot = await asyncio.wait_for(
+            _authenticate_bot(client, token, bindings),
+            min(RPC_TIMEOUT_SECONDS, remaining),
+        )
+    except asyncio.CancelledError:
+        raise
+    except BaseException as error:
+        raise _safe_rpc_error(error, "auth") from None
+    if bot is None or getattr(bot, "bot", None) is not True:
+        raise ReplyError("bot_identity_invalid")
+    if getattr(bot, "id", None) != token_bot_id:
+        raise ReplyError("bot_identity_invalid")
+
+
 async def _send_reply(
     request: ReplyRequest,
     credentials: dict[str, Any],
@@ -528,40 +681,12 @@ async def _send_reply(
     client = None
     deadline = time.monotonic() + MAX_DEADLINE_SECONDS
     try:
-        token_bot_id = _bot_id_from_token(request.bot_token)
-        if token_bot_id is None:
-            raise ReplyError("invalid_request")
-        logging.getLogger("telethon").disabled = True
-        client = bindings.client_type(
-            bindings.memory_session_type(),
-            credentials["api_id"],
-            credentials["api_hash"],
-            timeout=RPC_TIMEOUT_SECONDS,
-            request_retries=0,
-            connection_retries=0,
-            retry_delay=0,
-            auto_reconnect=False,
-            flood_sleep_threshold=0,
-            raise_last_call_error=True,
-            receive_updates=False,
-            catch_up=False,
+        client, token_bot_id = _create_reply_client(
+            request.bot_token, credentials, bindings
         )
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise ReplyError("deadline_exceeded")
-        try:
-            bot = await asyncio.wait_for(
-                _authenticate_bot(client, request.bot_token, bindings),
-                min(RPC_TIMEOUT_SECONDS, remaining),
-            )
-        except asyncio.CancelledError:
-            raise
-        except BaseException as error:
-            raise _safe_rpc_error(error, "auth") from None
-        if bot is None or getattr(bot, "bot", None) is not True:
-            raise ReplyError("bot_identity_invalid")
-        if getattr(bot, "id", None) != token_bot_id:
-            raise ReplyError("bot_identity_invalid")
+        await _authenticate_reply_client(
+            client, request.bot_token, token_bot_id, bindings, deadline
+        )
 
         uploaded_id, part_count, digest, md5_hex = await _upload_parts(
             client,
@@ -573,29 +698,16 @@ async def _send_reply(
         )
         if digest != request.expected_sha256:
             raise ReplyError("file_integrity_error")
-        if size > BIG_FILE_THRESHOLD:
-            input_file = bindings.input_file_big_type(
-                id=uploaded_id,
-                parts=part_count,
-                name=request.file_name,
-            )
-        else:
-            input_file = bindings.input_file_type(
-                id=uploaded_id,
-                parts=part_count,
-                name=request.file_name,
-                md5_checksum=md5_hex,
-            )
-        peer = bindings.input_peer_user_type(user_id=request.chat_id, access_hash=0)
-        media = bindings.input_media_uploaded_document_type(
-            file=input_file,
-            mime_type={
-                ".pdf": "application/pdf",
-                ".html": "text/html",
-            }.get(Path(request.file_name).suffix.lower(), "application/octet-stream"),
-            attributes=[bindings.document_attribute_filename_type(file_name=request.file_name)],
-            force_file=True,
+        input_file = _uploaded_file(
+            request,
+            size,
+            uploaded_id,
+            part_count,
+            md5_hex,
+            bindings,
         )
+        peer = bindings.input_peer_user_type(user_id=request.chat_id, access_hash=0)
+        media = _uploaded_document_media(request, input_file, bindings)
         reply_to = bindings.input_reply_to_message_type(
             reply_to_msg_id=request.reply_to_message_id
         )
@@ -609,20 +721,199 @@ async def _send_reply(
         await _invoke(client, send_request, deadline, "final_send")
     finally:
         if client is not None:
-            try:
+            with contextlib.suppress(BaseException):
                 await asyncio.wait_for(client.disconnect(), DISCONNECT_TIMEOUT_SECONDS)
-            except BaseException:
-                pass
         os.close(descriptor)
 
 
-async def send_reply(request: ReplyRequest, credentials: dict[str, Any], bindings: TelegramBindings | None = None) -> None:
+def _album_file_error(error: ReplyError, file_index: int) -> ReplyError:
+    if error.category != "file_too_large":
+        return error
+    return ReplyError(
+        error.category,
+        phase=error.phase,
+        diagnostic_kind=error.diagnostic_kind,
+        rpc_code=error.rpc_code,
+        file_index=file_index,
+    )
+
+
+def _uploaded_file(
+    file_request: ReplyRequest | ReplyFileRequest,
+    size: int,
+    uploaded_id: int,
+    part_count: int,
+    md5_hex: str,
+    bindings: TelegramBindings,
+) -> Any:
+    if size > BIG_FILE_THRESHOLD:
+        return bindings.input_file_big_type(
+            id=uploaded_id,
+            parts=part_count,
+            name=file_request.file_name,
+        )
+    return bindings.input_file_type(
+        id=uploaded_id,
+        parts=part_count,
+        name=file_request.file_name,
+        md5_checksum=md5_hex,
+    )
+
+
+def _uploaded_document_media(
+    file_request: ReplyRequest | ReplyFileRequest,
+    input_file: Any,
+    bindings: TelegramBindings,
+) -> Any:
+    extension = Path(file_request.file_name).suffix.lower()
+    mime_types = {
+        ".pdf": "application/pdf",
+        ".html": "text/html",
+        ".heic": "image/heic",
+        ".heif": "image/heif",
+    }
+    if isinstance(file_request, ReplyFileRequest) or file_request.image_document:
+        mime_types.update(
+            {
+                ".avif": "image/avif",
+                ".gif": "image/gif",
+                ".jpg": "image/jpeg",
+                ".jpeg": "image/jpeg",
+                ".png": "image/png",
+                ".webp": "image/webp",
+            }
+        )
+    return bindings.input_media_uploaded_document_type(
+        file=input_file,
+        mime_type=mime_types.get(extension, "application/octet-stream"),
+        attributes=[
+            bindings.document_attribute_filename_type(file_name=file_request.file_name)
+        ],
+        force_file=True,
+    )
+
+
+def _document_reference(uploaded_media: Any, bindings: TelegramBindings) -> Any:
+    document = getattr(uploaded_media, "document", None)
+    document_id = getattr(document, "id", None)
+    access_hash = getattr(document, "access_hash", None)
+    file_reference = getattr(document, "file_reference", None)
+    if (
+        type(document_id) is not int
+        or not 0 < document_id <= (1 << 63) - 1
+        or type(access_hash) is not int
+        or not isinstance(file_reference, bytes)
+        or not file_reference
+    ):
+        raise ReplyError("telegram_error", phase="upload_part")
+    try:
+        return bindings.input_media_document_type(
+            id=bindings.input_document_type(
+                id=document_id,
+                access_hash=access_hash,
+                file_reference=file_reference,
+            )
+        )
+    except Exception:
+        raise ReplyError("telegram_error", phase="upload_part") from None
+
+
+async def _send_album(
+    request: ReplyAlbumRequest,
+    credentials: dict[str, Any],
+    bindings: TelegramBindings | None = None,
+) -> None:
+    bindings = bindings or _load_telethon()
+    opened: list[tuple[int, int]] = []
+    client = None
+    try:
+        for file_index, file_request in enumerate(request.files):
+            try:
+                opened.append(_open_source_file(file_request.file_path))
+            except ReplyError as error:
+                raise _album_file_error(error, file_index) from None
+
+        deadline = time.monotonic() + _album_work_budget_seconds(len(request.files))
+        client, token_bot_id = _create_reply_client(
+            request.bot_token, credentials, bindings
+        )
+        await _authenticate_reply_client(
+            client, request.bot_token, token_bot_id, bindings, deadline
+        )
+
+        peer = bindings.input_peer_user_type(user_id=request.chat_id, access_hash=0)
+        uploaded_media_items = []
+        for file_index, (file_request, (descriptor, size)) in enumerate(
+            zip(request.files, opened, strict=True)
+        ):
+            try:
+                file_deadline = min(deadline, time.monotonic() + MAX_DEADLINE_SECONDS)
+                uploaded_id, part_count, digest, md5_hex = await _upload_parts(
+                    client,
+                    descriptor,
+                    size,
+                    file_request.expected_sha256,
+                    bindings,
+                    file_deadline,
+                )
+                if digest != file_request.expected_sha256:
+                    raise ReplyError("file_integrity_error")
+                input_file = _uploaded_file(
+                    file_request,
+                    size,
+                    uploaded_id,
+                    part_count,
+                    md5_hex,
+                    bindings,
+                )
+                media = _uploaded_document_media(file_request, input_file, bindings)
+                upload_request = bindings.upload_media_request_type(peer=peer, media=media)
+                uploaded_media = await _invoke(
+                    client, upload_request, file_deadline, "upload_part"
+                )
+                document_media = _document_reference(uploaded_media, bindings)
+                uploaded_media_items.append(
+                    bindings.input_single_media_type(
+                        media=document_media,
+                        random_id=file_request.random_id,
+                        message="",
+                    )
+                )
+            except ReplyError as error:
+                raise _album_file_error(error, file_index) from None
+
+        reply_to = bindings.input_reply_to_message_type(
+            reply_to_msg_id=request.reply_to_message_id
+        )
+        send_request = bindings.send_multi_media_request_type(
+            peer=peer,
+            reply_to=reply_to,
+            multi_media=uploaded_media_items,
+        )
+        await _invoke(client, send_request, deadline, "final_send")
+    finally:
+        if client is not None:
+            with contextlib.suppress(BaseException):
+                await asyncio.wait_for(client.disconnect(), DISCONNECT_TIMEOUT_SECONDS)
+        for descriptor, _ in opened:
+            os.close(descriptor)
+
+
+async def send_reply(
+    request: ReplyRequest | ReplyAlbumRequest,
+    credentials: dict[str, Any],
+    bindings: TelegramBindings | None = None,
+) -> None:
+    send = _send_album if isinstance(request, ReplyAlbumRequest) else _send_reply
+    timeout = MAX_DEADLINE_SECONDS
+    if isinstance(request, ReplyAlbumRequest):
+        timeout = _album_work_budget_seconds(len(request.files)) + DISCONNECT_TIMEOUT_SECONDS
     try:
         await asyncio.wait_for(
-            _send_reply(request, credentials, bindings),
-            timeout=MAX_DEADLINE_SECONDS,
+            send(request, credentials, bindings),
+            timeout=timeout,
         )
-    except asyncio.TimeoutError:
+    except TimeoutError:
         raise ReplyError("deadline_exceeded") from None
 
 

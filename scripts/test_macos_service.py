@@ -162,6 +162,62 @@ class InstallationTest(unittest.TestCase):
         self.assertEqual(self.old_binary.read_bytes(), b"old signed executable")
         self.external.assert_not_called()
 
+    def test_snapshot_includes_independent_social_receipts_without_media_payloads(self):
+        archive = self.home / "Pictures/.telegram-video-downloader-social"
+        task_dir = archive / "task"
+        task_dir.mkdir(parents=True)
+        archive.chmod(0o700)
+        receipt = task_dir / ".telegram-video-downloader-social-album-1"
+        receipt.write_text("confirmed")
+        media = task_dir / "001.mp4"
+        media.write_bytes(b"archive payload")
+        staging = archive / ".staging/job"
+        staging.mkdir(parents=True)
+        sidecar = staging / "001.jpg.json"
+        sidecar.write_text("{}")
+        original = self.config.read_text()
+        self.config.write_text(
+            original.replace(
+                "[downloads]\n",
+                '[downloads]\nsocial_archive_dir="~/Pictures/.telegram-video-downloader-social"\n',
+                1,
+            )
+        )
+
+        deployment = self.deployment()
+        plan = self.audit(deployment)
+        self.assertEqual(Path(plan["media"]["social"]), archive)
+        backup = self.root / "social-snapshot"
+        backup.mkdir()
+        with self.snapshot_runner(forbidden={media}):
+            deployment.snapshot_state(backup)
+        manifest = json.loads((backup / "state-manifest.json").read_text())
+        sources = {Path(entry["source"]) for entry in manifest["entries"]}
+        self.assertIn(receipt, sources)
+        self.assertIn(sidecar, sources)
+        self.assertNotIn(media, sources)
+
+    def test_social_archive_binding_allows_a_parent_alias_and_rejects_a_leaf_link(self):
+        pictures = self.root / "pictures"
+        pictures.mkdir()
+        archive = pictures / "social"
+        archive.mkdir(mode=0o700)
+        parent_alias = self.root / "pictures-alias"
+        parent_alias.symlink_to(pictures, target_is_directory=True)
+        self.assertEqual(
+            service.social_archive_binding(parent_alias / "social")["physical"],
+            str(archive.resolve()),
+        )
+        leaf_alias = pictures / "social-alias"
+        leaf_alias.symlink_to(archive, target_is_directory=True)
+        with self.assertRaises(service.InstallError):
+            service.social_archive_binding(leaf_alias)
+        with self.assertRaises(service.InstallError):
+            service.social_archive_binding(Path("/"))
+        with self.assertRaises(service.InstallError):
+            service.social_archive_binding(self.root / "missing-parent" / "social")
+        self.assertIsNone(service.social_archive_binding(pictures / "not-created")["inode"])
+
     def test_plist_changes_only_program_arguments_binary(self):
         deployment = self.deployment()
         self.audit(deployment)

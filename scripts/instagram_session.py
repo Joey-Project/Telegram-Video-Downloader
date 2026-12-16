@@ -30,6 +30,7 @@ CONFIG_DIR = Path.home() / ".config/telegram-video-downloader"
 BACKUP_DIR = CONFIG_DIR / "instagram-cookie-backups"
 ROLE_CHOICES = ("primary", "fallback")
 PROFILE_PROVENANCE_KEY = "instagram_session_profile_sha256"
+CAPTION_EXTRACTOR_GALLERY_DL_VERSION = "1.32.21"
 
 STATUS_OK = 0
 STATUS_ABSENT = 20
@@ -614,6 +615,16 @@ def run_gallery_dl(argv: Sequence[str], profile: Path) -> int:
     return 1
 
 
+def _gallery_dl_version() -> str | None:
+    """Return the version of the in-process gallery-dl package, if available."""
+    try:
+        from gallery_dl import version
+    except Exception:
+        return None
+    value = getattr(version, "__version__", None)
+    return value if isinstance(value, str) else None
+
+
 def _restore_preflight_error(marker: str, code: int) -> int:
     print(marker, file=sys.stderr)
     return code
@@ -627,6 +638,8 @@ def restore(
     filename: str,
     simulate: bool = False,
     requested_profile_path: str | None = None,
+    write_metadata: bool = False,
+    extractor_directory: str | None = None,
 ) -> int:
     """Run gallery-dl against the newest verified private backup copy."""
     try:
@@ -692,6 +705,25 @@ def restore(
             f"--cookies-from-browser=chrome/instagram.com:{profile}",
             f"--cache-file={cache_path}",
         ]
+        if write_metadata:
+            gallery_argv.append("--write-metadata")
+        if extractor_directory is not None:
+            extractor_path = Path(extractor_directory)
+            try:
+                if _gallery_dl_version() != CAPTION_EXTRACTOR_GALLERY_DL_VERSION:
+                    raise SessionUnavailable("Caption extractor is unsupported")
+                if not extractor_path.is_absolute() or ".." in extractor_path.parts:
+                    raise SessionUnavailable("Invalid caption extractor path")
+                _lstat_private(extractor_path, directory=True, mode=0o700)
+                _lstat_private(
+                    extractor_path / "instagram_carousel_captions.py",
+                    directory=False,
+                    mode=0o600,
+                )
+            except (OSError, SessionUnavailable):
+                print("Instagram caption extractor is unavailable", file=sys.stderr)
+            else:
+                gallery_argv.extend(("--extractors", str(extractor_path)))
         if simulate:
             gallery_argv.append("--simulate")
         gallery_argv.extend(("--", url))
@@ -720,6 +752,8 @@ def _build_parser() -> argparse.ArgumentParser:
     restore_parser.add_argument("--filename", required=True)
     restore_parser.add_argument("--simulate", action="store_true")
     restore_parser.add_argument("--profile-path")
+    restore_parser.add_argument("--write-metadata", action="store_true")
+    restore_parser.add_argument("--extractors")
     return parser
 
 
@@ -759,6 +793,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.filename,
         args.simulate,
         args.profile_path,
+        args.write_metadata,
+        args.extractors,
     )
 
 
