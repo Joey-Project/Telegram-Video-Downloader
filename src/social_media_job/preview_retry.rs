@@ -9,7 +9,7 @@ use super::{
 use crate::config::AppConfig;
 use crate::queue::{TaskRecord, TaskStatus};
 use crate::router::JobRequest;
-use crate::safe_fs::RootedFs;
+use crate::safe_fs::{BoundEntry, EntryIdentity, RootedFs};
 use crate::social_media::{
     InstagramPreviewOptions, canonicalize_url, is_instagram_post, is_instagram_story,
     render_instagram_preview,
@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 const METADATA_DIR: &str = ".instagram-preview-metadata";
 const MAX_CARD_BYTES: usize = 24 * 1024 * 1024;
 
-pub(super) fn preview_metadata(value: &Value, resolved_url: &str) -> Value {
+fn preview_metadata(value: &Value, resolved_url: &str) -> Value {
     let mut metadata = Map::new();
     for name in [
         "username",
@@ -83,6 +83,41 @@ fn metadata_name(index: usize) -> String {
     format!("{index:03}.jpg.json")
 }
 
+pub(super) struct PreviewSidecars {
+    pub(super) raw: Vec<(BoundEntry, EntryIdentity)>,
+    pub(super) display: Vec<(usize, Value)>,
+}
+
+pub(super) fn read_preview_sidecars(
+    root: &RootedFs,
+    directory: &Path,
+    originals: &Originals,
+) -> Result<PreviewSidecars> {
+    let mut raw = Vec::new();
+    let mut display = Vec::new();
+    for (index, original) in originals.files.iter().enumerate() {
+        let path = directory.join(format!("{}.json", original.name));
+        let Some(file) = root.open_bound_file(&path)? else {
+            continue;
+        };
+        let policy = file.access_policy()?;
+        ensure!(
+            policy.owner == unsafe { libc::geteuid() } && policy.link_count == 1,
+            "Instagram metadata sidecar is not exclusively owned by the bot user"
+        );
+        let entry = root.bind_entry(&path, false)?;
+        raw.push((entry, file.identity()));
+        if let Some(row) = file
+            .read_limited(MAX_INSTAGRAM_METADATA)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        {
+            display.push((index + 1, preview_metadata(&row, &originals.url)));
+        }
+    }
+    Ok(PreviewSidecars { raw, display })
+}
+
 pub(super) fn save_preview_metadata(
     root: &RootedFs,
     archive: &Path,
@@ -101,6 +136,16 @@ pub(super) fn save_preview_metadata(
             bytes.len() <= MAX_INSTAGRAM_METADATA,
             "Instagram preview metadata is too large"
         );
+        if let Some(existing) = root.open_bound_file(&path)? {
+            existing.validate_private_single_link(0o600)?;
+            if existing.read_limited(MAX_INSTAGRAM_METADATA)? == bytes {
+                continue;
+            }
+            // A stopped render may have left a partially written file. The
+            // caller still has the raw sidecar until this save attempt finishes.
+            let entry = root.bind_entry(&path, false)?;
+            root.remove_bound_file_if_identity(&entry, existing.identity())?;
+        }
         root.create_new_bound_file(&path, &bytes, 0o600)?;
     }
     Ok(())
