@@ -159,16 +159,21 @@ class InstagramPreviewTests(unittest.TestCase):
             ordinal=1,
             total=1,
         )
+        row_style = markup.split(".story-caption{", 1)[1].split("}", 1)[0]
         bubble_style = markup.split(".story-caption-bubble{", 1)[1].split("}", 1)[0]
         text_style = markup.split(".story-caption-text{", 1)[1].split("}", 1)[0]
 
-        self.assertIn('class="story-caption-bubble" aria-label="Story caption"', markup)
-        self.assertIn('class="story-caption-avatar"', markup)
+        self.assertIn(
+            '<aside class="story-caption" aria-label="Story caption">'
+            f'<img class="story-caption-avatar" src="{avatar_uri}" alt="">'
+            '<div class="story-caption-bubble">',
+            markup,
+        )
         self.assertEqual(markup.count(f'src="{avatar_uri}"'), 2)
         self.assertIn(preview.html.escape(caption, quote=True), markup)
         self.assertNotIn("<img src=x", markup)
-        self.assertIn("max-width:min(560px,calc(100% - 42px))", bubble_style)
-        self.assertIn("max-height:36%", bubble_style)
+        self.assertIn("max-width:min(560px,", row_style)
+        self.assertNotIn("border:", bubble_style)
         self.assertIn("overflow:hidden", bubble_style)
         self.assertIn("white-space:pre-wrap", text_style)
         self.assertIn("overflow-wrap:anywhere", text_style)

@@ -509,10 +509,10 @@ def _story_card_html(
             else ""
         )
         caption_bubble = (
-            '<aside class="story-caption-bubble" aria-label="Story caption">'
-            f'{caption_avatar}<div class="story-caption-text">'
-            f"{_escape(metadata.story_caption)}</div>"
-            "</aside>"
+            '<aside class="story-caption" aria-label="Story caption">'
+            f'{caption_avatar}<div class="story-caption-bubble">'
+            f'<div class="story-caption-text">{_escape(metadata.story_caption)}</div>'
+            "</div></aside>"
         )
     theme = "has-media" if hero_uri else "media-missing"
     return f"""<!doctype html>
@@ -546,13 +546,14 @@ font-variant-numeric:tabular-nums;white-space:nowrap}}
 line-height:15px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}}
 .story-music{{min-width:0;max-width:100%;color:#fff;font-size:13px;
 line-height:16px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}}
-.story-caption-bubble{{position:absolute;z-index:2;left:21px;bottom:24px;display:flex;
-align-items:flex-start;gap:10px;width:max-content;max-width:min(560px,calc(100% - 42px));
-max-height:36%;overflow:hidden;padding:12px 14px;background:rgba(249,248,245,.96);
-border:1px solid #aeb6b7;border-radius:8px;color:#202b30}}
-.story-caption-avatar{{width:30px;height:30px;flex:0 0 30px;border-radius:50%;object-fit:cover}}
+.story-caption{{position:absolute;z-index:2;left:24px;bottom:39px;display:flex;
+align-items:flex-end;gap:12px;width:max-content;max-width:min(560px,calc(100% - 48px))}}
+.story-caption-bubble{{min-width:0;overflow:hidden;padding:12px 21px;
+background:rgba(251,247,239,.96);border-radius:28px;color:#242320}}
+.story-caption-avatar{{width:46px;height:46px;flex:0 0 46px;border-radius:50%;
+object-fit:cover;transform:translateY(5px)}}
 .story-caption-text{{min-width:0;overflow:hidden;
-font-size:14px;line-height:1.45;white-space:pre-wrap;overflow-wrap:anywhere;
+font-size:23px;line-height:1.3;white-space:pre-wrap;overflow-wrap:anywhere;
 display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:12}}
 </style></head><body><main class="sheet story-sheet {theme}">
 {hero}{progress}<header class="story-overlay">{avatar}<div class="creator-lines">
