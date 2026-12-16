@@ -530,14 +530,13 @@ color:#fff;font-size:18px}}
 .position-cue{{position:absolute;z-index:2;top:15px;left:15px;right:15px;height:3px;
 overflow:hidden;border-radius:2px;background:rgba(255,255,255,.42)}}
 .position-cue-fill{{display:block;height:100%;border-radius:inherit;background:#fff}}
-.story-overlay{{position:absolute;z-index:2;top:31px;left:21px;right:21px;
-display:flex;align-items:center;gap:16px;color:#fff}}
-.avatar{{width:48px;height:48px;flex:0 0 48px;border-radius:50%;object-fit:cover;
-}}
+.story-overlay{{position:absolute;z-index:2;top:33px;left:22px;right:22px;
+display:flex;align-items:center;gap:21px;color:#fff}}
+.avatar{{width:56px;height:56px;flex:0 0 56px;border-radius:50%;object-fit:cover}}
 .creator-lines{{display:flex;flex-direction:column;justify-content:center;gap:4px;
-min-width:0;max-width:calc(100% - 64px)}}
+flex:1;min-width:0}}
 .creator-main{{display:flex;align-items:baseline;gap:12px;min-width:0}}
-.creator-name{{min-width:0;max-width:340px;flex:0 1 auto;font-size:16px;line-height:19px;
+.creator-name{{min-width:0;max-width:340px;flex:0 1 auto;font-size:22px;line-height:26px;
 font-weight:650;letter-spacing:.1px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}}
 .story-time{{flex:0 0 auto;font-size:12px;line-height:15px;
 font-variant-numeric:tabular-nums;white-space:nowrap}}
@@ -547,11 +546,11 @@ line-height:15px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}}
 .story-music{{min-width:0;max-width:100%;color:#fff;font-size:13px;
 line-height:16px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}}
 .story-caption{{position:absolute;z-index:2;left:24px;bottom:39px;display:flex;
-align-items:flex-end;gap:12px;width:max-content;max-width:min(560px,calc(100% - 48px))}}
-.story-caption-bubble{{min-width:0;overflow:hidden;padding:12px 21px;
+align-items:flex-end;gap:9px;width:max-content;max-width:min(560px,calc(100% - 48px))}}
+.story-caption-bubble{{min-width:0;overflow:hidden;padding:13px 31px;
 background:rgba(251,247,239,.96);border-radius:28px;color:#242320}}
-.story-caption-avatar{{width:46px;height:46px;flex:0 0 46px;border-radius:50%;
-object-fit:cover;transform:translateY(5px)}}
+.story-caption-avatar{{width:51px;height:51px;flex:0 0 51px;border-radius:50%;
+object-fit:cover;transform:translateY(7px)}}
 .story-caption-text{{min-width:0;overflow:hidden;
 font-size:23px;line-height:1.3;white-space:pre-wrap;overflow-wrap:anywhere;
 display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:12}}
