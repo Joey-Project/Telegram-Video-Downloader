@@ -55,8 +55,8 @@ class RedditExtractor(Extractor):
             extra = []
 
             for submission, comments in submissions:
-                if not pinned and (submission.get("pinned") or
-                                   submission.get("stickied")):
+                if (submission and not pinned and
+                        (submission.get("pinned") or submission.get("stickied"))):
                     self.log.debug("%s: Skipping pinned submission",
                                    submission.get("id"))
                     continue

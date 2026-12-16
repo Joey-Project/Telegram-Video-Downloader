@@ -872,6 +872,10 @@ class Extractor():
     def _async_items_thread(self, messages):
         try:
             for msg in self._async_items():
+                if (
+                        isinstance(msg, tuple) and len(msg) > 2 and
+                        isinstance(msg[2], dict)):
+                    msg = msg[:2] + (msg[2].copy(),) + msg[3:]
                 messages.put(msg)
         except Exception as exc:
             self._async_exception = exc
