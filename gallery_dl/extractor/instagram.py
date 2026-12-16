@@ -397,12 +397,13 @@ class InstagramExtractor(Extractor):
                     img = img.copy()
                     img.setdefault("width", 0)
                     img.setdefault("height", 0)
-                    items.insert(0, {
+                    items = [{
                         "pk"  : reel_id + "_cover",
                         "code": shortcode_from_id(reel_id),
                         "type": "cover",
                         "taken_at": post["seen"],
-                        "image_versions2": {"candidates": (img,)}})
+                        "image_versions2": {"candidates": (img,)}
+                    }, *items]
 
         else:  # regular image/video post
             data = {

@@ -200,10 +200,58 @@ class TestInstagramCaptions(unittest.TestCase):
         self.assertNotIn("story_caption", files["304"])
         self.assertNotIn("story_caption", files["305"])
 
+    def test_story_media_id_tuple_adds_cover_first(self):
+        stories = extractor.find(
+            "https://www.instagram.com/s/aGlnaGxpZ2h0OjMyMQ=="
+            "?story_media_id=301")
+        stories.initialize()
+        stories._highlight_covers = True
+        owner = {
+            "pk": 321,
+            "username": "fixture",
+            "full_name": "Fixture User",
+        }
+        original_items = [
+            _rest_image("301", caption={"text": "selected story"}),
+            _rest_image("302", caption={"text": "unselected story"}),
+        ]
+        reel = {
+            "id": "highlight:321",
+            "seen": 1700000000,
+            "user": owner,
+            "items": original_items,
+            "cover_media": {
+                "full_image_version": {
+                    "url": "https://cdn.example/highlight-cover.jpg",
+                    "width": 640,
+                    "height": 480,
+                },
+            },
+        }
+
+        with mock.patch.object(
+                stories.api, "reels_media", return_value=[reel]):
+            posts = list(stories.posts())
+
+        self.assertEqual(stories.media_id, "301")
+        self.assertEqual(len(posts), 1)
+        self.assertIsInstance(posts[0]["items"], tuple)
+        self.assertEqual(posts[0]["items"], (original_items[0],))
+        parsed = stories._parse_post(posts[0])
+
+        self.assertEqual(parsed["type"], "highlight")
+        self.assertEqual(
+            [file["media_id"] for file in parsed["_files"]],
+            ["321_cover", "301"])
+        self.assertEqual(len(original_items), 2)
+        self.assertEqual(original_items[0]["pk"], "301")
+        self.assertEqual(original_items[1]["pk"], "302")
+
     def test_split_story_keeps_item_owner_evidence(self):
         stories = extractor.find(
             "https://www.instagram.com/stories/fixture/")
         stories.initialize()
+        stories._highlight_covers = True
         owner = {
             "pk": 321,
             "username": "fixture",
@@ -219,6 +267,13 @@ class TestInstagramCaptions(unittest.TestCase):
                 _rest_image(402, caption={"text": "matching author"},
                             user={"pk": 321}),
             ],
+            "cover_media": {
+                "full_image_version": {
+                    "url": "https://cdn.example/story-cover.jpg",
+                    "width": 640,
+                    "height": 480,
+                },
+            },
         }
 
         with mock.patch.object(
@@ -233,9 +288,19 @@ class TestInstagramCaptions(unittest.TestCase):
 
         parsed = [stories._parse_post(post) for post in split_posts]
         self.assertEqual(len(parsed), 2)
-        self.assertNotIn("story_caption", parsed[0]["_files"][0])
         self.assertEqual(
-            parsed[1]["_files"][0]["story_caption"], "matching author")
+            [[file["media_id"] for file in post["_files"]]
+             for post in parsed],
+            [["900_cover", 401], ["900_cover", 402]])
+        first_files = {
+            str(file["media_id"]): file for file in parsed[0]["_files"]
+        }
+        second_files = {
+            str(file["media_id"]): file for file in parsed[1]["_files"]
+        }
+        self.assertNotIn("story_caption", first_files["401"])
+        self.assertEqual(
+            second_files["402"]["story_caption"], "matching author")
         self.assertEqual(reel["items"][0]["user"]["pk"], 999)
 
 

@@ -15,6 +15,7 @@ from . import util, config
 
 log = logging.getLogger("server")
 
+CLIENT_TIMEOUT = 0.5
 HOST = config.get(("server",), "host", "127.0.0.1")
 PORT = config.get(("server",), "port", 64696)
 KEY = config.get(("server",), "key", "gallery_dl").encode()
@@ -24,6 +25,18 @@ klen = len(KEY)
 
 if TIMEOUT and TIMEOUT < 0:
     TIMEOUT = None
+
+
+def _recv_exact(conn, size):
+    chunks = []
+    received = 0
+    while received < size:
+        chunk = conn.recv(size - received)
+        if not chunk:
+            return None
+        chunks.append(chunk)
+        received += len(chunk)
+    return b"".join(chunks)
 
 
 def listen(queueObj):
@@ -44,9 +57,14 @@ def listen(queueObj):
         while not stop_event.is_set():
             try:
                 conn, _ = s.accept()
-                with conn:
-                    header = conn.recv(4+klen)
-                    if not header[:klen] == KEY:
+            except socket.timeout:
+                continue
+
+            with conn:
+                try:
+                    conn.settimeout(CLIENT_TIMEOUT)
+                    header = _recv_exact(conn, 4 + klen)
+                    if header is None or header[:klen] != KEY:
                         continue
                     data_len = struct.unpack(">I", header[klen:])[0]
                     chunks = []
@@ -57,6 +75,8 @@ def listen(queueObj):
                             break
                         chunks.append(chunk)
                         bytes_received += len(chunk)
+                    if bytes_received != data_len:
+                        continue
                     full_payload = b"".join(chunks)
                     data = util.json_loads(full_payload.decode())
                     if not data:
@@ -76,8 +96,9 @@ def listen(queueObj):
                     else:
                         log.info("Received URL: " + data)
                         queueObj.put(data)
-            except socket.timeout:
-                continue
+                except OSError as exc:
+                    log.debug("IPC client read failed: %s", exc)
+                    continue
         log.info("Shutting down IPC Server")
         queueObj.put(util.SENTINEL)
 
@@ -94,7 +115,7 @@ def send(data):
     header = struct.pack(">I", len(payload))
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.settimeout(0.5)
+            s.settimeout(CLIENT_TIMEOUT)
             s.connect((HOST, PORT))
             s.sendall(KEY + header + payload)
             return True

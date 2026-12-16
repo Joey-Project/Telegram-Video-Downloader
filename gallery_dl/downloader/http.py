@@ -94,6 +94,8 @@ class HttpDownloader(DownloaderBase):
             try:
                 self.interval_retry = util.build_duration_func_ex(
                     interval_retry)
+                if self.interval_retry is None:
+                    self.interval_retry = lambda _: 0
             except Exception as exc:
                 self.log.error("Invalid 'sleep-retries' value: '%s' (%s: %s)",
                                interval_retry, exc.__class__.__name__, exc)
