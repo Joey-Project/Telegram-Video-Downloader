@@ -615,6 +615,60 @@ mod tests {
     }
 
     #[test]
+    fn instagram_story_refresh_preserves_healthy_caption_after_a_damaged_row() {
+        let source = private_instagram_avatar_directory().unwrap();
+        let root = RootedFs::new(source.path()).unwrap();
+        let archive = source.path().join("archive");
+        root.create_dir(&archive, 0o700).unwrap();
+        let mut files = Vec::new();
+        for name in ["001.jpg", "002.jpg"] {
+            let path = archive.join(name);
+            root.create_new_bound_file(&path, name.as_bytes(), 0o600)
+                .unwrap();
+            let file = root.open_bound_file(&path).unwrap().unwrap();
+            files.push(super::super::Original {
+                name: name.into(),
+                sha256: verified_file_digest(&file).unwrap(),
+            });
+        }
+        let originals = Originals {
+            version: INSTAGRAM_ALBUM_MANIFEST_VERSION,
+            chat_id: 100,
+            message_id: 200,
+            url: "https://www.instagram.com/stories/example_user/".into(),
+            files,
+            previews: Vec::new(),
+            preview_diagnostics: Vec::new(),
+        };
+        save_preview_metadata(
+            &root,
+            &archive,
+            vec![(
+                2,
+                serde_json::json!({"story_caption":"Second Story caption"}),
+            )],
+        )
+        .unwrap();
+        root.create_dir(&archive.join(METADATA_DIR).join(metadata_name(1)), 0o700)
+            .unwrap();
+        let scratch = private_instagram_avatar_directory().unwrap();
+        let scratch_root = RootedFs::new(scratch.path()).unwrap();
+        let (files, _, _, damaged_metadata) =
+            refresh_inputs(&root, &archive, &originals, &scratch_root, scratch.path()).unwrap();
+        assert!(damaged_metadata);
+        assert_eq!(files, [archive.join("001.jpg"), archive.join("002.jpg")]);
+        assert_eq!(
+            read_saved_preview_metadata(
+                &scratch_root,
+                &scratch.path().join(METADATA_DIR).join(metadata_name(2)),
+            )
+            .unwrap()
+            .unwrap()["story_caption"],
+            "Second Story caption"
+        );
+    }
+
+    #[test]
     fn instagram_preview_refresh_reuses_metadata_and_rejects_changed_originals() {
         let source = private_instagram_avatar_directory().unwrap();
         let root = RootedFs::new(source.path()).unwrap();
