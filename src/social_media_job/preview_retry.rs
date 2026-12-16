@@ -351,6 +351,19 @@ fn legacy_metadata(name: &str, url: &str) -> Value {
     result
 }
 
+fn read_saved_preview_metadata(root: &RootedFs, path: &Path) -> Result<Option<Value>> {
+    let Some(file) = root.open_bound_file(path)? else {
+        return Ok(None);
+    };
+    file.validate_private_single_link(0o600)?;
+    let row: Value = serde_json::from_slice(&file.read_limited(MAX_INSTAGRAM_METADATA)?)?;
+    ensure!(
+        row.is_object(),
+        "Saved Instagram preview metadata is invalid"
+    );
+    Ok(Some(row))
+}
+
 fn refresh_inputs(
     root: &RootedFs,
     archive: &Path,
@@ -360,14 +373,15 @@ fn refresh_inputs(
 ) -> Result<(Vec<PathBuf>, Option<String>, bool, bool)> {
     let directory = archive.join(METADATA_DIR);
     let archive_identity = private_directory_identity(root, archive)?;
-    let has_saved_metadata = root.entry_identity_if_parent_exists(&directory)?.is_some();
-    if has_saved_metadata {
-        private_directory_identity(root, &directory)?;
-    }
+    let (has_saved_metadata, mut damaged_metadata) =
+        match root.entry_identity_if_parent_exists(&directory) {
+            Ok(None) => (false, false),
+            Ok(Some(_)) if private_directory_identity(root, &directory).is_ok() => (true, false),
+            _ => (false, true),
+        };
     let mut files = Vec::with_capacity(originals.files.len());
     let mut metadata = Vec::new();
     let mut author = None;
-    let mut damaged_metadata = false;
     for (index, original) in originals.files.iter().enumerate() {
         let path = archive.join(&original.name);
         let file = root
@@ -378,17 +392,14 @@ fn refresh_inputs(
             "An archived Instagram original changed since download"
         );
         files.push(path);
-        let stored = if has_saved_metadata
-            && let Some(file) = root.open_bound_file(&directory.join(metadata_name(index + 1)))?
-        {
-            file.validate_private_single_link(0o600)?;
-            let row = file
-                .read_limited(MAX_INSTAGRAM_METADATA)
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-                .filter(Value::is_object);
-            damaged_metadata |= row.is_none();
-            row
+        let stored = if has_saved_metadata {
+            match read_saved_preview_metadata(root, &directory.join(metadata_name(index + 1))) {
+                Ok(row) => row,
+                Err(_) => {
+                    damaged_metadata = true;
+                    None
+                }
+            }
         } else {
             None
         };
@@ -658,6 +669,13 @@ mod tests {
 
         let damaged = archive.join(METADATA_DIR).join(metadata_name(1));
         std::fs::write(&damaged, b"{").unwrap();
+        let (_, author, _, damaged_metadata) =
+            refresh_inputs(&root, &archive, &originals, &scratch_root, scratch.path()).unwrap();
+        assert!(damaged_metadata);
+        assert_eq!(author.as_deref(), Some("example_user"));
+
+        std::fs::remove_file(&damaged).unwrap();
+        root.create_dir(&damaged, 0o700).unwrap();
         let (_, author, _, damaged_metadata) =
             refresh_inputs(&root, &archive, &originals, &scratch_root, scratch.path()).unwrap();
         assert!(damaged_metadata);
