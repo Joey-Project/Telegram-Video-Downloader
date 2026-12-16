@@ -14,6 +14,12 @@ use crate::music_types::{JobStage as MusicJobStage, LocalMusicJobRef, LocalMusic
 /// Boxed async result used by the Telegram, qBittorrent, and Music adapter ports.
 pub type TorrentFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct TorrentMoveMessage {
+    pub owner: i64,
+    pub message_id: i64,
+}
+
 /// Torrent queue settings. The password is intentionally redacted from `Debug` output.
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(default)]
@@ -451,6 +457,18 @@ pub trait TorrentBackend: Send + Sync + 'static {
 
     fn set_active(&self, _hash: String, _active: bool) -> TorrentFuture<'_, ()> {
         Box::pin(async { anyhow::bail!("qBittorrent task control is not configured") })
+    }
+
+    fn set_location(&self, _hash: String, _location: PathBuf) -> TorrentFuture<'_, ()> {
+        Box::pin(async { anyhow::bail!("qBittorrent task relocation is not configured") })
+    }
+
+    fn update_move_status(
+        &self,
+        _message: TorrentMoveMessage,
+        _text: String,
+    ) -> TorrentFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
     }
 
     fn submit(&self, raw_torrent: Vec<u8>, file_name: String) -> TorrentFuture<'_, SubmitResult>;

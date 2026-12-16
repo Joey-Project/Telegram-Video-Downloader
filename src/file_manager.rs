@@ -621,6 +621,52 @@ where
     Ok(key)
 }
 
+pub(crate) struct PlannedPath {
+    semantics: TargetNameSemantics,
+    key: Vec<String>,
+}
+
+impl PlannedPath {
+    pub(crate) fn new(target: &Path) -> Result<Self> {
+        let parent = target
+            .parent()
+            .context("Planned path has no parent directory")?;
+        let directory = File::open(parent)?;
+        let semantics = target_name_semantics(&directory).or_else(|error| {
+            if cfg!(target_os = "macos") {
+                // Other writable macOS volumes can also alias case or Unicode spellings.
+                // Reserve all such aliases when the volume's exact policy is unavailable.
+                Ok(TargetNameSemantics {
+                    normalization_insensitive: true,
+                    case_insensitive: true,
+                    hfs_ignorable: true,
+                })
+            } else {
+                Err(error)
+            }
+        })?;
+        let key = Self::path_key(target, semantics)?;
+        Ok(Self { semantics, key })
+    }
+
+    pub(crate) fn overlaps(&self, other: &Path) -> Result<bool> {
+        let key = Self::path_key(other, self.semantics)?;
+        Ok(self.key.starts_with(&key) || key.starts_with(&self.key))
+    }
+
+    fn path_key(path: &Path, semantics: TargetNameSemantics) -> Result<Vec<String>> {
+        path.components()
+            .map(|component| {
+                let name = component
+                    .as_os_str()
+                    .to_str()
+                    .context("Path has a non-UTF-8 component")?;
+                target_component_key_with(name, semantics, platform_case_fold)
+            })
+            .collect()
+    }
+}
+
 /// Resolve a safe NFO basename only against scanned paths under its bound parent.
 /// Unavailable semantics or invalid paths return an error; no or multiple matches return `Ok(None)`.
 pub(crate) fn resolve_nfo_attachment_relative_path(

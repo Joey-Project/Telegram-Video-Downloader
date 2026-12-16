@@ -15,17 +15,18 @@ use rustix::fs::FlockOperation;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::runtime::Handle;
-use tokio::sync::{Mutex, Notify, watch};
+use tokio::sync::{Mutex, Notify, OwnedRwLockWriteGuard, RwLock, watch};
 use tokio::task::JoinHandle;
 
 use crate::file_provider::{QueueFileProvider, platform_queue_file_provider};
 use crate::torrent_metainfo::parse_metainfo;
+use crate::torrent_move::RelocationPlan;
 use crate::torrent_types::{
     CompletedTorrentFile, DEFAULT_MAX_FILES, DEFAULT_MAX_TORRENT_BYTES,
     MAX_TORRENT_COMPONENT_BYTES, MAX_TORRENT_PATH_BYTES, MetainfoFile, RemoteTorrentFile,
     SubmitDisposition, SubmitResult, TorrentAction, TorrentBackend, TorrentEnqueueResult,
     TorrentExisting, TorrentFileSnapshot, TorrentFolder, TorrentMagnet, TorrentMetainfo,
-    TorrentMiniAppSource, TorrentMusicJobRef, TorrentMusicStage, TorrentPhase,
+    TorrentMiniAppSource, TorrentMoveMessage, TorrentMusicJobRef, TorrentMusicStage, TorrentPhase,
     TorrentRemoteSnapshot, TorrentSettings, TorrentSnapshot, TorrentUpload, WIDGET_PAGE_SIZE,
     supports_music_import,
 };
@@ -41,6 +42,7 @@ const MAX_ERROR_BYTES: usize = 256;
 const MAX_REOPEN_REQUEST_KEYS: usize = 64;
 const MAX_MINIAPP_CONFIRM_KEYS: usize = 128;
 const MAX_ACTIVE_WORKERS: usize = 16;
+const MAX_PENDING_MOVES: usize = 16;
 const MAX_MUSIC_BATCH_FILES: usize = 16;
 const MAX_MUSIC_STATUS_JOB_IDS: usize = 1_000;
 const MUSIC_STATUS_POLL_SECONDS: u64 = 30;
@@ -55,6 +57,7 @@ pub struct TorrentManager {
     backend: Arc<dyn TorrentBackend>,
     notify: Arc<Notify>,
     active_workers: Arc<Mutex<HashSet<String>>>,
+    payload_access: Arc<RwLock<()>>,
 }
 
 impl std::fmt::Debug for TorrentManager {
@@ -79,7 +82,135 @@ impl TorrentManager {
             backend,
             notify: Arc::new(Notify::new()),
             active_workers: Arc::new(Mutex::new(HashSet::new())),
+            payload_access: Arc::new(RwLock::new(())),
         }))
+    }
+
+    pub(crate) fn check_relocation_imports(&self, hash: &str) -> Result<()> {
+        let state = self
+            .store
+            .state
+            .lock()
+            .map_err(|_| anyhow!("torrent state lock was poisoned"))?;
+        ensure!(
+            !state.tasks.values().any(|task| {
+                task_matches_existing_hash(task, hash)
+                    && (!task.retry_job_ids.is_empty()
+                        || task.imports.values().any(|request| {
+                            request.enqueue_intent
+                                || (request.music_job.is_some()
+                                    && request.music_stage != Some(TorrentMusicStage::Complete))
+                        }))
+            }),
+            "This torrent has an active or retryable Music import bound to its current path."
+        );
+        Ok(())
+    }
+
+    pub(crate) fn check_pending_move(&self, plan: &RelocationPlan) -> Result<()> {
+        let state = self
+            .store
+            .state
+            .lock()
+            .map_err(|_| anyhow!("torrent state lock was poisoned"))?;
+        state.check_pending_move(plan)
+    }
+
+    pub(crate) fn begin_relocation(
+        &self,
+        plan: &RelocationPlan,
+    ) -> Result<OwnedRwLockWriteGuard<()>> {
+        let access = Arc::clone(&self.payload_access)
+            .try_write_owned()
+            .context("Another move or Music source operation is in progress. Try again shortly.")?;
+        self.check_pending_move(plan)?;
+        self.check_relocation_imports(plan.hash())?;
+        Ok(access)
+    }
+
+    pub(crate) fn record_pending_move(
+        &self,
+        plan: RelocationPlan,
+        message: TorrentMoveMessage,
+    ) -> Result<()> {
+        plan.validate_pending()?;
+        ensure!(
+            message.owner > 0 && message.message_id > 0,
+            "Invalid torrent move status message."
+        );
+        self.store.transact(|state| {
+            state.check_pending_move(&plan)?;
+            state
+                .pending_moves
+                .insert(plan.hash().to_owned(), PendingMove { plan, message });
+            Ok(())
+        })
+    }
+
+    pub(crate) fn pending_move_plans(&self) -> Result<Vec<(RelocationPlan, TorrentMoveMessage)>> {
+        let state = self
+            .store
+            .state
+            .lock()
+            .map_err(|_| anyhow!("torrent state lock was poisoned"))?;
+        Ok(state
+            .pending_moves
+            .values()
+            .map(|pending| (pending.plan.clone(), pending.message))
+            .collect())
+    }
+
+    pub(crate) fn finish_pending_move(
+        &self,
+        hash: &str,
+        message: TorrentMoveMessage,
+    ) -> Result<bool> {
+        let finished = self.store.transact(|state| {
+            if state
+                .pending_moves
+                .get(hash)
+                .is_some_and(|pending| pending.message == message)
+            {
+                state.pending_moves.remove(hash);
+                for task in state
+                    .tasks
+                    .values_mut()
+                    .filter(|task| task_matches_existing_hash(task, hash))
+                {
+                    task.manual_refresh = true;
+                    task.next_refresh_at = None;
+                    task.next_action_at = unix_seconds();
+                    touch(task);
+                }
+                return Ok(true);
+            }
+            Ok(false)
+        })?;
+        self.notify.notify_one();
+        Ok(finished)
+    }
+
+    fn task_move_pending(&self, task: &StoredTorrent) -> bool {
+        let state = self
+            .store
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        state.task_move_pending(task)
+    }
+
+    fn ensure_move_settled(&self, hash: &str) -> Result<()> {
+        ensure!(
+            !self
+                .store
+                .state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .pending_moves
+                .contains_key(hash),
+            "A move for this torrent still awaits verification."
+        );
+        Ok(())
     }
 
     /// Starts the background worker. Telegram handlers should call only durable state methods.
@@ -138,6 +269,8 @@ impl TorrentManager {
         validate_request_key(&request_key)?;
         source.hash.make_ascii_lowercase();
         let requested_hash = source.hash.clone();
+        let _access = self.payload_access.read().await;
+        self.ensure_move_settled(&requested_hash)?;
         let prepared_id = self.prepare_existing_revalidation(&source)?;
         let remote = match self.backend.refresh(source.hash.clone()).await {
             Ok(remote) => remote,
@@ -809,6 +942,8 @@ impl TorrentManager {
             .map(str::to_owned)
             .or_else(|| stored.remote.as_ref().map(|remote| remote.hash.clone()))
         {
+            let _access = self.payload_access.read().await;
+            self.ensure_move_settled(&hash)?;
             let remote = self.backend.refresh(hash.clone()).await?;
             ensure!(
                 remote.hash.eq_ignore_ascii_case(&hash),
@@ -950,6 +1085,8 @@ impl TorrentManager {
             "qBittorrent hash is invalid"
         );
         let hash = hash.to_ascii_lowercase();
+        let _access = self.payload_access.read().await;
+        self.ensure_move_settled(&hash)?;
         let source = TorrentMiniAppSource {
             chat_id,
             user_id,
@@ -1267,13 +1404,12 @@ impl TorrentManager {
     async fn dispatch_ready(self: &Arc<Self>) {
         // File Provider coordination can block while materializing state files. Keep this
         // single discovery read off Tokio's executor threads as well as task processing.
-        let store = Arc::clone(&self.store);
-        let due =
-            match tokio::task::spawn_blocking(move || store.ready_task_ids(unix_seconds())).await {
-                Ok(Ok(task_ids)) => task_ids,
-                Err(_) => return,
-                Ok(Err(_)) => return,
-            };
+        let manager = Arc::clone(self);
+        let due = match tokio::task::spawn_blocking(move || manager.ready_task_ids()).await {
+            Ok(Ok(task_ids)) => task_ids,
+            Err(_) => return,
+            Ok(Err(_)) => return,
+        };
         for task_id in due {
             let mut active = self.active_workers.lock().await;
             if active.len() >= MAX_ACTIVE_WORKERS {
@@ -1298,6 +1434,17 @@ impl TorrentManager {
                 manager.notify.notify_one();
             });
         }
+    }
+
+    fn ready_task_ids(&self) -> Result<Vec<String>> {
+        let state = self.store.snapshot()?;
+        let now = unix_seconds();
+        Ok(state
+            .tasks
+            .values()
+            .filter(|task| task_has_action_due(task, now) && !state.task_move_pending(task))
+            .map(|task| task.task_id.clone())
+            .collect())
     }
 
     async fn process_existing_if_unclaimed(&self, task: StoredTorrent) {
@@ -1698,6 +1845,10 @@ impl TorrentManager {
     }
 
     async fn process_existing(&self, task: StoredTorrent) {
+        let _access = self.payload_access.read().await;
+        if self.task_move_pending(&task) {
+            return;
+        }
         let Some(requested_hash) = task_existing_hash(&task).map(str::to_owned) else {
             return;
         };
@@ -2143,6 +2294,10 @@ impl TorrentManager {
     }
 
     async fn refresh_remote(&self, task: StoredTorrent) {
+        let _access = self.payload_access.read().await;
+        if self.task_move_pending(&task) {
+            return;
+        }
         let Some(current_remote) = task.remote.as_ref() else {
             return;
         };
@@ -2373,6 +2528,10 @@ impl TorrentManager {
     }
 
     async fn enqueue_ready_imports(&self, task: StoredTorrent) {
+        let _access = self.payload_access.read().await;
+        if self.task_move_pending(&task) {
+            return;
+        }
         let Some(remote) = task.remote.as_ref() else {
             return;
         };
@@ -2443,7 +2602,8 @@ impl TorrentManager {
                 .tasks
                 .get_mut(&task_id)
                 .ok_or_else(|| anyhow!("torrent task disappeared"))?;
-            if current.inventory_revision != expected_inventory_revision
+            if current.manual_refresh
+                || current.inventory_revision != expected_inventory_revision
                 || current.selection_revision != expected_selection_revision
             {
                 return Ok(false);
@@ -2625,6 +2785,10 @@ impl TorrentManager {
     }
 
     async fn retry_music_jobs(&self, task: StoredTorrent) {
+        let _access = self.payload_access.read().await;
+        if self.task_move_pending(&task) {
+            return;
+        }
         let retry_ids = task.retry_job_ids.clone();
         let result = self
             .backend
@@ -2763,16 +2927,6 @@ impl TorrentStore {
         Ok(self.snapshot()?.tasks.get(task_id).cloned())
     }
 
-    fn ready_task_ids(&self, now: u64) -> Result<Vec<String>> {
-        let state = self.snapshot()?;
-        Ok(state
-            .tasks
-            .values()
-            .filter(|task| task_has_action_due(task, now))
-            .map(|task| task.task_id.clone())
-            .collect())
-    }
-
     fn transact<T>(&self, update: impl FnOnce(&mut StoredState) -> Result<T>) -> Result<T> {
         let mut guard = self
             .state
@@ -2880,6 +3034,37 @@ struct StoredState {
     version: u32,
     tasks: BTreeMap<String, StoredTorrent>,
     origins: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pending_moves: BTreeMap<String, PendingMove>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct PendingMove {
+    plan: RelocationPlan,
+    message: TorrentMoveMessage,
+}
+
+impl StoredState {
+    fn check_pending_move(&self, plan: &RelocationPlan) -> Result<()> {
+        ensure!(
+            self.pending_moves.len() < MAX_PENDING_MOVES,
+            "Too many torrent moves await verification."
+        );
+        ensure!(
+            !self
+                .pending_moves
+                .values()
+                .any(|previous| previous.plan.conflicts_with(plan)),
+            "A previous move for this torrent or path still awaits verification."
+        );
+        Ok(())
+    }
+
+    fn task_move_pending(&self, task: &StoredTorrent) -> bool {
+        self.pending_moves
+            .keys()
+            .any(|hash| task_matches_existing_hash(task, hash))
+    }
 }
 
 impl Default for StoredState {
@@ -2888,6 +3073,7 @@ impl Default for StoredState {
             version: STATE_VERSION,
             tasks: BTreeMap::new(),
             origins: BTreeMap::new(),
+            pending_moves: BTreeMap::new(),
         }
     }
 }
@@ -3715,6 +3901,15 @@ fn validate_state(
         state_within_hard_caps(state, metainfo_dir).is_ok(),
         "torrent state exceeds hard limits"
     );
+    for (hash, pending) in &state.pending_moves {
+        ensure!(
+            hash == pending.plan.hash()
+                && pending.message.owner > 0
+                && pending.message.message_id > 0,
+            "pending torrent move has an invalid receipt"
+        );
+        pending.plan.validate_pending()?;
+    }
     for (task_id, task) in &state.tasks {
         ensure!(
             valid_task_id(task_id) && task.task_id == *task_id,
@@ -3781,6 +3976,10 @@ fn state_within_hard_caps(state: &StoredState, metainfo_dir: &Path) -> Result<()
     ensure!(
         state.tasks.len() <= MAX_TASKS,
         "torrent state contains too many tasks"
+    );
+    ensure!(
+        state.pending_moves.len() <= MAX_PENDING_MOVES,
+        "torrent state contains too many pending moves"
     );
     let total_files = state.tasks.values().try_fold(0_usize, |total, task| {
         let files = task

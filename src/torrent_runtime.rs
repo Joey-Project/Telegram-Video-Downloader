@@ -1,25 +1,27 @@
 //! Application adapters for the durable torrent worker and its private Telegram card.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use tokio::sync::{Notify, OnceCell, OwnedSemaphorePermit, Semaphore, oneshot, watch};
 
+use crate::file_manager::PlannedPath;
 use crate::music_runtime::MusicService;
 use crate::music_types::{LocalMusicBatch, LocalMusicFile, MusicCancellation};
 use crate::qbittorrent::QbittorrentClient;
 use crate::telegram::TelegramClient;
 use crate::torrent_manager::{TorrentManager, TorrentMiniAppConfirm};
+use crate::torrent_move::{RelocationObservation, RelocationOutcome, RelocationPlan};
 use crate::torrent_types::{
-    CompletedTorrentFile, SubmitResult, TorrentAction, TorrentBackend, TorrentEnqueueResult,
-    TorrentExisting, TorrentFuture, TorrentIdentity, TorrentMagnet, TorrentMusicJobRef,
-    TorrentMusicJobStatus, TorrentMusicStage, TorrentPhase, TorrentRemoteSnapshot, TorrentSettings,
-    TorrentSnapshot, TorrentUpload,
+    CompletedTorrentFile, MAX_API_TORRENTS, SubmitResult, TorrentAction, TorrentBackend,
+    TorrentEnqueueResult, TorrentExisting, TorrentFuture, TorrentIdentity, TorrentMagnet,
+    TorrentMoveMessage, TorrentMusicJobRef, TorrentMusicJobStatus, TorrentMusicStage, TorrentPhase,
+    TorrentRemoteSnapshot, TorrentSettings, TorrentSnapshot, TorrentUpload,
 };
 use crate::torrent_widget::{
     TorrentWidgetPresentation, TorrentWidgetView, WidgetEntry, WidgetMusicStage,
@@ -34,6 +36,7 @@ pub struct TorrentService {
     settings: TorrentSettings,
     backend: Arc<dyn TorrentBackend>,
     state_operations: Arc<Semaphore>,
+    pub(crate) torrent_move_prompts: crate::torrent_move_bot::TorrentMovePrompts,
     pub(crate) subtitle_uploads: crate::torrent_subtitles::SubtitleUploads,
     shutdown: watch::Receiver<bool>,
 }
@@ -91,6 +94,7 @@ impl TorrentService {
             settings,
             backend,
             state_operations: Arc::new(Semaphore::new(4)),
+            torrent_move_prompts: crate::torrent_move_bot::TorrentMovePrompts::default(),
             subtitle_uploads: crate::torrent_subtitles::SubtitleUploads::default(),
             shutdown,
         })
@@ -126,8 +130,39 @@ impl TorrentService {
                 };
                 match opened {
                     Ok(Ok(manager)) => {
+                        let recovering = manager.pending_move_plans();
                         if service.manager.set(Arc::clone(&manager)).is_ok() {
                             manager.start(service.shutdown.clone());
+                            match recovering {
+                                Ok(plans) => {
+                                    for (plan, message) in plans {
+                                        let recovery = Arc::clone(&service);
+                                        tokio::spawn(async move {
+                                            if let Some(snapshot) =
+                                                recovery.reconcile_move(plan.clone(), message).await
+                                            {
+                                                let text =
+                                                    crate::torrent_move_bot::verified_success(
+                                                        &plan, &snapshot,
+                                                    );
+                                                if recovery
+                                                    .backend
+                                                    .update_move_status(message, text)
+                                                    .await
+                                                    .is_err()
+                                                {
+                                                    tracing::warn!(
+                                                        "Could not update recovered torrent move status"
+                                                    );
+                                                }
+                                            }
+                                        });
+                                    }
+                                }
+                                Err(_) => {
+                                    tracing::warn!("Could not restore pending torrent move checks")
+                                }
+                            }
                         }
                         service.ready.notify_waiters();
                         return;
@@ -252,6 +287,164 @@ impl TorrentService {
     /// when the transport outcome is uncertain.
     pub async fn set_active(&self, hash: String, active: bool) -> Result<()> {
         self.backend.set_active(hash, active).await
+    }
+
+    pub(crate) async fn preview_move(
+        &self,
+        hash: String,
+        destination: PathBuf,
+    ) -> Result<RelocationPlan> {
+        let manager = self.manager().await?;
+        let snapshot = self.backend.refresh(hash.clone()).await?;
+        ensure!(
+            snapshot.hash.eq_ignore_ascii_case(&hash),
+            "The torrent changed. Select it again."
+        );
+        let plan = tokio::task::spawn_blocking(move || {
+            manager.check_relocation_imports(&hash)?;
+            let plan = RelocationPlan::preview(&snapshot, &destination)?;
+            manager.check_pending_move(&plan)?;
+            Ok::<_, anyhow::Error>(plan)
+        })
+        .await
+        .context("Torrent move inspection stopped.")??;
+        self.check_relocation_catalog(&plan).await?;
+        Ok(plan)
+    }
+
+    pub(crate) async fn execute_move(
+        &self,
+        plan: RelocationPlan,
+        message: TorrentMoveMessage,
+    ) -> Result<RelocationOutcome> {
+        let manager = self.manager().await?;
+        let hash = plan.hash().to_owned();
+        let manager_for_check = Arc::clone(&manager);
+        let check_plan = plan.clone();
+        let _access =
+            tokio::task::spawn_blocking(move || manager_for_check.begin_relocation(&check_plan))
+                .await
+                .context("Torrent move preparation stopped.")??;
+        self.check_relocation_catalog(&plan).await?;
+        let current = plan.prepare_submission(self.backend.as_ref()).await?;
+        let intent = plan.clone();
+        let manager_for_intent = Arc::clone(&manager);
+        tokio::task::spawn_blocking(move || {
+            manager_for_intent.record_pending_move(intent, message)
+        })
+        .await
+        .context("Could not save the torrent move request.")??;
+        match plan.execute(self.backend.as_ref(), current).await {
+            Ok(RelocationOutcome::Applied(snapshot)) => {
+                let refresh = tokio::task::spawn_blocking(move || {
+                    manager.finish_pending_move(&hash, message)
+                })
+                .await;
+                if matches!(refresh, Ok(Ok(true))) {
+                    Ok(RelocationOutcome::Applied(snapshot))
+                } else {
+                    tracing::warn!(
+                        "Could not mark local torrent cards for refresh after relocation"
+                    );
+                    Ok(RelocationOutcome::Pending(snapshot))
+                }
+            }
+            Err(error) => {
+                let cleared = tokio::task::spawn_blocking(move || {
+                    manager.finish_pending_move(&hash, message)
+                })
+                .await;
+                if !matches!(cleared, Ok(Ok(_))) {
+                    return Ok(RelocationOutcome::OutcomeUnknown(
+                        "The saved move request could not be cleared.".into(),
+                    ));
+                }
+                Err(error)
+            }
+            outcome => outcome,
+        }
+    }
+
+    pub(crate) async fn reconcile_move(
+        &self,
+        plan: RelocationPlan,
+        message: TorrentMoveMessage,
+    ) -> Option<TorrentRemoteSnapshot> {
+        let manager = self.manager().await.ok()?;
+        let mut shutdown = self.shutdown.clone();
+        while !*shutdown.borrow() {
+            let observation = tokio::select! {
+                observation = plan.observe(self.backend.as_ref()) => observation,
+                _ = shutdown.changed() => return None,
+            };
+            if !matches!(observation, RelocationObservation::Unresolved) {
+                let manager = Arc::clone(&manager);
+                let hash = plan.hash().to_owned();
+                let refresh = tokio::task::spawn_blocking(move || {
+                    manager.finish_pending_move(&hash, message)
+                })
+                .await;
+                if matches!(refresh, Ok(Ok(_))) {
+                    return match observation {
+                        RelocationObservation::Applied(snapshot)
+                            if matches!(refresh, Ok(Ok(true))) =>
+                        {
+                            Some(*snapshot)
+                        }
+                        _ => None,
+                    };
+                }
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(10)) => {},
+                _ = shutdown.changed() => return None,
+            }
+        }
+        None
+    }
+
+    async fn check_relocation_catalog(&self, plan: &RelocationPlan) -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            const PAGE: u32 = 100;
+            let mut offset = 0;
+            loop {
+                let limit = PAGE.min(MAX_API_TORRENTS as u32 - offset);
+                ensure!(
+                    limit != 0,
+                    "The torrent catalog is too large to check for shared files."
+                );
+                let page = self.backend.list_torrents(offset, limit).await?;
+                let count = page.len() as u32;
+                let source = plan.source().to_path_buf();
+                let target = plan.target_content().to_path_buf();
+                let selected = plan.hash().to_owned();
+                let ambiguous = tokio::task::spawn_blocking(move || {
+                    catalog_overlaps(&source, &target, &selected, page)
+                })
+                .await
+                .context("Torrent path inspection stopped.")??;
+                for hash in ambiguous {
+                    let snapshot = self.backend.refresh(hash.clone()).await?;
+                    ensure!(
+                        snapshot.hash.eq_ignore_ascii_case(&hash),
+                        "A nearby torrent changed while checking paths."
+                    );
+                    let source = plan.source().to_path_buf();
+                    let target = plan.target_content().to_path_buf();
+                    tokio::task::spawn_blocking(move || {
+                        verify_nearby_files(&source, &target, snapshot)
+                    })
+                    .await
+                    .context("Torrent file inspection stopped.")??;
+                }
+                if count < limit {
+                    return Ok(());
+                }
+                offset += count;
+            }
+        })
+        .await
+        .context("Could not finish checking for other torrents using these paths.")?
     }
 
     /// Dispatch one strictly validated private Mini App action.
@@ -428,6 +621,118 @@ fn torrent_state_is_paused(state: &str) -> Option<bool> {
     }
 }
 
+fn catalog_overlaps(
+    source: &Path,
+    target: &Path,
+    selected: &str,
+    page: Vec<TorrentRemoteSnapshot>,
+) -> Result<Vec<String>> {
+    let target = PlannedPath::new(target)?;
+    let mut inventories = Vec::new();
+    for task in page {
+        if task.hash.eq_ignore_ascii_case(selected) {
+            continue;
+        }
+        let save = resolve_payload_prefix(&task.save_path)?;
+        let content = task
+            .content_path
+            .as_deref()
+            .map(resolve_payload_prefix)
+            .transpose()?;
+        if let Some(content) = content.filter(|content| content != &save) {
+            check_shared_payload(source, &target, &content)?;
+            // Resolving a regular file above detects aliases to that file. For a directory,
+            // its children can still reference the moving payload through symlinks.
+            if content.is_file() {
+                continue;
+            }
+        }
+        inventories.push(task.hash);
+    }
+    Ok(inventories)
+}
+
+fn verify_nearby_files(source: &Path, target: &Path, task: TorrentRemoteSnapshot) -> Result<()> {
+    let target = PlannedPath::new(target)?;
+    for file in task.files {
+        ensure!(
+            !file.relative_path.as_os_str().is_empty()
+                && file
+                    .relative_path
+                    .components()
+                    .all(|part| matches!(part, Component::Normal(_))),
+            "Another torrent returned an invalid file path."
+        );
+        let path = resolve_payload_prefix(&task.save_path.join(file.relative_path))?;
+        check_shared_payload(source, &target, &path)?;
+    }
+    Ok(())
+}
+
+fn check_shared_payload(source: &Path, target: &PlannedPath, other: &Path) -> Result<()> {
+    ensure!(
+        !paths_overlap(source, other) && !target.overlaps(other)?,
+        "Another torrent uses the source or destination at {}.",
+        other.display()
+    );
+    Ok(())
+}
+
+fn paths_overlap(left: &Path, right: &Path) -> bool {
+    left.starts_with(right) || right.starts_with(left)
+}
+
+fn resolve_payload_prefix(path: &Path) -> Result<PathBuf> {
+    resolve_payload_prefix_with_hops(path, 16)
+}
+
+fn resolve_payload_prefix_with_hops(path: &Path, hops: u8) -> Result<PathBuf> {
+    ensure!(hops > 0, "A torrent path has too many symbolic links.");
+    let mut ancestor = path;
+    loop {
+        match std::fs::canonicalize(ancestor) {
+            Ok(resolved) => return Ok(append_path_suffix(resolved, path.strip_prefix(ancestor)?)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                match std::fs::symlink_metadata(ancestor) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        let parent = ancestor
+                            .parent()
+                            .context("A torrent symbolic link has no parent.")?;
+                        let target = parent.join(std::fs::read_link(ancestor)?);
+                        let resolved = resolve_payload_prefix_with_hops(&target, hops - 1)?;
+                        return Ok(append_path_suffix(resolved, path.strip_prefix(ancestor)?));
+                    }
+                    Ok(_) => bail!(
+                        "A torrent path could not be resolved at {}.",
+                        ancestor.display()
+                    ),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error).context("Could not inspect a torrent path."),
+                }
+                ancestor = ancestor
+                    .parent()
+                    .context("A torrent uses an unresolved path.")?;
+            }
+            Err(_) => bail!(
+                "Could not inspect another torrent path at {}.",
+                path.display()
+            ),
+        }
+    }
+}
+
+fn append_path_suffix(mut root: PathBuf, suffix: &Path) -> PathBuf {
+    for component in suffix.components() {
+        match component {
+            Component::ParentDir => {
+                root.pop();
+            }
+            _ => root.push(component.as_os_str()),
+        }
+    }
+    root
+}
+
 struct RuntimeTorrentBackend {
     qbit: QbittorrentClient,
     telegram: TelegramClient,
@@ -510,6 +815,22 @@ impl TorrentBackend for RuntimeTorrentBackend {
 
     fn set_active(&self, hash: String, active: bool) -> TorrentFuture<'_, ()> {
         Box::pin(async move { self.qbit.set_active(&hash, active).await })
+    }
+
+    fn set_location(&self, hash: String, location: PathBuf) -> TorrentFuture<'_, ()> {
+        Box::pin(async move { self.qbit.set_location(&hash, &location).await })
+    }
+
+    fn update_move_status(
+        &self,
+        message: TorrentMoveMessage,
+        text: String,
+    ) -> TorrentFuture<'_, ()> {
+        Box::pin(async move {
+            self.telegram
+                .edit_message_text_without_inline_keyboard(message.owner, message.message_id, text)
+                .await
+        })
     }
 
     fn send_card(&self, snapshot: TorrentSnapshot) -> TorrentFuture<'_, i64> {
@@ -841,7 +1162,7 @@ pub(crate) fn phase_label(phase: &TorrentPhase) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::torrent_types::{TorrentFileSnapshot, TorrentFolder};
+    use crate::torrent_types::{RemoteTorrentFile, TorrentFileSnapshot, TorrentFolder};
     use std::path::PathBuf;
 
     fn snapshot() -> TorrentSnapshot {
@@ -887,6 +1208,64 @@ mod tests {
             needs_reconfirm: false,
             music_stage: None,
         }
+    }
+
+    #[test]
+    fn relocation_rejects_shared_payload_and_checks_flat_torrents_by_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let save = base.join("Downloads");
+        let source = save.join("Album");
+        let target = base.join("Other/Album");
+        std::fs::create_dir(target.parent().unwrap()).unwrap();
+        let mut other = TorrentRemoteSnapshot {
+            hash: "b".repeat(40),
+            info_hash_v1: None,
+            info_hash_v2: None,
+            name: "Other torrent".into(),
+            state: "stalledUP".into(),
+            progress: 1.0,
+            save_path: save.clone(),
+            content_path: Some(source.clone()),
+            total_size: 5,
+            amount_left: 0,
+            files: Vec::new(),
+        };
+        assert!(catalog_overlaps(&source, &target, "selected", vec![other.clone()]).is_err());
+
+        other.content_path = Some(save);
+        let ambiguous =
+            catalog_overlaps(&source, &target, "selected", vec![other.clone()]).unwrap();
+        assert_eq!(ambiguous, [other.hash.clone()]);
+        other.files.push(RemoteTorrentFile {
+            index: 0,
+            relative_path: "Unrelated/file.mkv".into(),
+            size: 5,
+            progress: 1.0,
+            priority: 1,
+        });
+        verify_nearby_files(&source, &target, other.clone()).unwrap();
+        other.files[0].relative_path = "Album/shared.mkv".into();
+        assert!(verify_nearby_files(&source, &target, other.clone()).is_err());
+
+        let other_folder = base.join("Disjoint/Payload");
+        std::fs::create_dir_all(&other_folder).unwrap();
+        std::fs::create_dir_all(&source).unwrap();
+        let file = source.join("shared.mkv");
+        std::fs::write(&file, b"test").unwrap();
+        std::os::unix::fs::symlink(&file, other_folder.join("ref.mkv")).unwrap();
+        other.content_path = Some(other_folder);
+        other.save_path = base.join("Disjoint");
+        other.files[0].relative_path = "Payload/ref.mkv".into();
+        assert_eq!(
+            catalog_overlaps(&source, &target, "selected", vec![other.clone()]).unwrap(),
+            [other.hash.clone()]
+        );
+        assert!(verify_nearby_files(&source, &target, other.clone()).is_err());
+        let alias = base.join("Disjoint/Payload/ref.mkv");
+        std::fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink(target.join("shared.mkv"), alias).unwrap();
+        assert!(verify_nearby_files(&source, &target, other).is_err());
     }
 
     #[test]

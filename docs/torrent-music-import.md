@@ -39,6 +39,33 @@ do not submit another torrent after an uncertain result. If a pause or resume
 result cannot be confirmed, send `/torrents` to read the current state before
 acting again.
 
+## Find and move a torrent from Telegram
+
+In the authorized private chat, send `/torrents filter KEYWORDS` to search
+qBittorrent tasks by name or hash. For example, `/torrents filter sheep detective`
+matches words regardless of case, with spaces, periods, underscores, and
+hyphens treated as separators. The filtered Telegram list also works when the
+ordinary `/torrents` command opens the Mini App.
+
+Select a task, tap **Move**, and reply with an existing local folder such as
+`~/Movies/Downloads` or `/Volumes/Media/Torrents`. The bot checks the selected
+task's payload and the requested folder for access, shared torrent paths, and
+existing files or directories. Review the source and expected final path, then
+tap **Move files** or **Cancel**. The bot repeats the checks before sending a
+single relocation request to qBittorrent. It keeps qBittorrent's active or
+paused state. If qBittorrent takes longer to move the files, the bot continues
+checking the result and updates the confirmation when the move is verified.
+Further moves involving the same torrent or destination wait for verification.
+The bot saves the request before sending it and resumes read-only checks after
+a restart.
+
+Move previews expire after five minutes. The destination may be on any local
+volume the bot and qBittorrent can access. Downloads must be complete and use
+a layout the bot can verify on disk. A Music import that still depends on the
+current payload path blocks the move. The checks reject detected conflicts.
+Changes made directly on the Mac or in qBittorrent can still introduce a race
+with the relocation.
+
 New magnet tasks use `<qBittorrent default save path>/Telegram Downloads/<task ID>`
 until their metadata can be validated. The bot removes magnet `so` download-selection
 parameters so every file downloads. Metadata is exported from qBittorrent and checked

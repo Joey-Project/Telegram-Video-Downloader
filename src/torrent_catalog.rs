@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 
 use crate::telegram::{CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup};
 use crate::torrent_runtime::TorrentService;
-use crate::torrent_types::{TorrentExisting, TorrentRemoteSnapshot};
+use crate::torrent_types::{MAX_API_TORRENTS, TorrentExisting, TorrentRemoteSnapshot};
 use crate::{BotContext, answer_callback_or_log, send_or_log};
 
 const PAGE_SIZE: usize = 8;
@@ -41,6 +41,10 @@ struct CatalogSession {
     has_previous: bool,
     has_next: bool,
     rows: Vec<CatalogRow>,
+    filtered: bool,
+    query: String,
+    selected: Option<usize>,
+    truncated: bool,
     expires_at: Instant,
     inflight: bool,
 }
@@ -142,6 +146,9 @@ async fn load_page(service: &TorrentService, page: u32) -> Result<(Vec<CatalogRo
 }
 
 fn render(session: &CatalogSession) -> (String, InlineKeyboardMarkup) {
+    if session.filtered {
+        return render_filtered(session);
+    }
     let mut text = format!("qBittorrent tasks · page {}\n", session.page + 1);
     if session.rows.is_empty() {
         text.push_str("No tasks on this page.");
@@ -214,6 +221,144 @@ fn render(session: &CatalogSession) -> (String, InlineKeyboardMarkup) {
             inline_keyboard: keyboard,
         },
     )
+}
+
+fn render_filtered(session: &CatalogSession) -> (String, InlineKeyboardMarkup) {
+    let mut text = format!("Torrent matches for “{}”", session.query);
+    let mut keyboard = Vec::new();
+    if let Some(index) = session.selected {
+        if let Some(row) = session.rows.get(index) {
+            let percent = (row.progress * 100.0).round() as u32;
+            text.push_str(&format!(
+                "\n\n{}\n{} · {percent}% · {} bytes\nHash: {}",
+                row.name,
+                row.state,
+                row.total_size,
+                short_hash(&row.hash)
+            ));
+            keyboard.push(vec![button(
+                "Choose music".into(),
+                &session.nonce,
+                session.revision,
+                index,
+                'o',
+            )]);
+            let control = if matches!(
+                row.state.as_str(),
+                "pausedDL" | "pausedUP" | "stoppedDL" | "stoppedUP"
+            ) {
+                'r'
+            } else {
+                'p'
+            };
+            keyboard.push(vec![button(
+                if control == 'r' { "Resume" } else { "Pause" }.into(),
+                &session.nonce,
+                session.revision,
+                index,
+                control,
+            )]);
+            keyboard.push(vec![button(
+                "Move".into(),
+                &session.nonce,
+                session.revision,
+                index,
+                'm',
+            )]);
+        }
+        keyboard.push(vec![button(
+            "‹ Back to results".into(),
+            &session.nonce,
+            session.revision,
+            index,
+            'x',
+        )]);
+    } else {
+        if session.rows.is_empty() {
+            text.push_str("\nNo matching tasks.");
+        } else if session.rows.len() > PAGE_SIZE {
+            text.push_str(&format!(
+                "\nPage {} of {}",
+                session.page + 1,
+                session.rows.len().div_ceil(PAGE_SIZE)
+            ));
+        }
+        let start = session.page as usize * PAGE_SIZE;
+        for (index, row) in session.rows.iter().enumerate().skip(start).take(PAGE_SIZE) {
+            let label = format!(
+                "Select · {} · {}",
+                row.name.chars().take(32).collect::<String>(),
+                short_hash(&row.hash)
+            );
+            keyboard.push(vec![button(
+                label,
+                &session.nonce,
+                session.revision,
+                index,
+                's',
+            )]);
+        }
+        let mut navigation = Vec::new();
+        if session.page > 0 {
+            navigation.push(button(
+                "‹ Previous".into(),
+                &session.nonce,
+                session.revision,
+                0,
+                'b',
+            ));
+        }
+        if start + PAGE_SIZE < session.rows.len() {
+            navigation.push(button(
+                "Next ›".into(),
+                &session.nonce,
+                session.revision,
+                0,
+                'n',
+            ));
+        }
+        if !navigation.is_empty() {
+            keyboard.push(navigation);
+        }
+        if session.truncated {
+            text.push_str("\nSearch stopped at the catalog limit; more matches may exist.");
+        }
+    }
+    (
+        text,
+        InlineKeyboardMarkup {
+            inline_keyboard: keyboard,
+        },
+    )
+}
+
+fn short_hash(hash: &str) -> String {
+    hash.chars().take(8).collect()
+}
+
+fn normalize_search(value: &str) -> String {
+    value
+        .chars()
+        .flat_map(|ch| {
+            if matches!(ch, ' ' | '.' | '_' | '-') {
+                ' '.to_lowercase()
+            } else {
+                ch.to_lowercase()
+            }
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn matches_search(name: &str, hash: &str, words: &[&str]) -> bool {
+    let name = normalize_search(name);
+    let hash = hash.to_ascii_lowercase();
+    !words.is_empty()
+        && words
+            .iter()
+            .all(|word| name.contains(word) || hash.contains(word))
 }
 
 fn button(
@@ -297,7 +442,9 @@ fn parse_callback(value: &str) -> Option<CatalogCallback> {
         return None;
     }
     let action = action.as_bytes()[0] as char;
-    if parts.next().is_some() || !matches!(action, 'o' | 'p' | 'r' | 'n' | 'b' | 'f') {
+    if parts.next().is_some()
+        || !matches!(action, 'o' | 'p' | 'r' | 'n' | 'b' | 'f' | 's' | 'x' | 'm')
+    {
         return None;
     }
     Some(CatalogCallback {
@@ -331,6 +478,10 @@ pub(crate) async fn open_catalog(context: &BotContext, update_id: i64, user_id: 
                 has_previous: false,
                 has_next,
                 rows,
+                filtered: false,
+                query: String::new(),
+                selected: None,
+                truncated: false,
                 expires_at: Instant::now() + SESSION_TTL,
                 inflight: false,
             };
@@ -370,6 +521,123 @@ pub(crate) async fn open_catalog(context: &BotContext, update_id: i64, user_id: 
                     .into(),
             )
             .await;
+        }
+    }
+}
+
+pub(crate) async fn open_filtered_catalog(
+    context: &BotContext,
+    update_id: i64,
+    user_id: i64,
+    chat_id: i64,
+    query: &str,
+) {
+    let Some(service) = &context.torrent else {
+        send_or_log(
+            &context.telegram,
+            chat_id,
+            "Torrent downloads are disabled on this bot.".into(),
+        )
+        .await;
+        return;
+    };
+    let query = query
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .collect::<String>();
+    let normalized = normalize_search(&query);
+    let words: Vec<_> = normalized.split_whitespace().collect();
+    if query.chars().count() > 120 || words.is_empty() {
+        send_or_log(
+            &context.telegram,
+            chat_id,
+            "Usage: /torrents filter KEYWORDS (up to 120 characters).".into(),
+        )
+        .await;
+        return;
+    }
+    let mut rows = Vec::new();
+    let mut offset = 0usize;
+    let mut truncated = false;
+    let result = tokio::time::timeout(Duration::from_secs(30), async {
+        // Stay below qBittorrent's 101-item API page clamp so offsets never skip records.
+        const CHUNK: usize = 100;
+        while offset < MAX_API_TORRENTS {
+            let count = CHUNK.min(MAX_API_TORRENTS - offset);
+            let snapshots = service.list_torrents(offset as u32, count as u32).await?;
+            let got = snapshots.len();
+            for snapshot in snapshots {
+                if matches_search(&snapshot.name, &snapshot.hash, &words) {
+                    let row = row_from_snapshot(snapshot)?;
+                    rows.push(row);
+                }
+            }
+            offset += got;
+            if got < count {
+                return Ok(());
+            }
+        }
+        truncated = true;
+        Ok(())
+    })
+    .await;
+    let result = match result {
+        Ok(result) => result,
+        Err(_) => Err(anyhow::anyhow!("qBittorrent catalog scan timed out")),
+    };
+    if let Err(error) = result {
+        tracing::warn!(error = %error, update_id, "qBittorrent filtered catalog unavailable");
+        send_or_log(
+            &context.telegram,
+            chat_id,
+            "The qBittorrent catalog is temporarily unavailable. Try /torrents again shortly."
+                .into(),
+        )
+        .await;
+        return;
+    }
+    let nonce = next_nonce(chat_id, user_id);
+    let mut session = CatalogSession {
+        nonce: nonce.clone(),
+        chat_id,
+        user_id,
+        message_id: 0,
+        revision: 1,
+        page: 0,
+        has_previous: false,
+        has_next: false,
+        rows,
+        filtered: true,
+        query,
+        selected: None,
+        truncated,
+        expires_at: Instant::now() + SESSION_TTL,
+        inflight: false,
+    };
+    let (text, keyboard) = render(&session);
+    match context
+        .telegram
+        .send_message_with_inline_keyboard(chat_id, text, keyboard)
+        .await
+    {
+        Ok(message_id) => {
+            session.message_id = message_id;
+            let mut cache = sessions()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            cache.retain(|_, entry| entry.expires_at > Instant::now());
+            if cache.len() >= MAX_SESSIONS
+                && let Some(oldest) = cache
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.expires_at)
+                    .map(|(key, _)| key.clone())
+            {
+                cache.remove(&oldest);
+            }
+            cache.insert(nonce, session);
+        }
+        Err(error) => {
+            tracing::warn!(error = %error, update_id, "could not send filtered qBittorrent catalog")
         }
     }
 }
@@ -443,7 +711,24 @@ async fn callback_inner(context: &BotContext, query: &CallbackQuery, data: &str)
         ) {
             bail!("catalog callback is stale");
         }
-        if matches!(request.action, 'o' | 'p' | 'r') && request.index >= session.rows.len() {
+        if session.filtered {
+            match request.action {
+                's' if session.selected.is_none()
+                    && request.index >= session.page as usize * PAGE_SIZE
+                    && request.index < (session.page as usize + 1) * PAGE_SIZE
+                    && request.index < session.rows.len() => {}
+                'o' | 'p' | 'r' | 'm' | 'x' if session.selected == Some(request.index) => {}
+                'n' if session.selected.is_none()
+                    && (session.page as usize + 1) * PAGE_SIZE < session.rows.len() => {}
+                'b' if session.selected.is_none() && session.page > 0 => {}
+                _ => bail!("catalog action is not available in this view"),
+            }
+        } else if !matches!(request.action, 'o' | 'p' | 'r' | 'n' | 'b' | 'f') {
+            bail!("catalog action is not available in this view");
+        }
+        if matches!(request.action, 'o' | 'p' | 'r' | 's' | 'm' | 'x')
+            && request.index >= session.rows.len()
+        {
             bail!("catalog row is invalid");
         }
         session.inflight = true;
@@ -454,6 +739,7 @@ async fn callback_inner(context: &BotContext, query: &CallbackQuery, data: &str)
         )
     };
     let mut reservation = InflightReservation::new(request.nonce.clone());
+    let mut refreshed_row = None;
     let operation = async {
         match action {
             'o' => {
@@ -485,14 +771,72 @@ async fn callback_inner(context: &BotContext, query: &CallbackQuery, data: &str)
                 service.set_active(row.hash.clone(), action == 'r').await?;
                 let observed = service.remote_snapshot(row.hash.clone()).await?;
                 ensure_same_row(row, &observed)?;
+                refreshed_row = Some(row_from_snapshot(observed)?);
                 Ok(())
             }
+            'm' => {
+                let row = row.as_ref().context("catalog row is missing")?;
+                verify_row(service, row).await?;
+                crate::torrent_move_bot::prompt(context, user.id, &row.hash).await?;
+                Ok(())
+            }
+            's' | 'x' => Ok(()),
             'n' | 'b' | 'f' => Ok(()),
             _ => bail!("unsupported catalog operation"),
         }
     }
     .await;
     operation?;
+    let filtered = {
+        let cache = sessions()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache
+            .get(&request.nonce)
+            .is_some_and(|session| session.filtered)
+    };
+    if filtered {
+        let (text, keyboard) = {
+            let mut cache = sessions()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let session = cache
+                .get_mut(&request.nonce)
+                .context("catalog session expired")?;
+            if session.message_id != message.message_id || session.revision != request.revision {
+                bail!("catalog changed during operation");
+            }
+            if action == 's' {
+                session.selected = Some(request.index);
+            }
+            if action == 'x' {
+                session.selected = None;
+            }
+            if action == 'n' {
+                session.page = session.page.saturating_add(1);
+            }
+            if action == 'b' {
+                session.page = session.page.saturating_sub(1);
+            }
+            if let Some(updated) = refreshed_row.take() {
+                session.rows[request.index] = updated;
+            }
+            session.revision = session.revision.saturating_add(1);
+            session.expires_at = Instant::now() + SESSION_TTL;
+            render(session)
+        };
+        context
+            .telegram
+            .edit_message_text_with_inline_keyboard(
+                message.chat.id,
+                message.message_id,
+                text,
+                keyboard,
+            )
+            .await?;
+        reservation.complete();
+        return Ok(());
+    }
     let next_page = match action {
         'n' => page.saturating_add(1),
         'b' => page.saturating_sub(1),
@@ -634,6 +978,74 @@ mod tests {
     }
 
     #[test]
+    fn filtered_matching_is_case_insensitive_and_normalizes_separators() {
+        let matches_query = |query: &str| {
+            let normalized = normalize_search(query);
+            let words: Vec<_> = normalized.split_whitespace().collect();
+            matches_search("My.Audio_Collection-2024", "0123456789ABCDEF", &words)
+        };
+        assert!(matches_query("my audio.collection 2024"));
+        assert!(matches_query("0123456789abcdef"));
+        assert!(!matches_query("my missing"));
+        assert!(!matches_query("   "));
+    }
+
+    #[test]
+    fn filtered_render_has_one_select_per_result_and_duplicate_hash_disambiguation() {
+        let row = |hash: &str| CatalogRow {
+            hash: hash.into(),
+            row_hash: [0; 32],
+            name: "Duplicate".into(),
+            state: "pausedDL".into(),
+            progress: 0.5,
+            total_size: 7,
+        };
+        let mut session = CatalogSession {
+            nonce: "0123456789abcdef01234567".into(),
+            chat_id: 1,
+            user_id: 1,
+            message_id: 1,
+            revision: 1,
+            page: 0,
+            has_previous: false,
+            has_next: false,
+            rows: vec![row("11111111aaaa"), row("22222222bbbb")],
+            filtered: true,
+            query: "duplicate".into(),
+            selected: None,
+            truncated: false,
+            expires_at: Instant::now() + SESSION_TTL,
+            inflight: false,
+        };
+        let (_, keyboard) = render(&session);
+        assert_eq!(keyboard.inline_keyboard.len(), 2);
+        assert!(keyboard.inline_keyboard[0][0].text.contains("11111111"));
+        assert_eq!(
+            parse_callback(&keyboard.inline_keyboard[0][0].callback_data)
+                .unwrap()
+                .action,
+            's'
+        );
+        session.selected = Some(0);
+        let (text, keyboard) = render(&session);
+        assert!(text.contains("Duplicate"));
+        assert!(
+            keyboard
+                .inline_keyboard
+                .iter()
+                .flatten()
+                .any(|button| button.text == "Move")
+        );
+        assert!(
+            keyboard
+                .inline_keyboard
+                .iter()
+                .flatten()
+                .any(|button| button.text.contains("Back to results"))
+        );
+    }
+
+    #[test]
     fn session_binding_rejects_wrong_owner_message_revision_and_expiry() {
         let now = Instant::now();
         let session = CatalogSession {
@@ -646,6 +1058,10 @@ mod tests {
             has_previous: false,
             has_next: false,
             rows: Vec::new(),
+            filtered: false,
+            query: String::new(),
+            selected: None,
+            truncated: false,
             expires_at: now + SESSION_TTL,
             inflight: false,
         };
@@ -684,6 +1100,10 @@ mod tests {
             has_previous: false,
             has_next: true,
             rows: vec![row],
+            filtered: false,
+            query: String::new(),
+            selected: None,
+            truncated: false,
             expires_at: Instant::now() + SESSION_TTL,
             inflight: false,
         };
@@ -723,6 +1143,10 @@ mod tests {
             has_previous: false,
             has_next: false,
             rows: Vec::new(),
+            filtered: false,
+            query: String::new(),
+            selected: None,
+            truncated: false,
             expires_at: Instant::now() + SESSION_TTL,
             inflight: true,
         };
