@@ -12,30 +12,30 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from scripts.pdf_helper import (
-    archive_print_css,
+    ZHIHU_DOCUMENT_INFO_SCRIPT,
+    ZHIHU_PREPARE_PRINT_SCRIPT,
+    ZHIHU_PRINT_CSS,
     acquire_zhihu_profile_lock,
+    archive_print_css,
     capture_zhihu_page_pdf,
     ensure_base_tag,
     extract_title_from_html,
     inject_head_style,
     is_bilibili_opus_url,
     is_placeholder_image_source,
-    is_zhihu_article_url,
     is_wechat_article_url,
+    is_zhihu_article_url,
     matching_zhihu_answer_body_length,
     parse_args,
     prepare_snapshot_html,
     print_page_pdf,
-    reserve_unique_pdf_path,
     render_pdf,
+    render_snapshot_pdf,
+    reserve_unique_pdf_path,
     rewrite_lazy_image_sources,
-    safe_zhihu_profile,
     safe_stem,
+    safe_zhihu_profile,
     should_render_snapshot,
-    strip_scripts,
-    ZHIHU_DOCUMENT_INFO_SCRIPT,
-    ZHIHU_PREPARE_PRINT_SCRIPT,
-    ZHIHU_PRINT_CSS,
 )
 
 
@@ -435,7 +435,7 @@ class PdfHelperTests(unittest.TestCase):
     def test_prepare_snapshot_html_injects_bilibili_archive_css(self) -> None:
         html = (
             "<html><head><title>x</title></head><body>"
-            "<script>window.close()</script>"
+            "<script>const snapshotProbe = 1;</script>"
             '<img src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" '
             'data-src="//i0.hdslb.com/article.jpg">'
             "</body></html>"
@@ -446,14 +446,14 @@ class PdfHelperTests(unittest.TestCase):
         self.assertIn('<base href="https://www.bilibili.com/">', prepared)
         self.assertIn("#bili-header-container", prepared)
         self.assertIn('src="//i0.hdslb.com/article.jpg"', prepared)
-        self.assertNotIn("window.close()", prepared)
+        self.assertIn("<script>const snapshotProbe = 1;</script>", prepared)
 
-    def test_wechat_snapshot_reveals_article_body_when_printing_without_scripts(self) -> None:
+    def test_wechat_snapshot_reveals_article_body_with_print_css(self) -> None:
         prepared = prepare_snapshot_html(
-            '<html><head></head><body>'
+            "<html><head></head><body>"
             '<div id="js_content" style="visibility: hidden; opacity: 0">Article</div>'
-            '<script>document.getElementById("js_content").style.opacity = 1</script>'
-            '</body></html>',
+            "<script>const snapshotProbe = 1;</script>"
+            "</body></html>",
             "https://mp.weixin.qq.com/s?__biz=abc",
         )
 
@@ -463,18 +463,80 @@ class PdfHelperTests(unittest.TestCase):
         self.assertIn("#js_content {", prepared)
         self.assertIn("visibility: visible !important", prepared)
         self.assertIn("opacity: 1 !important", prepared)
-        self.assertNotIn("<script", prepared)
+        self.assertIn("<script>const snapshotProbe = 1;</script>", prepared)
         self.assertNotIn("#bili-header-container", prepared)
+
+    def test_snapshot_disables_javascript_before_html_and_closes_context(self) -> None:
+        events: list[tuple[str, object]] = []
+        source_html = (
+            "<html><head></head><body>"
+            "<script>const snapshotProbe = 1;</script><p>Article</p>"
+            "</body></html>"
+        )
+        expected_pdf = Path("snapshot.pdf")
+        url = "https://mp.weixin.qq.com/s?__biz=abc"
+
+        class FakePlaywrightError(Exception):
+            pass
+
+        playwright_package = ModuleType("playwright")
+        playwright_package.__path__ = []  # type: ignore[attr-defined]
+        async_api = ModuleType("playwright.async_api")
+        async_api.Error = FakePlaywrightError  # type: ignore[attr-defined]
+
+        class SnapshotPage:
+            async def set_content(self, html: str, **_: object) -> None:
+                events.append(("set_content", html))
+
+        class SnapshotContext:
+            async def new_page(self) -> SnapshotPage:
+                events.append(("new_page", None))
+                return SnapshotPage()
+
+            async def close(self) -> None:
+                events.append(("close", None))
+
+        context = SnapshotContext()
+
+        class SnapshotBrowser:
+            async def new_context(self, **options: object) -> SnapshotContext:
+                events.append(("new_context", options))
+                return context
+
+        async def fake_print_page_pdf(*_: object, **__: object) -> Path:
+            events.append(("print", None))
+            return expected_pdf
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.dict(
+                sys.modules,
+                {"playwright": playwright_package, "playwright.async_api": async_api},
+            ),
+            patch("scripts.pdf_helper.fetch_page_html", return_value=source_html),
+            patch("scripts.pdf_helper.prepare_snapshot_dom", new=AsyncMock()),
+            patch("scripts.pdf_helper.wait_for_images", new=AsyncMock()),
+            patch("scripts.pdf_helper.scroll_until_stable", new=AsyncMock()),
+            patch("scripts.pdf_helper.print_page_pdf", new=fake_print_page_pdf),
+        ):
+            result = asyncio.run(render_snapshot_pdf(SnapshotBrowser(), url, Path(tmp)))
+
+        self.assertEqual(result, expected_pdf)
+        self.assertEqual(
+            [name for name, _ in events],
+            ["new_context", "new_page", "set_content", "print", "close"],
+        )
+        options = events[0][1]
+        self.assertIsInstance(options, dict)
+        self.assertIs(options["java_script_enabled"], False)
+        loaded_html = events[2][1]
+        self.assertIsInstance(loaded_html, str)
+        self.assertIn("<script>const snapshotProbe = 1;</script>", loaded_html)
 
     def test_extract_title_from_wechat_html(self) -> None:
         html = '<h1 id="activity-name"> Example&nbsp;Title </h1><title>Fallback</title>'
         self.assertEqual(
             extract_title_from_html(html, "https://mp.weixin.qq.com/s?x=1"), "Example Title"
-        )
-
-    def test_strip_scripts_removes_inline_script(self) -> None:
-        self.assertEqual(
-            strip_scripts("<main>A</main><script>window.close()</script>"), "<main>A</main>"
         )
 
     def test_detects_placeholder_image_source(self) -> None:
