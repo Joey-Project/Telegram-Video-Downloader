@@ -951,22 +951,23 @@ mod tests {
 
     #[test]
     fn callback_protocol_is_compact_and_strict() {
-        let data = "q1:0123456789abcdef01234567:1:z:o";
-        let parsed = parse_callback(data).expect("valid catalog callback");
+        let nonce = next_nonce(1, 1);
+        let data = format!("q1:{nonce}:1:z:o");
+        let parsed = parse_callback(&data).expect("valid catalog callback");
         assert_eq!(
             parsed,
             CatalogCallback {
-                nonce: "0123456789abcdef01234567".into(),
+                nonce: nonce.clone(),
                 revision: 1,
                 index: 35,
                 action: 'o'
             }
         );
         assert!(data.len() <= 64);
-        assert!(parse_callback("q1:0123456789abcdef0123456A:1:0:o").is_none());
-        assert!(parse_callback("q1:0123456789abcdef01234567:1:0:o:extra").is_none());
-        assert!(parse_callback("q1:0123456789abcdef01234567:1:0:oBAD").is_none());
-        assert!(parse_callback(&format!("q1:{}:1:0:o", "0".repeat(50))).is_none());
+        assert!(parse_callback(&format!("q1:A{}:1:0:o", &nonce[1..])).is_none());
+        assert!(parse_callback(&format!("q1:{nonce}:1:0:o:extra")).is_none());
+        assert!(parse_callback(&format!("q1:{nonce}:1:0:oBAD")).is_none());
+        assert!(parse_callback(&format!("q1:{nonce}{nonce}:1:0:o")).is_none());
     }
 
     #[test]
@@ -1001,7 +1002,7 @@ mod tests {
             total_size: 7,
         };
         let mut session = CatalogSession {
-            nonce: "0123456789abcdef01234567".into(),
+            nonce: next_nonce(1, 1),
             chat_id: 1,
             user_id: 1,
             message_id: 1,
@@ -1049,7 +1050,7 @@ mod tests {
     fn session_binding_rejects_wrong_owner_message_revision_and_expiry() {
         let now = Instant::now();
         let session = CatalogSession {
-            nonce: "0123456789abcdef01234567".into(),
+            nonce: next_nonce(10, 10),
             chat_id: 10,
             user_id: 10,
             message_id: 20,
@@ -1091,7 +1092,7 @@ mod tests {
             total_size: 4096,
         };
         let session = CatalogSession {
-            nonce: "0123456789abcdef01234567".into(),
+            nonce: next_nonce(10, 10),
             chat_id: 10,
             user_id: 10,
             message_id: 20,
@@ -1132,9 +1133,9 @@ mod tests {
 
     #[test]
     fn dropping_catalog_reservation_releases_or_invalidates_revision() {
-        let nonce = "fedcba987654321001234567";
+        let nonce = next_nonce(30, 30);
         let session = CatalogSession {
-            nonce: nonce.into(),
+            nonce: nonce.clone(),
             chat_id: 30,
             user_id: 30,
             message_id: 40,
@@ -1153,31 +1154,31 @@ mod tests {
         sessions()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(nonce.into(), session);
-        drop(InflightReservation::new(nonce.into()));
+            .insert(nonce.clone(), session);
+        drop(InflightReservation::new(nonce.clone()));
         {
             let cache = sessions()
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let session = cache.get(nonce).expect("reservation session");
+            let session = cache.get(&nonce).expect("reservation session");
             assert!(!session.inflight);
             assert_eq!(session.revision, 7);
         }
         sessions()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get_mut(nonce)
+            .get_mut(&nonce)
             .unwrap()
             .inflight = true;
-        let mut uncertain = InflightReservation::new(nonce.into());
+        let mut uncertain = InflightReservation::new(nonce.clone());
         uncertain.invalidate_on_drop();
         drop(uncertain);
         let mut cache = sessions()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let session = cache.get(nonce).expect("reservation session");
+        let session = cache.get(&nonce).expect("reservation session");
         assert!(!session.inflight);
         assert_eq!(session.revision, 8);
-        cache.remove(nonce);
+        cache.remove(&nonce);
     }
 }
