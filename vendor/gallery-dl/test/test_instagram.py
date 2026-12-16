@@ -71,8 +71,13 @@ class TestInstagramCaptions(unittest.TestCase):
         self.assertEqual(files[101]["item_caption"], "child 🐈")
         self.assertEqual(files[102]["item_caption"], "second child")
         self.assertNotIn("item_caption", files[103])
-        self.assertNotIn("item_caption", files[104])
         self.assertNotIn("item_caption", files[105])
+        duplicate_files = [
+            file for file in parsed["_files"] if file["media_id"] == 104
+        ]
+        self.assertEqual(len(duplicate_files), 2)
+        self.assertTrue(all("item_caption" not in file
+                            for file in duplicate_files))
 
     def test_graphql_sidecar_captions_use_child_fields(self):
         post = {

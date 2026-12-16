@@ -124,11 +124,14 @@ class TestMacChromiumV11(unittest.TestCase):
     password = b"synthetic-test-key"
 
     def _encrypted_cookie(self, value):
-        key = cookies.pbkdf2_sha1(
-            self.password, salt=b"pepper", iterations=1003, key_length=16)
         plaintext = b"x" * 32 + value.encode("utf-8")
         padding = 16 - len(plaintext) % 16
         plaintext += bytes((padding,)) * padding
+        return self._encrypt_plaintext(plaintext)
+
+    def _encrypt_plaintext(self, plaintext):
+        key = cookies.pbkdf2_sha1(
+            self.password, salt=b"pepper", iterations=1003, key_length=16)
         encrypted = aes.aes_cbc_encrypt(
             list(plaintext), list(key), list(b" " * 16))
         return b"v11" + bytes(encrypted)
@@ -154,7 +157,7 @@ class TestMacChromiumV11(unittest.TestCase):
                 return_value=self.password):
             decryptor = cookies.MacChromiumCookieDecryptor("Chrome")
         with mock.patch.object(
-                cookies, "_decrypt_aes_cbc",
+                aes, "aes_cbc_decrypt_bytes",
                 side_effect=ValueError("invalid AES block length")):
             self.assertIsNone(decryptor.decrypt(b"v11" + b"x" * 16))
 
@@ -167,6 +170,33 @@ class TestMacChromiumV11(unittest.TestCase):
         for encrypted_value in (b"v11", b"v11short"):
             with self.subTest(encrypted_value=encrypted_value):
                 self.assertIsNone(decryptor.decrypt(encrypted_value))
+
+    def test_aligned_truncation_and_invalid_padding_are_skipped(self):
+        with mock.patch.object(
+                cookies, "_get_mac_keyring_password",
+                return_value=self.password):
+            decryptor = cookies.MacChromiumCookieDecryptor(
+                "Chrome", meta_version=24)
+
+        encrypted = self._encrypted_cookie("synthetic-session")
+        truncated = encrypted[:-aes.BLOCK_SIZE_BYTES]
+        self.assertEqual(len(truncated[3:]) % aes.BLOCK_SIZE_BYTES, 0)
+        self.assertIsNone(decryptor.decrypt(truncated))
+
+        invalid_padding = self._encrypt_plaintext(
+            b"x" * 32 + b"invalid-padding!")
+        self.assertEqual(
+            len(invalid_padding[3:]) % aes.BLOCK_SIZE_BYTES, 0)
+        self.assertIsNone(decryptor.decrypt(invalid_padding))
+
+    def test_valid_empty_cookie_value_is_preserved(self):
+        with mock.patch.object(
+                cookies, "_get_mac_keyring_password",
+                return_value=self.password):
+            decryptor = cookies.MacChromiumCookieDecryptor(
+                "Chrome", meta_version=24)
+
+        self.assertEqual(decryptor.decrypt(self._encrypted_cookie("")), "")
 
 
 class TestCookieUtils(unittest.TestCase):

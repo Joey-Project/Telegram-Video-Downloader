@@ -613,11 +613,31 @@ class MacChromiumCookieDecryptor(ChromiumCookieDecryptor):
                            iterations=1003, key_length=16)
 
     def _decrypt_value(self, ciphertext, key):
-        if not ciphertext or len(ciphertext) % aes.BLOCK_SIZE_BYTES:
+        block_size = aes.BLOCK_SIZE_BYTES
+        if len(ciphertext) < self._offset + block_size or \
+                len(ciphertext) % block_size:
             return None
         try:
-            return _decrypt_aes_cbc(ciphertext, key, self._offset)
+            plaintext = aes.aes_cbc_decrypt_bytes(
+                ciphertext, key, b" " * block_size)
         except (IndexError, ValueError, struct.error):
+            return None
+
+        if not plaintext:
+            return None
+        padding = plaintext[-1]
+        if not 1 <= padding <= block_size or \
+                plaintext[-padding:] != bytes((padding,)) * padding:
+            return None
+
+        plaintext = plaintext[:-padding]
+        if self._offset:
+            if len(plaintext) < self._offset:
+                return None
+            plaintext = plaintext[self._offset:]
+        try:
+            return plaintext.decode()
+        except UnicodeDecodeError:
             return None
 
     @property
