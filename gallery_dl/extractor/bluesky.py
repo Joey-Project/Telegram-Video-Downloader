@@ -154,8 +154,11 @@ class BlueskyExtractor(Extractor):
         if "items" in media:
             for item in media["items"]:
                 try:
+                    key = "image" if "image" in item else "video"
+                    if key == "video" and not self.videos:
+                        continue
                     files.append(self._extract_media(
-                        item, "image" if "image" in item else "video"))
+                        item, key))
                 except Exception:
                     pass
         if "video" in media and self.videos:

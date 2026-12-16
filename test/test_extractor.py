@@ -8,6 +8,7 @@
 # published by the Free Software Foundation.
 
 import os
+import re
 import sys
 import unittest
 from unittest.mock import patch
@@ -18,7 +19,9 @@ import string
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from gallery_dl import extractor, util, dt, config, cache  # noqa E402
 from gallery_dl.extractor import mastodon  # noqa E402
-from gallery_dl.extractor.common import Extractor, Message  # noqa E402
+from gallery_dl.extractor.common import (  # noqa E402
+    Extractor, GalleryExtractor, Message,
+)
 from gallery_dl.extractor.directlink import DirectlinkExtractor  # noqa E402
 
 _list_classes = extractor._list_classes
@@ -50,6 +53,59 @@ class FakeExtractor(Extractor):
     def items(self):
         yield Message.Noop
         yield Message.Url, "text:foobar", {}
+
+
+class _AsyncGalleryExtractor(GalleryExtractor):
+
+    category = "asyncfixture"
+    subcategory = "gallery"
+
+    def __init__(self):
+        match = re.match(r"asyncfixture:(.*)", "asyncfixture:")
+        GalleryExtractor.__init__(self, match)
+
+    def login(self):
+        pass
+
+    def metadata(self, page):
+        return {"title": "fixture"}
+
+    def images(self, page):
+        return [
+            ("https://example.org/one.jpg", None),
+            ("https://example.org/two.jpg", None),
+            ("https://example.org/three.jpg", None),
+        ]
+
+
+class TestAsyncGalleryMessages(unittest.TestCase):
+
+    def test_metadata_is_snapshotted_for_each_queued_message(self):
+        extr = _AsyncGalleryExtractor()
+        extr._async_queue = 10
+        extr._async_items = extr.items
+        extr.items = extr._async_items_main
+
+        messages = list(extr.items())
+
+        self.assertEqual(
+            [(message[0], message[1]) for message in messages],
+            [
+                (Message.Directory, ""),
+                (Message.Url, "https://example.org/one.jpg"),
+                (Message.Url, "https://example.org/two.jpg"),
+                (Message.Url, "https://example.org/three.jpg"),
+            ])
+        metadata = [message[2] for message in messages]
+        self.assertEqual(metadata[0], {"title": "fixture", "count": 3})
+        self.assertEqual([item["num"] for item in metadata[1:]], [1, 2, 3])
+        self.assertEqual(
+            [item["filename"] for item in metadata[1:]],
+            ["one", "two", "three"])
+        self.assertEqual(
+            [item["extension"] for item in metadata[1:]],
+            ["jpg", "jpg", "jpg"])
+        self.assertEqual(len({id(item) for item in metadata}), 4)
 
 
 class TestExtractorModule(unittest.TestCase):
