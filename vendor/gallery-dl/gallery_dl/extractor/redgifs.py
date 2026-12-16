@@ -32,7 +32,7 @@ class RedgifsExtractor(Extractor):
         formats = self.config("format")
         if formats is None:
             formats = ("hd", "sd", "gif")
-        elif isinstance(formats, str):
+        elif formats.__class__ is str:
             formats = (formats, "hd", "sd", "gif")
         self.formats = formats
 
@@ -214,10 +214,8 @@ class RedgifsAPI():
     def __init__(self, extractor):
         self.extractor = extractor
         self.headers = {
-            "Accept"        : "application/json, text/plain, */*",
-            "Referer"       : extractor.root + "/",
-            "Authorization" : None,
-            "Origin"        : extractor.root,
+            "Accept"       : "application/json, text/plain, */*",
+            "Authorization": None,
         }
 
     def gif(self, gif_id):

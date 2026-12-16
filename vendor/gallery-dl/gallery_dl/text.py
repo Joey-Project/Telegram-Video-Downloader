@@ -219,6 +219,16 @@ def rextr(txt, begin, end, pos=None, default=""):
         return default
 
 
+def iextr(txt, needle, begin, end, pos=None, default=""):
+    """Extract text between 'begin' and 'end' from the position of 'needle'"""
+    try:
+        pos = txt.index(needle, pos)
+        return txt[txt.rindex(begin, None, pos)+len(begin):
+                   txt.index(end, pos+len(needle))]
+    except Exception:
+        return default
+
+
 def extract_all(txt, rules, pos=None, values=None):
     """Calls extract for each rule and returns the result in a dict"""
     if values is None:
@@ -278,7 +288,7 @@ def _hex_to_char(match):
     return chr(int(match[1], 16))
 
 
-def parse_bytes(value, default=0, suffixes="bkmgtp"):
+def parse_bytes(value, default=0, suffixes="bkmgtp", base=1024):
     """Convert a bytes-amount ("500k", "2.5M", ...) to int"""
     if not value:
         return default
@@ -287,7 +297,7 @@ def parse_bytes(value, default=0, suffixes="bkmgtp"):
     last = value[-1].lower()
 
     if last in suffixes:
-        mul = 1024 ** suffixes.index(last)
+        mul = base ** suffixes.index(last)
         value = value[:-1]
     else:
         mul = 1
@@ -368,7 +378,8 @@ def parse_query_list(qs, as_list=()):
 
 def build_query(params):
     return "&".join([
-        f"{quote(name)}={quote(value)}"
+        (f"{quote(name)}="
+         f"{quote(str(value) if value.__class__ is int else value)}")
         for name, value in params.items()
     ])
 

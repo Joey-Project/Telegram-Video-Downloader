@@ -18,11 +18,11 @@ class TestUpdateVersion(unittest.TestCase):
     def test_local_build_suffix_compares_as_its_upstream_release(self):
         self.assertFalse(UpdateJob._check_update(None, {
             "_exact": False,
-            "tag_name": "v1.32.21",
+            "tag_name": "v1.32.22",
         }))
         self.assertTrue(UpdateJob._check_update(None, {
             "_exact": False,
-            "tag_name": "v1.32.22",
+            "tag_name": "v1.32.23",
         }))
 
 

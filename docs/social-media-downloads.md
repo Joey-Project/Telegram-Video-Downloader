@@ -18,10 +18,10 @@
 
 ## 安装固定版本的 gallery-dl
 
-`vendor/gallery-dl` 是 [JoeyTeng/gallery-dl](https://github.com/JoeyTeng/gallery-dl/tree/telegram-video-downloader) 的 subtree，基于上游 `v1.32.21`。它包含逐图配字、Story 配字和 macOS Chromium Cookie 兼容补丁，并保留了上游的许可证。运行时从当前 Bot checkout 的固定源码安装。
+`vendor/gallery-dl` 是 [JoeyTeng/gallery-dl](https://github.com/JoeyTeng/gallery-dl/tree/telegram-video-downloader) 的 subtree，基于上游 `v1.32.22`。Story 和 Highlight 使用新版提取路径。此版本保留逐图配字、Story 配字、macOS Chromium Cookie 兼容补丁和上游许可证。运行时从当前 Bot checkout 的固定源码安装。
 
 ```sh
-ig_runtime="$HOME/.local/lib/telegram-video-downloader/libexec/gallery-dl-1.32.21+tvd.1"
+ig_runtime="$HOME/.local/lib/telegram-video-downloader/libexec/gallery-dl-1.32.22+tvd.1"
 uv venv "$ig_runtime"
 uv pip install --reinstall-package gallery-dl --python "$ig_runtime/bin/python" ./vendor/gallery-dl
 "$ig_runtime/bin/gallery-dl" --version
@@ -31,8 +31,8 @@ uv pip install --reinstall-package gallery-dl --python "$ig_runtime/bin/python" 
 
 ```toml
 [tools]
-gallery_dl = "~/.local/lib/telegram-video-downloader/libexec/gallery-dl-1.32.21+tvd.1/bin/gallery-dl"
-instagram_session_python = "~/.local/lib/telegram-video-downloader/libexec/gallery-dl-1.32.21+tvd.1/bin/python"
+gallery_dl = "~/.local/lib/telegram-video-downloader/libexec/gallery-dl-1.32.22+tvd.1/bin/gallery-dl"
+instagram_session_python = "~/.local/lib/telegram-video-downloader/libexec/gallery-dl-1.32.22+tvd.1/bin/python"
 ```
 
 更新时先在 fork 的 `telegram-video-downloader` 分支整合上游变动，再将验证后的提交导入本仓库。将对应 fork 的提交 SHA 设为 `gallery_dl_commit` 后运行下列命令，保持 subtree 与 fork 的目录树一致。若使用 squash merge，合并提交需保留 `git-subtree-dir` 和 `git-subtree-split` trailers。
@@ -50,7 +50,7 @@ git subtree pull --prefix=vendor/gallery-dl git@github.com:JoeyTeng/gallery-dl.g
 备份或检查请使用装有 `gallery-dl` 的 Python 3.10 或更新版本。用 `[tools].instagram_session_python` 指定的解释器运行以下命令。`status` 和 `check-backup` 检查本机能否读取尚未过期的会话，服务端可用性可用下面的模拟提取验证。
 
 ```sh
-ig_python="$HOME/.local/lib/telegram-video-downloader/libexec/gallery-dl-1.32.21+tvd.1/bin/python"
+ig_python="$HOME/.local/lib/telegram-video-downloader/libexec/gallery-dl-1.32.22+tvd.1/bin/python"
 "$ig_python" scripts/instagram_session.py status primary
 "$ig_python" scripts/instagram_session.py backup primary
 "$ig_python" scripts/instagram_session.py check-backup primary

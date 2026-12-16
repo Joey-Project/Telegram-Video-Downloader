@@ -11,6 +11,7 @@
 import os
 import sys
 import json
+import math
 import time
 import random
 import getpass
@@ -49,8 +50,23 @@ def b36encode(num):
     return bencode(num, "0123456789abcdefghijklmnopqrstuvwxyz")
 
 
-def b36decode(data):
-    return int(data, 36) if data else 0
+def b36decode(data_base36):
+    return int(data_base36, 36) if data_base36 else 0
+
+
+def b64encode(s):
+    return binascii.b2a_base64(s).rstrip(b"\n=").decode()
+
+
+def b64rencode(s):
+    return binascii.b2a_base64(s, newline=False)
+
+
+def b64decode(data_base64):
+    return binascii.a2b_base64(data_base64).decode()
+
+
+b64rdecode = binascii.a2b_base64
 
 
 def decrypt_xor(encrypted, key, base64=True, fromhex=False):
@@ -101,10 +117,10 @@ def unique_sequence(iterable):
 
 def contains(values, elements, separator=" "):
     """Returns True if at least one of 'elements' is contained in 'values'"""
-    if isinstance(values, str) and (separator or separator is None):
+    if values.__class__ is str and (separator or separator is None):
         values = values.split(separator)
 
-    if not isinstance(elements, (tuple, list)):
+    if elements.__class__ is not list and elements.__class__ is not tuple:
         return elements in values
 
     for e in elements:
@@ -143,7 +159,7 @@ def md5(s):
     """Generate MD5 hexdigest of 's'"""
     if not s:
         s = b""
-    elif isinstance(s, str):
+    elif s.__class__ is str:
         s = s.encode()
     return hashlib.md5(s).hexdigest()
 
@@ -152,31 +168,49 @@ def sha1(s):
     """Generate SHA1 hexdigest of 's'"""
     if not s:
         s = b""
-    elif isinstance(s, str):
+    elif s.__class__ is str:
         s = s.encode()
     return hashlib.sha1(s).hexdigest()
 
 
 def generate_token(size=16):
     """Generate a random token with hexadecimal digits"""
-    return random.getrandbits(size * 8).to_bytes(size, "big").hex()
+    return os.urandom(size).hex()
 
 
-def format_value(value, suffixes="kMGTPEZY"):
+def generate_uuid():
+    """Generate a UUIDv4 in hex representation"""
+    v = bytearray(os.urandom(16))
+    v[6] = (v[6] & 0x0F) | 0x40
+    v[8] = (v[8] & 0x3F) | 0x80
+    v = v.hex()
+    return f'{v[0:8]}-{v[8:12]}-{v[12:16]}-{v[16:20]}-{v[20:32]}'
+
+
+def format_bytes_decimal(value):
     value = str(value)
     value_len = len(value)
     index = value_len - 4
     if index >= 0:
         offset = (value_len - 1) % 3 + 1
         return (f"{value[:offset]}.{value[offset:offset+2]}"
-                f"{suffixes[index // 3]}")
+                f"{SUFFIXES[index // 3]}")
     return value
+
+
+def format_bytes_binary(value):
+    try:
+        index = int(math.log2(value) / 10)
+        return (str(value) if index < 1 else
+                f"{value/1024**index:.2f}{SUFFIXES[index-1]}i")
+    except Exception:
+        return "0"
 
 
 def combine_dict(a, b):
     """Recursively combine the contents of 'b' into 'a'"""
     for key, value in b.items():
-        if key in a and isinstance(value, dict) and isinstance(a[key], dict):
+        if key in a and value.__class__ is dict and a[key].__class__ is dict:
             combine_dict(a[key], value)
         else:
             a[key] = value
@@ -186,7 +220,7 @@ def combine_dict(a, b):
 def transform_dict(a, func):
     """Recursively apply 'func' to all values in 'a'"""
     for key, value in a.items():
-        if isinstance(value, dict):
+        if value.__class__ is dict:
             transform_dict(value, func)
         else:
             a[key] = func(value)
@@ -236,9 +270,7 @@ def to_string(value):
 
 
 def json_default(obj):
-    if isinstance(obj, CustomNone):
-        return None
-    return str(obj)
+    return None if obj is NONE else str(obj)
 
 
 json_loads = json._default_decoder.decode
@@ -301,6 +333,18 @@ Request Headers
 ---------------
 {request_headers}
 """
+        if cookies := request.headers.get("Cookie"):
+            if hide_auth:
+                cookies = "\n".join(c[:c.find("=")]
+                                    for c in cookies.split("; "))
+            else:
+                cookies = "\n".join(c.replace("=", ": ", 1)
+                                    for c in cookies.split("; "))
+            output = f"""{output}
+Request Cookies
+---------------
+{cookies}
+"""
         if request.body:
             output = f"""{output}
 Request Body
@@ -311,6 +355,17 @@ Request Body
 Response Headers
 ----------------
 {response_headers}
+"""
+        if response.cookies:
+            if hide_auth:
+                cookies = "\n".join(c.name for c in response.cookies)
+            else:
+                cookies = "\n".join(f"{c.name}: {c.value} ({c.expires or 0})"
+                                    for c in response.cookies)
+            output = f"""{output}
+Response Cookies
+----------------
+{cookies}
 """
         fp.write(output.encode())
 
@@ -379,10 +434,6 @@ def expand_path(path):
     """Expand environment variables and tildes (~)"""
     if not path:
         return path
-    if not isinstance(path, str):
-        import logging
-        logging.getLogger("gallery-dl").error(
-            "Non-string paths are no longer supported.")
     return os.path.expandvars(os.path.expanduser(path))
 
 
@@ -402,7 +453,7 @@ def remove_directory(path):
 
 def set_mtime(path, mtime):
     try:
-        if isinstance(mtime, str):
+        if mtime.__class__ is str:
             mtime = mktime_tz(parsedate_tz(mtime))
         os.utime(path, (time.time(), mtime))
     except Exception:
@@ -533,7 +584,7 @@ CODES = {
 
 def HTTPBasicAuth(username, password, type=b"Basic"):
     authorization = type + b" " + binascii.b2a_base64(
-        f"{username}:{password}".encode("latin1"), newline=False)
+        f"{username}:{password}".encode("utf-8"), newline=False)
     del username, password
 
     def _apply(request):
@@ -685,6 +736,8 @@ class Flags():
     def __init__(self):
         self.FILE = self.POST = self.CHILD = self.DOWNLOAD = None
 
+    clear = __init__
+
     def process(self, flag):
         value = self.__dict__[flag]
         if value is False:  # flag was set to "skip"
@@ -692,6 +745,10 @@ class Flags():
                 self.DOWNLOAD = None
                 raise exception.StopDownload()
             return "skip"
+        if value == "pause":
+            while self.__dict__[flag] is not None:
+                time.sleep(1)
+            return "pause"
         self.__dict__[flag] = None
 
         if value == "abort":
@@ -712,8 +769,8 @@ class Flags():
 #  _ch_ver = (_ord_today - 735562) // 28
 
 _ord_today = dt.date.today().toordinal()
-_ff_ver = (_ord_today - 735_513) // 28  # 147 on 2026-01-13
-_ch_ver = (_ord_today - 735_599) // 28  # 143 on 2025-12-18
+_ff_ver = (_ord_today - 735_534) // 28  # 153 on 2026-07-21
+_ch_ver = (_ord_today - 735_597) // 28  # 150 on 2026-06-30
 
 re = text.re
 re_compile = text.re_compile
@@ -722,11 +779,13 @@ NONE = CustomNone()
 FLAGS = Flags()
 WINDOWS = (os.name == "nt")
 SENTINEL = object()
+SYMLINKS = False
+SUFFIXES = "KMGTPEZY"
 EXECUTABLE = getattr(sys, "frozen", False)
 SPECIAL_EXTRACTORS = {"oauth", "recursive", "generic"}
 
-EXTS_IMAGE = {"jpg", "jpeg", "png", "gif", "bmp", "svg", "psd", "ico",
-              "webp", "avif", "heic", "heif"}
+EXTS_IMAGE = {"jpg", "jpeg", "jpe", "jfif", "jif", "jfi", "png", "gif", "bmp",
+              "webp", "avif", "heic", "heif", "svg", "psd", "ico"}
 EXTS_VIDEO = {"mp4", "m4v", "mov", "webm", "mkv", "ogv", "flv", "avi", "wmv"}
 EXTS_ARCHIVE = {"zip", "rar", "7z", "tar", "gz", "bz2", "lzma", "xz"}
 
@@ -791,7 +850,7 @@ def compile_expression_raw(expr, name="<expr>", globals=None):
 def compile_expression_defaultdict(expr, name="<expr>", globals=None):
     global GLOBALS_DEFAULT
 
-    if isinstance(__builtins__, dict):
+    if __builtins__.__class__ is dict:
         # cpython
         GLOBALS_DEFAULT = collections.defaultdict(lambda n=NONE: n, GLOBALS)
     else:
@@ -830,7 +889,7 @@ compile_expression = compile_expression_tryexcept
 
 
 def compile_filter(expr, name="<filter>", globals=None):
-    if not isinstance(expr, str):
+    if expr.__class__ is not str:
         expr = f"({') and ('.join(expr)})"
     return compile_expression(expr, name, globals)
 
@@ -858,7 +917,7 @@ def build_selection_func(value, min=0.0, conv=float):
     if not value:
         return (lambda: min) if min else None
 
-    if isinstance(value, str):
+    if value.__class__ is str:
         lower, _, upper = value.partition("-")
     else:
         try:
@@ -887,7 +946,7 @@ build_duration_func = build_selection_func
 def build_duration_func_ex(value):
     if not value:
         return None
-    if not isinstance(value, str) or "=" not in value:
+    if value.__class__ is not str or "=" not in value:
         value = build_duration_func(value)
         return lambda _: value()
 
@@ -920,7 +979,7 @@ def build_extractor_filter(categories, negate=True, special=None):
     """Build a function that takes an Extractor class as argument
     and returns True if that class is allowed by 'categories'
     """
-    if isinstance(categories, str):
+    if categories.__class__ is str:
         categories = categories.split(",")
 
     catset = set()  # set of categories / basecategories
@@ -982,11 +1041,11 @@ def build_proxy_map(proxies, log=None):
     if not proxies:
         return None
 
-    if isinstance(proxies, str):
+    if proxies.__class__ is str:
         if "://" not in proxies:
             proxies = "http://" + proxies.lstrip("/")
         proxies = {"http": proxies, "https": proxies}
-    elif isinstance(proxies, dict):
+    elif proxies.__class__ is dict:
         for scheme, proxy in proxies.items():
             if "://" not in proxy:
                 proxies[scheme] = "http://" + proxy.lstrip("/")
@@ -1048,18 +1107,18 @@ def predicate_tags(blacklist, negate=False):
         if not (tags := kwdict.get("tags") or kwdict.get("tag_string")):
             return True
 
-        if isinstance(tags, str):
+        if tags.__class__ is str:
             taglist = tags.split(", ")
             if len(taglist) < len(tags) / 16:
                 taglist = tags.split(" ")
             tags = taglist
-        elif isinstance(tags[0], dict):
+        elif tags[0].__class__ is dict:
             # pixiv "tags": "original"
             tags = [
                 tag
                 for tagdict in tags
                 for tag in tagdict.values()
-                if isinstance(tag, str)
+                if tag.__class__ is str
             ]
 
         for tag in tags:
@@ -1075,7 +1134,7 @@ def predicate_tags(blacklist, negate=False):
 
 
 def predicate_tags_parse(blacklist):
-    if isinstance(blacklist, str):
+    if blacklist.__class__ is str:
         try:
             with open(expand_path(blacklist)) as fp:
                 blacklist = fp.readlines()
@@ -1171,7 +1230,7 @@ def predicate_range(ranges, skip=None, flag=None):
         # and evaluating min/max for a large range is slow
         upper = max(r.stop for r in ranges) - 1
         lower = min(r.start for r in ranges)
-        index = 0 if skip is None or lower <= 1 else skip(lower)
+        index = 0 if skip is None or lower <= 1 else skip(lower - 1)
         del lower
     else:
         index = upper = 0
@@ -1215,9 +1274,9 @@ def predicate_range_parse(rangespec):
     """
     ranges = []
 
-    if isinstance(rangespec, str):
+    if rangespec.__class__ is str:
         rangespec = rangespec.split(",")
-    elif isinstance(rangespec, int):
+    elif rangespec.__class__ is int:
         rangespec = (str(rangespec),)
 
     for group in rangespec:

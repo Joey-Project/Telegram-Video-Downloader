@@ -9,7 +9,7 @@
 """Extractors for https://www.newgrounds.com/"""
 
 from .common import Extractor, Message, Dispatch
-from .. import text, util, dt
+from .. import text, util
 import itertools
 
 BASE_PATTERN = r"(?:https?://)?(?:www\.)?newgrounds\.com"
@@ -41,28 +41,27 @@ class NewgroundsExtractor(Extractor):
         if not fmt or fmt == "original":
             self.format = ("mp4", "webm", "m4v", "mov", "mkv",
                            1080, 720, 360)
-        elif isinstance(fmt, (list, tuple)):
+        elif fmt.__class__ is list:
             self.format = fmt
         else:
             self._video_formats = self._video_formats_limit
-            self.format = (fmt if isinstance(fmt, int) else
+            self.format = (fmt if fmt.__class__ is int else
                            text.parse_int(fmt.rstrip("p")))
 
     def items(self):
         self.login()
-        metadata = self.metadata()
 
         for post_url in self.posts():
             try:
                 post = self.extract_post(post_url)
                 url = post.get("url")
+            except self.exc.ControlException:
+                raise
             except Exception as exc:
                 self.log.traceback(exc)
                 url = None
 
             if url:
-                if metadata:
-                    post.update(metadata)
                 yield Message.Directory, "", post
                 post["num"] = 0
                 yield Message.Url, url, text.nameext_from_url(url, post)
@@ -91,12 +90,23 @@ class NewgroundsExtractor(Extractor):
                 self.log.warning(
                     "Unable to get download URL for '%s'", post_url)
 
+    def request(self, url, **kwdict):
+        fatal = kwdict.pop("fatal", True)
+        try:
+            return Extractor.request(self, url, **kwdict)
+        except self.exc.HttpError as exc:
+            if exc.status == 403 and exc.response.content.find(
+                    b"<title>NG Guard</title>", 0, 200) >= 0:
+                raise self.exc.AbortExtraction(
+                    f"'NG Guard' challenge. "
+                    f"Visit {self.root}/ in a browser to bypass it")
+            if fatal:
+                raise
+            return exc.response
+
     def posts(self):
         """Return URLs of all relevant post pages"""
         return self._pagination(self.__class__.subcategory, self.groups[1])
-
-    def metadata(self):
-        """Return general metadata"""
 
     def login(self):
         if self.cookies_check(self.cookies_names):
@@ -117,25 +127,46 @@ class NewgroundsExtractor(Extractor):
             return self.cookies
 
         page = response.text
+        token = text.unescape(text.extr(page, 'name="_token" value="', '"'))
         headers = {
             "Accept": "application/json, text/javascript, */*; q=0.01",
-            "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+            "X-CSRF-TOKEN": token,
             "X-Requested-With": "XMLHttpRequest",
+            "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
             "Origin": self.root,
             "Referer": url,
         }
-        data = {
-            "_token"  : text.extr(page, 'name="_token" value="', '"'),
+        body = {
+            "_token"  : token,
             "remember": "1",
             "identity": username,
             "password": str(password),
         }
 
-        try:
+        response = self.request(
+            url, method="POST", headers=headers, data=body, fatal=False)
+        data = util.json_loads(response.text)
+        if response.status_code >= 400:
+            msg = data.get("message")
+            raise self.exc.AuthenticationError(f'"{msg}"' if msg else None)
+
+        if data.get("two_factor"):
+            self.log.info("A one-time login code was sent to '>%s', "
+                          "please enter it below:",
+                          data.get("obfuscated_email"))
+            url = self.root + "/login/two-factor"
+            body = {
+                "_token"  : token,
+                "code"    : self.input("Email Confirmation Code: "),
+                "codehint": "______",
+                "recovery_code": "",
+            }
             response = self.request(
-                url, method="POST", headers=headers, data=data)
-        except Exception:
-            raise self.exc.AuthenticationError()
+                url, method="POST", headers=headers, data=body, fatal=False)
+            data = util.json_loads(response.text)
+            if response.status_code >= 400:
+                msg = data.get("message")
+                raise self.exc.AuthenticationError(f'"{msg}"' if msg else None)
 
         return {
             cookie.name: cookie.value
@@ -156,14 +187,28 @@ class NewgroundsExtractor(Extractor):
         response = self.request(url, fatal=False)
         page = response.text
 
-        pos = page.find('id="adults_only"')
+        pos = page.find('<h1 id="filter-title"')
         if pos >= 0:
-            msg = text.extract(page, 'class="highlight">', '<', pos)[0]
+            msg = text.rextr(page, '">', '<', pos).strip()
             self.log.warning('"%s"', msg)
-            return {}
 
         if response.status_code >= 400:
-            return {}
+            if "<title>Content Filtered</title>" not in page:
+                return {}
+            self.log.debug('"Content Filtered" response')
+
+            url_if = self.root + "/age-verification/ignore-filter"
+            headers = {"X-CSRF-TOKEN": text.extr(
+                page, 'name="csrf-token" content="', '"')}
+            data = {"url": url}
+            self.request(
+                url_if, method="POST", headers=headers, data=data, fatal=False)
+
+            response = self.request(url, fatal=False)
+            if response.history and "/login" in response.url:
+                self.log.warning("Redirected to 'login' page (%s)",
+                                 response.url)
+                return {}
 
         extr = text.extract_from(page)
         data = extract_data(extr, post_url)
@@ -199,7 +244,7 @@ class NewgroundsExtractor(Extractor):
             "description": text.unescape(extr(':description" content="', '"')),
             "type"       : "art",
             "_type"      : "i",
-            "date"       : dt.parse_iso(extr(
+            "date"       : self.parse_datetime_iso(extr(
                 'itemprop="datePublished" content="', '"')),
             "rating"     : extr('class="rated-', '"'),
             "url"        : full('src="', '"'),
@@ -208,50 +253,57 @@ class NewgroundsExtractor(Extractor):
         }
 
         if not data["url"]:
-            data["url"] = extr('<a href="', '"')
+            data["url"] = extr('art-item-container"><a href="', '"')
 
         index = data["url"].rpartition("/")[2].partition("_")[0]
         data["index"] = text.parse_int(index)
         data["_index"] = index
 
         if image_data := extr("let imageData =", "\n];"):
-            data["_multi"] = self._extract_images_multi(image_data)
+            multi = self._extract_images_multi(image_data)
+        elif art_images := extr('<div class="art-images', '\n        </div>'):
+            multi = self._extract_images_art(art_images)
         else:
-            if art_images := extr('<div class="art-images', '\n\t\t</div>'):
-                data["_multi"] = self._extract_images_art(art_images, data)
+            # single image post
+            return data
 
+        # multi image post
+        ext = text.ext_from_url(data["url"])
+        exts = ("jpg", "png", "gif")
+        if ext == "webp":
+            ext = "jpg"
+        for img in multi:
+            if text.ext_from_url(url := img["image"]) == "webp":
+                fallback = [url.replace(".webp", "." + e)
+                            for e in exts if e != ext]
+                fallback.append(url)
+                img["image"] = url.replace(".webp", "." + ext)
+                img["_fallback"] = fallback
+        data["_multi"] = multi
         return data
 
     def _extract_images_multi(self, html):
-        data = util.json_loads(html + "]")
-        yield from data[1:]
+        images = util.json_loads(html + "]")
+        del images[0]
+        return images
 
-    def _extract_images_art(self, html, data):
-        ext = text.ext_from_url(data["url"])
-        for url in text.extract_iter(html, 'data-smartload-src="', '"'):
-            url = text.ensure_http_scheme(url)
-            url = url.replace("/medium_views/", "/images/", 1)
-            if text.ext_from_url(url) == "webp":
-                fallback = [url.replace(".webp", "." + e)
-                            for e in ("jpg", "png", "gif") if e != ext]
-                fallback.append(url)
-                yield {
-                    "image"    : url.replace(".webp", "." + ext),
-                    "_fallback": fallback,
-                }
-            else:
-                yield {"image": url}
+    def _extract_images_art(self, html):
+        return [
+            {"image": text.ensure_http_scheme(url.replace(
+                "/medium_views/", "/images/", 1))}
+            for url in text.extract_iter(html, 'data-smartload-src="', '"')
+        ]
 
     def _extract_audio_data(self, extr, url):
         index = url.split("/")[5]
         return {
             "title"      : text.unescape(extr('"og:title" content="', '"')),
             "description": text.unescape(extr(':description" content="', '"')),
+            "url"        : text.unescape(extr('ty="og:audio" content="', '"')),
             "type"       : "audio",
             "_type"      : "a",
-            "date"       : dt.parse_iso(extr(
+            "date"       : self.parse_datetime_iso(extr(
                 'itemprop="datePublished" content="', '"')),
-            "url"        : extr('{"url":"', '"').replace("\\/", "/"),
             "index"      : text.parse_int(index),
             "_index"     : index,
             "rating"     : "",
@@ -263,12 +315,14 @@ class NewgroundsExtractor(Extractor):
         type = extr('og:type" content="', '"')
         descr = extr('"og:description" content="', '"')
         src = extr('{"url":"', '"')
+        if not src and self.flash:
+            src = extr('swf: "', '"')
 
         if src:
             src = src.replace("\\/", "/")
             formats = ()
             type = extr(',"description":"', '"')
-            date = dt.parse_iso(extr(
+            date = self.parse_datetime_iso(extr(
                 'itemprop="datePublished" content="', '"'))
             if type:
                 type = type.rpartition(" ")[2].lower()
@@ -306,7 +360,7 @@ class NewgroundsExtractor(Extractor):
 
         for fmt in self.format:
             try:
-                if isinstance(fmt, int):
+                if fmt.__class__ is int:
                     yield sources[str(fmt) + "p"][0]["src"]
                 elif fmt in sources:
                     yield sources[fmt][0]["src"]
@@ -527,6 +581,7 @@ class NewgroundsSearchExtractor(NewgroundsExtractor):
         self.query = text.parse_query(query)
 
     def posts(self):
+        self.kwdict["search_tags"] = self.query.get("terms", "")
         if suitabilities := self.query.get("suitabilities"):
             data = {"view_suitability_" + s: "on"
                     for s in suitabilities.split(",")}
@@ -534,9 +589,6 @@ class NewgroundsSearchExtractor(NewgroundsExtractor):
                          method="POST", data=data)
         return self._pagination_search(
             "/search/conduct/" + self._path, self.query)
-
-    def metadata(self):
-        return {"search_tags": self.query.get("terms", "")}
 
     def _pagination_search(self, path, params):
         url = self.root + path

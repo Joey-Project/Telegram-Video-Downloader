@@ -82,7 +82,7 @@ class BasePostprocessorTest(unittest.TestCase):
     def setUpClass(cls):
         cls.dir = tempfile.TemporaryDirectory()
         config.clear()
-        config.set((), "base-directory", cls.dir.name)
+        config.setg("base-directory", cls.dir.name)
         cls.job = FakeJob()
 
     @classmethod
@@ -124,6 +124,10 @@ class BasePostprocessorTest(unittest.TestCase):
 
 class ActionsTest(BasePostprocessorTest):
 
+    def tearDown(self):
+        super().tearDown()
+        util.FLAGS.clear()
+
     def test_raises(self):
         self._create({"action": "raise AbortExtraction foobar"})
 
@@ -146,6 +150,26 @@ class ActionsTest(BasePostprocessorTest):
         self.assertEqual(self.job.status, 0)
         self._trigger()
         self.assertEqual(self.job.status, 123)
+
+    def test_flag_clear(self):
+        self._create({"action": "flag download clear"})
+
+        util.FLAGS.DOWNLOAD = "stop"
+        self._trigger()
+        self.assertEqual(util.FLAGS.DOWNLOAD, None)
+        self._trigger()
+        self.assertEqual(util.FLAGS.DOWNLOAD, None)
+
+    def test_flag_toggle(self):
+        self._create({"action": "flag download toggle"})
+
+        self.assertEqual(util.FLAGS.DOWNLOAD, None)
+        self._trigger()
+        self.assertEqual(util.FLAGS.DOWNLOAD, "stop")
+        self._trigger()
+        self.assertEqual(util.FLAGS.DOWNLOAD, None)
+        self._trigger()
+        self.assertEqual(util.FLAGS.DOWNLOAD, "stop")
 
 
 class ClassifyTest(BasePostprocessorTest):
@@ -421,6 +445,27 @@ class ExecTest(BasePostprocessorTest):
         m_aa.assert_called_once_with(self.pathfmt.kwdict)
         m_ac.assert_called_once()
 
+    def test_archive_fail(self):
+        pp = self._create({
+            "command": ["echo", "failure"],
+            "archive": ":memory:",
+            "event"  : "finalize",
+        })
+
+        self.assertIsInstance(pp.archive, archive.DownloadArchive)
+
+        with patch.object(pp.archive, "add") as m_aa, \
+                patch.object(pp.archive, "close") as m_ac, \
+                patch("gallery_dl.util.Popen") as p:
+            p.return_value = i = Mock()
+            i.wait.return_value = 123
+            with self.assertLogs():
+                self._trigger(("finalize",))
+        pp.archive.close()
+
+        m_aa.assert_not_called()
+        m_ac.assert_called_once()
+
     def test_verbose_string(self):
         self._create({
             "command": "echo foo bar",
@@ -602,7 +647,8 @@ class MetadataTest(BasePostprocessorTest):
             self._trigger()
 
         path = f"{self.pathfmt.realpath}.JSON"
-        m.assert_called_once_with(path, "w", encoding="utf-8", newline=None)
+        m.assert_called_once_with(
+            path, "w", encoding="utf-8", errors="ignore", newline=None)
 
         self.assertEqual(self._output(m), """{
     "category": "test",
@@ -622,6 +668,7 @@ class MetadataTest(BasePostprocessorTest):
             "indent"    : None,
             "open"      : "a",
             "encoding"  : "UTF-8",
+            "errors"    : "replace",
             "newline"   : "\r\n",
             "extension" : "JSON",
         }, {
@@ -637,7 +684,8 @@ class MetadataTest(BasePostprocessorTest):
             self._trigger()
 
         path = f"{self.pathfmt.realpath}.JSON"
-        m.assert_called_once_with(path, "a", encoding="UTF-8", newline='\r\n')
+        m.assert_called_once_with(
+            path, "a", encoding="UTF-8", errors="replace", newline='\r\n')
         # Since we mocked the call to open,
         # we don't actually see the effect of setting newline.
         self.assertEqual(self._output(m), """{\
@@ -660,7 +708,8 @@ class MetadataTest(BasePostprocessorTest):
             self._trigger()
 
         path = f"{self.pathfmt.realpath}.txt"
-        m.assert_called_once_with(path, "w", encoding="utf-8", newline=None)
+        m.assert_called_once_with(
+            path, "w", encoding="utf-8", errors="ignore", newline=None)
         self.assertEqual(self._output(m), "foo\nbar\nbaz\n")
 
     def test_metadata_tags_split_1(self):
@@ -742,7 +791,8 @@ class MetadataTest(BasePostprocessorTest):
             self._trigger()
 
         path = f"{self.pathfmt.realdirectory}file.json"
-        m.assert_called_once_with(path, "w", encoding="utf-8", newline=None)
+        m.assert_called_once_with(
+            path, "w", encoding="utf-8", errors="ignore", newline=None)
 
     def test_metadata_extfmt_2(self):
         self._create({
@@ -754,7 +804,8 @@ class MetadataTest(BasePostprocessorTest):
             self._trigger()
 
         path = f"{self.pathfmt.realdirectory}file.2.EXT-data:tESt"
-        m.assert_called_once_with(path, "w", encoding="utf-8", newline=None)
+        m.assert_called_once_with(
+            path, "w", encoding="utf-8", errors="ignore", newline=None)
 
     def test_metadata_directory(self):
         self._create({
@@ -765,7 +816,8 @@ class MetadataTest(BasePostprocessorTest):
             self._trigger()
 
         path = f"{self.pathfmt.realdirectory}metadata/file.ext.json"
-        m.assert_called_once_with(path, "w", encoding="utf-8", newline=None)
+        m.assert_called_once_with(
+            path, "w", encoding="utf-8", errors="ignore", newline=None)
 
     def test_metadata_directory_2(self):
         self._create({
@@ -777,7 +829,8 @@ class MetadataTest(BasePostprocessorTest):
             self._trigger()
 
         path = f"{self.pathfmt.realdirectory}metadata/file.json"
-        m.assert_called_once_with(path, "w", encoding="utf-8", newline=None)
+        m.assert_called_once_with(
+            path, "w", encoding="utf-8", errors="ignore", newline=None)
 
     def test_metadata_directory_format(self):
         self._create(
@@ -789,7 +842,8 @@ class MetadataTest(BasePostprocessorTest):
             self._trigger()
 
         path = f"{self.pathfmt.realdirectory}../json/12500/file.ext.json"
-        m.assert_called_once_with(path, "w", encoding="utf-8", newline=None)
+        m.assert_called_once_with(
+            path, "w", encoding="utf-8", errors="ignore", newline=None)
 
     def test_metadata_directory_empty(self):
         self._create(
@@ -800,7 +854,8 @@ class MetadataTest(BasePostprocessorTest):
             self._trigger()
 
         path = f"{self.pathfmt.realdirectory}./file.ext.json"
-        m.assert_called_once_with(path, "w", encoding="utf-8", newline=None)
+        m.assert_called_once_with(
+            path, "w", encoding="utf-8", errors="ignore", newline=None)
 
     def test_metadata_basedirectory(self):
         self._create({"base-directory": True})
@@ -809,7 +864,8 @@ class MetadataTest(BasePostprocessorTest):
             self._trigger()
 
         path = f"{self.pathfmt.basedirectory}file.ext.json"
-        m.assert_called_once_with(path, "w", encoding="utf-8", newline=None)
+        m.assert_called_once_with(
+            path, "w", encoding="utf-8", errors="ignore", newline=None)
 
     def test_metadata_basedirectory_custom(self):
         self._create({
@@ -821,7 +877,8 @@ class MetadataTest(BasePostprocessorTest):
             self._trigger()
 
         path = "/home/test/meta/file.ext.json"
-        m.assert_called_once_with(path, "w", encoding="utf-8", newline=None)
+        m.assert_called_once_with(
+            path, "w", encoding="utf-8", errors="ignore", newline=None)
 
     def test_metadata_filename(self):
         self._create({
@@ -833,7 +890,8 @@ class MetadataTest(BasePostprocessorTest):
             self._trigger()
 
         path = f"{self.pathfmt.realdirectory}test_file__meta_.data"
-        m.assert_called_once_with(path, "w", encoding="utf-8", newline=None)
+        m.assert_called_once_with(
+            path, "w", encoding="utf-8", errors="ignore", newline=None)
 
     def test_metadata_meta_path(self):
         self._create({
@@ -933,7 +991,8 @@ class MetadataTest(BasePostprocessorTest):
         self.assertGreater(len(self._output(m)), 0)
 
         path = f"{self.pathfmt.realdirectory}file.ext.json"
-        m.assert_called_once_with(path, "w", encoding="utf-8", newline=None)
+        m.assert_called_once_with(
+            path, "w", encoding="utf-8", errors="ignore", newline=None)
 
     def test_metadata_option_skip_false(self):
         self._create({"skip": False})
@@ -997,6 +1056,42 @@ class MetadataTest(BasePostprocessorTest):
 }
 """)
 
+    def test_metadata_option_empty_json(self):
+        self._create({"mode": "json", "include": "_"})
+
+        with patch("builtins.open", mock_open()) as m:
+            self._trigger()
+
+        m.assert_not_called()
+        self.assertEqual(self._output(m), "")
+
+    def test_metadata_option_empty_tags(self):
+        self._create({"mode": "tags"})
+
+        with patch("builtins.open", mock_open()) as m:
+            self._trigger()
+
+        m.assert_not_called()
+        self.assertEqual(self._output(m), "")
+
+    def test_metadata_option_empty_fmt(self):
+        self._create({"format": "{''}"})
+
+        with patch("builtins.open", mock_open()) as m:
+            self._trigger()
+
+        m.assert_not_called()
+        self.assertEqual(self._output(m), "")
+
+    def test_metadata_option_empty_true(self):
+        self._create({"empty": True, "format": "{''}"})
+
+        with patch("builtins.open", mock_open()) as m:
+            self._trigger()
+
+        m.assert_called_once()
+        self.assertEqual(self._output(m), "")
+
     def test_archive(self):
         pp = self._create({
             "archive": ":memory:",
@@ -1056,6 +1151,17 @@ class MtimeTest(BasePostprocessorTest):
         self._trigger()
         self.assertEqual(self.pathfmt.kwdict["_mtime_meta"], 315532800)
 
+    def test_mtime_directory(self):
+        self._create({"target": "directory"}, {"date": 315532800})
+
+        with patch("os.utime") as ut:
+            self._trigger(("post-after",))
+
+        ut.assert_called_once()
+        args = ut.mock_calls[0].args
+        self.assertEqual(args[0], self.pathfmt.realdirectory)
+        self.assertEqual(args[1][1], 315532800)
+
 
 class PythonTest(BasePostprocessorTest):
 
@@ -1082,6 +1188,37 @@ class PythonTest(BasePostprocessorTest):
         self.assertNotIn("_result", self.pathfmt.kwdict)
         self._trigger()
         self.assertEqual(self.pathfmt.kwdict["_result"], 24)
+
+    def test_arguments(self):
+        path = os.path.join(self.dir.name, "module.py")
+        self._write_module(path)
+
+        self._create({
+            "function": f"{path}:calc_fma",
+            "args"    : ["{'1'!i}", "\fE 2", "3"],
+        })
+
+        self.assertNotIn("_result", self.pathfmt.kwdict)
+        self._trigger()
+        self.assertEqual(self.pathfmt.kwdict["_result"], 1*2+3)
+
+    def test_arguments_kwargs(self):
+        path = os.path.join(self.dir.name, "module.py")
+        self._write_module(path)
+
+        self._create({
+            "function": f"{path}:calc_fma",
+            "args"    : ["{_v1:A-120/I}"],
+            "kwargs"  : {"c": "\fF -{2*_v1 - _v2}",
+                         "b": "\fE _v2 // 23"},
+        }, {
+            "_v1": 123,
+            "_v2": 234,
+        })
+
+        self.assertNotIn("_result", self.pathfmt.kwdict)
+        self._trigger()
+        self.assertEqual(self.pathfmt.kwdict["_result"], 3*10-12)
 
     def test_eval(self):
         self._create({"mode": "eval", "expression": "abort()"})
@@ -1117,6 +1254,9 @@ class PythonTest(BasePostprocessorTest):
             fp.write("""
 def calc(kwdict):
     kwdict["_result"] = kwdict["_value"] * 2
+
+def calc_fma(kwdict, a, b, c):
+    kwdict["_result"] = a * b + int(c)
 """)
 
 
