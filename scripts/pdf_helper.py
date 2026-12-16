@@ -418,14 +418,9 @@ def archive_print_css(url: str) -> str:
 
 
 def prepare_snapshot_html(html: str, url: str) -> str:
-    html = strip_scripts(html)
     html = ensure_base_tag(html, url)
     html = rewrite_lazy_image_sources(html)
     return inject_head_style(html, archive_print_css(url))
-
-
-def strip_scripts(html: str) -> str:
-    return re.sub(r"(?is)<script\b[^>]*>.*?</script>", "", html)
 
 
 def clean_text(value: str) -> str:
@@ -1002,6 +997,8 @@ async def render_snapshot_pdf(browser, url: str, output_dir: Path) -> Path:
     html = prepare_snapshot_html(html, url)
 
     snapshot_context = await browser.new_context(
+        # Keep the fetched document passive before giving it to the browser.
+        java_script_enabled=False,
         user_agent=DESKTOP_CHROME_USER_AGENT,
         extra_http_headers={"Referer": url},
         viewport={"width": 1440, "height": 1000},
