@@ -10,6 +10,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr
+from io import StringIO
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -923,6 +925,149 @@ class InstagramPreviewTests(unittest.TestCase):
 
         self.assertEqual(names, ["post.jpg"])
         self.assertEqual([card.stem for card in capture.await_args.args[0]], ["post"])
+
+    def test_metadata_dir_uses_ordinal_sidecars_for_post_and_story(self) -> None:
+        (self.input_dir / "renamed.jpg").write_bytes(b"synthetic media")
+        os.chmod(self.input_dir / "renamed.jpg", 0o600)
+        self.sidecar("renamed.jpg", username="stale_creator", description="Stale caption")
+
+        metadata_dir = self.root / "refresh-metadata"
+        metadata_dir.mkdir(mode=0o700)
+        os.chmod(metadata_dir, 0o700)
+        refreshed = metadata_dir / "001.jpg.json"
+        refreshed.write_text(
+            json.dumps(
+                {
+                    "username": "fresh_creator",
+                    "description": "Refreshed post caption",
+                    "item_caption": "Refreshed item caption",
+                    "date": "2026-12-15T09:30:00+00:00",
+                }
+            ),
+            encoding="utf-8",
+        )
+        os.chmod(refreshed, 0o600)
+
+        chrome = self.root / "chrome"
+        ffmpeg = self.root / "ffmpeg"
+        chrome.touch(mode=0o700)
+        ffmpeg.touch(mode=0o700)
+        os.chmod(chrome, 0o700)
+        os.chmod(ffmpeg, 0o700)
+
+        async def capture(
+            cards: object,
+            *_: object,
+            on_rendered: object = None,
+        ) -> list[preview.RenderedCard] | list[str]:
+            captured = list(cards)  # type: ignore[arg-type]
+            outputs = [
+                preview.RenderedCard(preview._jpeg_name(card.stem), JPEG) for card in captured
+            ]
+            if on_rendered is None:
+                return outputs
+            for output in outputs:
+                on_rendered(output)  # type: ignore[operator]
+            return [output.filename for output in outputs]
+
+        for story in (False, True):
+            with self.subTest(story=story):
+                output_dir = self.root / ("story-output" if story else "post-output")
+                output_dir.mkdir(mode=0o700)
+                os.chmod(output_dir, 0o700)
+                observed: list[preview.PreviewCard] = []
+
+                async def capture_observed(
+                    cards: object,
+                    *args: object,
+                    on_rendered: object = None,
+                    observed_cards: list[preview.PreviewCard] = observed,
+                ) -> list[preview.RenderedCard] | list[str]:
+                    captured = list(cards)  # type: ignore[arg-type]
+                    observed_cards.extend(captured)
+                    return await capture(captured, *args, on_rendered=on_rendered)
+
+                with (
+                    patch.object(preview, "_media_frame", return_value=PNG),
+                    patch.object(preview, "_avatar_frame", return_value=None),
+                    patch.object(preview, "_capture_cards", new=capture_observed),
+                ):
+                    names = preview.render_previews(
+                        self.input_dir,
+                        output_dir,
+                        ["renamed.jpg"],
+                        chrome,
+                        ffmpeg,
+                        metadata_dir=metadata_dir,
+                        story=story,
+                    )
+
+                self.assertEqual(
+                    names,
+                    ["item-001.jpg"] if story else ["post.jpg", "item-001.jpg"],
+                )
+                self.assertEqual(len(observed), 1 if story else 2)
+                self.assertIn("fresh_creator", observed[0].html)
+                self.assertNotIn("stale_creator", observed[0].html)
+                if story:
+                    self.assertIn("2026-12-15 09:30:00 UTC", observed[0].html)
+                else:
+                    self.assertIn("Refreshed post caption", observed[0].html)
+                    self.assertNotIn("Stale caption", observed[0].html)
+                    self.assertIn("Refreshed item caption", observed[1].html)
+
+    def test_cli_emits_deduplicated_sanitized_decode_diagnostics(self) -> None:
+        (self.input_dir / "001.jpg").write_bytes(b"synthetic media")
+        os.chmod(self.input_dir / "001.jpg", 0o600)
+        self.sidecar("001.jpg")
+        avatar = self.input_dir / "avatar.jpg"
+        avatar.write_bytes(b"synthetic avatar")
+        os.chmod(avatar, 0o600)
+
+        chrome = self.root / "chrome"
+        chrome.touch(mode=0o700)
+        os.chmod(chrome, 0o700)
+        ffmpeg = self.root / "ffmpeg"
+        ffmpeg.write_text(
+            f"#!{sys.executable}\n"
+            "import sys\n"
+            "sys.stderr.write('FFMPEG_PRIVATE_DETAIL_SHOULD_NOT_LEAK\\n')\n"
+            "raise SystemExit(9)\n",
+            encoding="utf-8",
+        )
+        os.chmod(ffmpeg, 0o700)
+        capture = AsyncMock(return_value=[preview.RenderedCard("post.jpg", JPEG)])
+        stderr = StringIO()
+
+        with patch.object(preview, "_capture_cards", new=capture), redirect_stderr(stderr):
+            status = preview.main(
+                [
+                    "--chrome",
+                    str(chrome),
+                    "--ffmpeg",
+                    str(ffmpeg),
+                    "--input-dir",
+                    str(self.input_dir),
+                    "--output-dir",
+                    str(self.output_dir),
+                    "--files",
+                    "001.jpg",
+                    "--avatar",
+                    str(avatar),
+                ]
+            )
+
+        self.assertEqual(status, 0)
+        self.assertTrue((self.output_dir / "post.jpg").is_file())
+        self.assertEqual(
+            stderr.getvalue().splitlines(),
+            [
+                "instagram-preview: media_decode_error",
+                "instagram-preview: avatar_decode_error",
+            ],
+        )
+        self.assertNotIn("FFMPEG_PRIVATE_DETAIL_SHOULD_NOT_LEAK", stderr.getvalue())
+        self.assertNotIn(str(self.root), stderr.getvalue())
 
     def test_story_render_emits_each_local_item_and_falls_back_per_item(self) -> None:
         (self.input_dir / "001.jpg").write_bytes(b"synthetic media")

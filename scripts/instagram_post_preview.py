@@ -17,6 +17,7 @@ import sys
 import tempfile
 from collections.abc import Callable, Iterable
 from contextlib import suppress
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -36,6 +37,20 @@ FFMPEG_TIMEOUT_SECONDS = 12
 SIPS_TIMEOUT_SECONDS = 12
 PAGE_TIMEOUT_MS = 30_000
 SIPS_PATH = Path("/usr/bin/sips")
+_PREVIEW_DIAGNOSTIC_CODES = frozenset(
+    {
+        "media_timeout",
+        "media_spawn_error",
+        "media_decode_error",
+        "media_no_frame",
+        "avatar_timeout",
+        "avatar_spawn_error",
+        "avatar_decode_error",
+        "avatar_no_frame",
+        "avatar_input_invalid",
+        "render_failed",
+    }
+)
 MEDIA_EXTENSIONS = frozenset(
     {"avif", "gif", "jpeg", "jpg", "mkv", "mov", "mp4", "png", "webm", "webp"}
 )
@@ -51,6 +66,30 @@ _ABSOLUTE_DATETIME = re.compile(
 
 class PreviewError(ValueError):
     """A fixed, non-sensitive preview validation error."""
+
+
+class _PreviewDiagnostics:
+    """Write each fixed preview reason at most once per invocation."""
+
+    def __init__(self) -> None:
+        self._seen: set[str] = set()
+
+    def emit(self, code: str) -> None:
+        if code not in _PREVIEW_DIAGNOSTIC_CODES or code in self._seen:
+            return
+        self._seen.add(code)
+        sys.stderr.write(f"instagram-preview: {code}\n")
+
+
+_ACTIVE_PREVIEW_DIAGNOSTICS: ContextVar[_PreviewDiagnostics | None] = ContextVar(
+    "instagram_preview_diagnostics", default=None
+)
+
+
+def _report_preview_issue(code: str) -> None:
+    diagnostics = _ACTIVE_PREVIEW_DIAGNOSTICS.get()
+    if diagnostics is not None:
+        diagnostics.emit(code)
 
 
 @dataclass(frozen=True)
@@ -500,8 +539,11 @@ def _frame_from_descriptor(
     descriptor: int,
     size: int,
     destination: Path,
+    *,
+    source: str = "media",
 ) -> bytes | None:
     if size < 1 or size > MAX_MEDIA_BYTES:
+        _report_preview_issue(f"{source}_no_frame")
         return None
     input_path = f"/dev/fd/{descriptor}"
     command = [
@@ -555,19 +597,39 @@ def _frame_from_descriptor(
             timeout=FFMPEG_TIMEOUT_SECONDS,
             check=False,
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except subprocess.TimeoutExpired:
+        _report_preview_issue(f"{source}_timeout")
+        return None
+    except OSError:
+        _report_preview_issue(f"{source}_spawn_error")
         return None
     if result.returncode != 0:
+        _report_preview_issue(f"{source}_decode_error")
         return None
     try:
         info = destination.stat()
-        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_FRAME_BYTES:
-            return None
+    except FileNotFoundError:
+        _report_preview_issue(f"{source}_no_frame")
+        return None
+    except OSError:
+        _report_preview_issue(f"{source}_decode_error")
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_FRAME_BYTES:
+        _report_preview_issue(f"{source}_decode_error")
+        return None
+    if info.st_size < 1:
+        _report_preview_issue(f"{source}_no_frame")
+        return None
+    try:
         os.chmod(destination, 0o600)
         data = destination.read_bytes()
     except OSError:
+        _report_preview_issue(f"{source}_decode_error")
         return None
-    return data if data.startswith(b"\x89PNG\r\n\x1a\n") else None
+    if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        _report_preview_issue(f"{source}_decode_error")
+        return None
+    return data
 
 
 def _media_frame(
@@ -577,8 +639,12 @@ def _media_frame(
     temporary_dir: Path,
     ordinal: int,
 ) -> bytes | None:
-    name = _valid_basename(filename)
-    descriptor, info = _open_owned_file_at(input_fd, name, MAX_MEDIA_BYTES)
+    try:
+        name = _valid_basename(filename)
+        descriptor, info = _open_owned_file_at(input_fd, name, MAX_MEDIA_BYTES)
+    except PreviewError:
+        _report_preview_issue("media_no_frame")
+        raise
     destination = temporary_dir / f"frame-{ordinal:03}.png"
     try:
         return _frame_from_descriptor(ffmpeg, descriptor, info.st_size, destination)
@@ -592,26 +658,35 @@ def _avatar_frame(ffmpeg: Path, avatar: Path | None, temporary_dir: Path) -> byt
     if avatar is None:
         return None
     if not avatar.is_absolute() or ".." in avatar.parts:
+        _report_preview_issue("avatar_input_invalid")
         return None
     extension = avatar.suffix.lower().lstrip(".")
     if extension not in {"avif", "gif", "jpeg", "jpg", "png", "webp"}:
+        _report_preview_issue("avatar_input_invalid")
         return None
     try:
         parent_fd = _open_private_directory(avatar.parent)
     except PreviewError:
+        _report_preview_issue("avatar_input_invalid")
         return None
     try:
-        descriptor, info = _open_owned_file_at(parent_fd, avatar.name, MAX_AVATAR_BYTES)
+        try:
+            descriptor, info = _open_owned_file_at(parent_fd, avatar.name, MAX_AVATAR_BYTES)
+        except PreviewError:
+            _report_preview_issue("avatar_input_invalid")
+            return None
         try:
             return _frame_from_descriptor(
-                ffmpeg, descriptor, info.st_size, temporary_dir / "avatar.png"
+                ffmpeg,
+                descriptor,
+                info.st_size,
+                temporary_dir / "avatar.png",
+                source="avatar",
             )
         finally:
             os.close(descriptor)
             with suppress(FileNotFoundError):
                 (temporary_dir / "avatar.png").unlink()
-    except PreviewError:
-        return None
     finally:
         os.close(parent_fd)
 
@@ -958,11 +1033,15 @@ def _story_cards(
     temporary_dir: Path,
     avatar_uri: str | None,
     fallback_username: str | None,
+    metadata_fd: int | None = None,
 ) -> Iterable[PreviewCard]:
     total = len(files)
     for ordinal, filename in enumerate(files, 1):
         try:
-            row = _read_sidecar(input_fd, filename)
+            row = _read_sidecar(
+                metadata_fd if metadata_fd is not None else input_fd,
+                f"{ordinal:03}.jpg" if metadata_fd is not None else filename,
+            )
         except PreviewError:
             row = None
         metadata = _story_metadata(row, fallback_username)
@@ -991,6 +1070,7 @@ def render_previews(
     ffmpeg: Path,
     *,
     avatar: Path | None = None,
+    metadata_dir: Path | None = None,
     sips: Path | None = None,
     story: bool = False,
     username: str | None = None,
@@ -1001,13 +1081,20 @@ def render_previews(
     if len(set(safe_files)) != len(safe_files):
         raise PreviewError("duplicate preview filename")
     chrome = _resolve_executable(chrome, allow_path_lookup=False)
-    ffmpeg = _resolve_executable(ffmpeg, allow_path_lookup=True)
+    try:
+        ffmpeg = _resolve_executable(ffmpeg, allow_path_lookup=True)
+    except PreviewError:
+        _report_preview_issue("media_spawn_error")
+        raise
     fallback_username = _validated_username(username) if story else None
 
     input_fd = _open_private_directory(input_dir)
+    metadata_fd: int | None = None
     output_fd: int | None = None
     temporary: tempfile.TemporaryDirectory[str] | None = None
     try:
+        if metadata_dir is not None:
+            metadata_fd = _open_private_directory(metadata_dir)
         output_fd = _open_private_directory(output_dir)
         _validate_output_contents(output_fd)
         temporary = tempfile.TemporaryDirectory(prefix="instagram-preview-", dir=output_dir)
@@ -1024,6 +1111,7 @@ def render_previews(
                 temporary_dir,
                 _data_uri(avatar_frame),
                 fallback_username,
+                metadata_fd,
             )
             staging_fd = _open_private_directory(temporary_dir)
             staged_names: list[str] = []
@@ -1042,15 +1130,19 @@ def render_previews(
                 staged_names.append(card.filename)
 
             try:
-                captured_names = asyncio.run(
-                    _capture_cards(
-                        cards,
-                        chrome,
-                        temporary_dir,
-                        sips if sips is not None else _sips_executable(),
-                        on_rendered=spool,
+                try:
+                    captured_names = asyncio.run(
+                        _capture_cards(
+                            cards,
+                            chrome,
+                            temporary_dir,
+                            sips if sips is not None else _sips_executable(),
+                            on_rendered=spool,
+                        )
                     )
-                )
+                except Exception:
+                    _report_preview_issue("render_failed")
+                    raise
             finally:
                 os.close(staging_fd)
             if captured_names != staged_names or len(staged_names) != len(safe_files):
@@ -1059,9 +1151,14 @@ def render_previews(
             return staged_names
 
         metadata_rows = []
-        for name in safe_files:
+        for ordinal, name in enumerate(safe_files, 1):
             try:
-                metadata_rows.append(_read_sidecar(input_fd, name))
+                metadata_rows.append(
+                    _read_sidecar(
+                        metadata_fd if metadata_fd is not None else input_fd,
+                        f"{ordinal:03}.jpg" if metadata_fd is not None else name,
+                    )
+                )
             except PreviewError:
                 metadata_rows.append(None)
         source_metadata = next((row for row in metadata_rows if row is not None), None)
@@ -1105,17 +1202,26 @@ def render_previews(
                     ),
                 )
             )
-        rendered = asyncio.run(
-            _capture_cards(
-                cards, chrome, temporary_dir, sips if sips is not None else _sips_executable()
+        try:
+            rendered = asyncio.run(
+                _capture_cards(
+                    cards,
+                    chrome,
+                    temporary_dir,
+                    sips if sips is not None else _sips_executable(),
+                )
             )
-        )
+        except Exception:
+            _report_preview_issue("render_failed")
+            raise
         _publish_outputs(output_fd, temporary_dir, rendered)
         return [card.filename for card in rendered]
     finally:
         if temporary is not None:
             temporary.cleanup()
         os.close(input_fd)
+        if metadata_fd is not None:
+            os.close(metadata_fd)
         if output_fd is not None:
             os.close(output_fd)
 
@@ -1128,12 +1234,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--files", nargs="+", required=True)
     parser.add_argument("--avatar", type=Path)
+    parser.add_argument("--metadata-dir", type=Path)
     parser.add_argument("--story", action="store_true")
     parser.add_argument("--username")
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
+    diagnostics = _PreviewDiagnostics()
+    token = _ACTIVE_PREVIEW_DIAGNOSTICS.set(diagnostics)
     try:
         args = parse_args(argv)
         render_previews(
@@ -1143,17 +1252,22 @@ def main(argv: list[str] | None = None) -> int:
             args.chrome,
             args.ffmpeg,
             avatar=args.avatar,
+            metadata_dir=args.metadata_dir,
             story=args.story,
             username=args.username,
         )
         return 0
     except PreviewError:
+        _report_preview_issue("render_failed")
         sys.stderr.write("Instagram preview generation failed\n")
         return 1
     except Exception:
         # Do not surface metadata, local paths, provider URLs, or media errors.
+        _report_preview_issue("render_failed")
         sys.stderr.write("Instagram preview generation failed\n")
         return 1
+    finally:
+        _ACTIVE_PREVIEW_DIAGNOSTICS.reset(token)
 
 
 if __name__ == "__main__":

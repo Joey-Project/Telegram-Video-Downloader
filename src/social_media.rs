@@ -29,6 +29,32 @@ const INSTAGRAM_CAROUSEL_CAPTIONS: &str = include_str!("../scripts/instagram_car
 const INSTAGRAM_SHARE_UNAVAILABLE: &str =
     "Instagram could not resolve this share link. It may be stale, unavailable, or require login.";
 
+const INSTAGRAM_PREVIEW_DIAGNOSTIC_CODES: &[&str] = &[
+    "media_timeout",
+    "media_spawn_error",
+    "media_decode_error",
+    "media_no_frame",
+    "avatar_timeout",
+    "avatar_spawn_error",
+    "avatar_decode_error",
+    "avatar_no_frame",
+    "avatar_input_invalid",
+    "render_failed",
+];
+
+#[derive(Default)]
+pub(crate) struct InstagramPreviewOptions<'a> {
+    pub(crate) avatar: Option<&'a Path>,
+    pub(crate) story: bool,
+    pub(crate) story_username: Option<&'a str>,
+    pub(crate) metadata_dir: Option<&'a Path>,
+}
+
+pub(crate) struct InstagramPreviewRender {
+    pub(crate) success: bool,
+    pub(crate) diagnostics: Vec<&'static str>,
+}
+
 pub(crate) fn canonicalize_story_homepage(raw: &str) -> Option<String> {
     let url = Url::parse(raw).ok()?;
     if !matches!(url.scheme(), "http" | "https")
@@ -887,12 +913,10 @@ pub(crate) async fn render_instagram_preview(
     staging: &Path,
     output_dir: &Path,
     files: &[PathBuf],
-    avatar: Option<&Path>,
-    story: bool,
-    story_username: Option<&str>,
-) -> Result<()> {
+    options: InstagramPreviewOptions<'_>,
+) -> InstagramPreviewRender {
     if files.is_empty() {
-        bail!("Instagram preview rendering failed");
+        return failed_instagram_preview(Vec::new());
     }
     let project = config.resolve_project_path(Path::new("."));
     let chrome = config.resolve_project_path(&config.tools.chrome);
@@ -920,29 +944,32 @@ pub(crate) async fn render_instagram_preview(
         .arg(staging)
         .arg("--output-dir")
         .arg(output_dir);
-    if let Some(avatar) = avatar {
+    if let Some(metadata_dir) = options.metadata_dir {
+        command.arg("--metadata-dir").arg(metadata_dir);
+    }
+    if let Some(avatar) = options.avatar {
         command.arg("--avatar").arg(avatar);
     }
-    if story {
+    if options.story {
         command.arg("--story");
-        if let Some(username) = story_username {
+        if let Some(username) = options.story_username {
             command.arg("--username").arg(username);
         }
     }
     command.arg("--files");
     for file in files {
         if file.parent() != Some(staging) {
-            bail!("Instagram preview rendering failed");
+            return failed_instagram_preview(Vec::new());
         }
         let Some(name) = file.file_name().and_then(|name| name.to_str()) else {
-            bail!("Instagram preview rendering failed");
+            return failed_instagram_preview(Vec::new());
         };
         if name.is_empty() || name.starts_with('.') || name.chars().any(char::is_control) {
-            bail!("Instagram preview rendering failed");
+            return failed_instagram_preview(Vec::new());
         }
         command.arg(name);
     }
-    let timeout = if story {
+    let timeout = if options.story {
         // A Story collection renders one card per item in the same browser.
         PREVIEW_RENDER_TIMEOUT + Duration::from_secs(15 * files.len() as u64)
     } else {
@@ -950,9 +977,50 @@ pub(crate) async fn render_instagram_preview(
     };
     let result = tokio::time::timeout(timeout, run_worker(command, staging)).await;
     match result {
-        Ok(Ok(outcome)) if outcome.status.success() => Ok(()),
-        _ => bail!("Instagram preview rendering failed"),
+        Ok(Ok(outcome)) => {
+            let diagnostics = outcome.preview_diagnostics;
+            if outcome.status.success() && !diagnostics.contains(&"render_failed") {
+                InstagramPreviewRender {
+                    success: true,
+                    diagnostics,
+                }
+            } else {
+                failed_instagram_preview(diagnostics)
+            }
+        }
+        Ok(Err(_)) => failed_instagram_preview(Vec::new()),
+        Err(_) => failed_instagram_preview(vec!["render_timeout"]),
     }
+}
+
+fn failed_instagram_preview(mut diagnostics: Vec<&'static str>) -> InstagramPreviewRender {
+    if !diagnostics.contains(&"render_failed") {
+        diagnostics.push("render_failed");
+    }
+    InstagramPreviewRender {
+        success: false,
+        diagnostics,
+    }
+}
+
+fn parse_instagram_preview_diagnostics(stderr: &str) -> Vec<&'static str> {
+    let mut diagnostics = Vec::new();
+    for line in stderr.lines() {
+        let Some(code) = line.strip_prefix("instagram-preview: ") else {
+            continue;
+        };
+        let Some(code) = INSTAGRAM_PREVIEW_DIAGNOSTIC_CODES
+            .iter()
+            .copied()
+            .find(|candidate| *candidate == code)
+        else {
+            continue;
+        };
+        if !diagnostics.contains(&code) {
+            diagnostics.push(code);
+        }
+    }
+    diagnostics
 }
 
 fn instagram_download_limits(story_collection: bool) -> (String, &'static str) {
@@ -1037,6 +1105,7 @@ impl WorkerDiagnostics {
 struct WorkerOutcome {
     status: ExitStatus,
     diagnostics: WorkerDiagnostics,
+    preview_diagnostics: Vec<&'static str>,
     auth_summary: Option<InstagramAuthSummary>,
 }
 
@@ -1463,6 +1532,7 @@ async fn run_worker(mut command: tokio::process::Command, staging: &Path) -> Res
     Ok(WorkerOutcome {
         status,
         diagnostics: WorkerDiagnostics::parse(&stderr),
+        preview_diagnostics: parse_instagram_preview_diagnostics(&stderr),
         auth_summary: None,
     })
 }
@@ -1559,6 +1629,15 @@ fn supported_media_extension(extension: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn instagram_preview_diagnostics_are_whitelisted_and_deduplicated() {
+        let stderr = "noise\ninstagram-preview: media_timeout\ninstagram-preview: media_timeout\ninstagram-preview: avatar_no_frame\ninstagram-preview: unknown\n instagram-preview: media_decode_error\ninstagram-preview: render_failed extra\ninstagram-preview: render_failed\n";
+        assert_eq!(
+            parse_instagram_preview_diagnostics(stderr),
+            ["media_timeout", "avatar_no_frame", "render_failed"]
+        );
+    }
 
     fn mock_instagram_session_python(
         directory: &Path,
@@ -2201,17 +2280,22 @@ exit 0
         config.tools.chrome = fixture.path().join("Chrome.app");
         config.tools.ffmpeg = fixture.path().join("ffmpeg");
         let files = [staging.join("001.jpg"), staging.join("002.mp4")];
-        render_instagram_preview(
+        let metadata = fixture.path().join("metadata");
+        let rendered = render_instagram_preview(
             &config,
             &staging,
             &output,
             &files,
-            Some(&avatar),
-            true,
-            Some("creator"),
+            InstagramPreviewOptions {
+                avatar: Some(&avatar),
+                story: true,
+                story_username: Some("creator"),
+                metadata_dir: Some(&metadata),
+            },
         )
-        .await
-        .unwrap();
+        .await;
+        assert!(rendered.success);
+        assert!(rendered.diagnostics.is_empty());
         let args = std::fs::read_to_string(&log)
             .unwrap()
             .lines()
@@ -2241,10 +2325,12 @@ exit 0
         assert_eq!(args[15], staging.to_string_lossy().to_string());
         assert_eq!(args[16], "--output-dir");
         assert_eq!(args[17], output.to_string_lossy().to_string());
-        assert_eq!(args[18], "--avatar");
-        assert_eq!(args[19], avatar.to_string_lossy().to_string());
+        assert_eq!(args[18], "--metadata-dir");
+        assert_eq!(args[19], metadata.to_string_lossy().to_string());
+        assert_eq!(args[20], "--avatar");
+        assert_eq!(args[21], avatar.to_string_lossy().to_string());
         assert_eq!(
-            args[20..].iter().map(String::as_str).collect::<Vec<_>>(),
+            args[22..].iter().map(String::as_str).collect::<Vec<_>>(),
             [
                 "--story",
                 "--username",
@@ -2258,16 +2344,36 @@ exit 0
         let failure = fixture.path().join("failing-uv");
         std::fs::write(
             &failure,
-            "#!/bin/sh\nprintf '%s\\n' 'private caption token' >&2\nexit 5\n",
+            "#!/bin/sh\nprintf '%s\\n' 'instagram-preview: media_timeout' 'instagram-preview: media_timeout' 'private caption token' >&2\nexit 5\n",
         )
         .unwrap();
         std::fs::set_permissions(&failure, std::fs::Permissions::from_mode(0o700)).unwrap();
         config.tools.uv = failure;
-        let error = render_instagram_preview(&config, &staging, &output, &files, None, false, None)
-            .await
-            .unwrap_err();
-        assert_eq!(error.to_string(), "Instagram preview rendering failed");
-        assert!(!format!("{error:#}").contains("private caption token"));
+        let failure_render = render_instagram_preview(
+            &config,
+            &staging,
+            &output,
+            &files,
+            InstagramPreviewOptions::default(),
+        )
+        .await;
+        assert!(!failure_render.success);
+        assert_eq!(
+            failure_render.diagnostics,
+            ["media_timeout", "render_failed"]
+        );
+        assert!(!format!("{:?}", failure_render.diagnostics).contains("private caption token"));
+
+        let empty_render = render_instagram_preview(
+            &config,
+            &staging,
+            &output,
+            &[],
+            InstagramPreviewOptions::default(),
+        )
+        .await;
+        assert!(!empty_render.success);
+        assert_eq!(empty_render.diagnostics, ["render_failed"]);
     }
 
     #[tokio::test]
