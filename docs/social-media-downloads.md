@@ -21,7 +21,7 @@
 `vendor/gallery-dl` 是 [JoeyTeng/gallery-dl](https://github.com/JoeyTeng/gallery-dl/tree/telegram-video-downloader) 的 subtree，基于上游 `v1.32.22`。Story 和 Highlight 使用新版提取路径。此版本保留逐图配字、Story 配字、macOS Chromium Cookie 兼容补丁和上游许可证。运行时从当前 Bot checkout 的固定源码安装。
 
 ```sh
-ig_runtime="$HOME/.local/lib/telegram-video-downloader/libexec/gallery-dl-1.32.22+tvd.1"
+ig_runtime="$HOME/.local/lib/telegram-video-downloader/libexec/gallery-dl-1.32.22+tvd.4"
 uv venv "$ig_runtime"
 uv pip install --reinstall-package gallery-dl --python "$ig_runtime/bin/python" ./vendor/gallery-dl
 "$ig_runtime/bin/gallery-dl" --version
@@ -31,8 +31,8 @@ uv pip install --reinstall-package gallery-dl --python "$ig_runtime/bin/python" 
 
 ```toml
 [tools]
-gallery_dl = "~/.local/lib/telegram-video-downloader/libexec/gallery-dl-1.32.22+tvd.1/bin/gallery-dl"
-instagram_session_python = "~/.local/lib/telegram-video-downloader/libexec/gallery-dl-1.32.22+tvd.1/bin/python"
+gallery_dl = "~/.local/lib/telegram-video-downloader/libexec/gallery-dl-1.32.22+tvd.4/bin/gallery-dl"
+instagram_session_python = "~/.local/lib/telegram-video-downloader/libexec/gallery-dl-1.32.22+tvd.4/bin/python"
 ```
 
 更新时先在 fork 的 `telegram-video-downloader` 分支整合上游变动，再将验证后的提交导入本仓库。将对应 fork 的提交 SHA 设为 `gallery_dl_commit` 后运行下列命令，保持 subtree 与 fork 的目录树一致。若使用 squash merge，合并提交需保留 `git-subtree-dir` 和 `git-subtree-split` trailers。
@@ -50,7 +50,7 @@ git subtree pull --prefix=vendor/gallery-dl git@github.com:JoeyTeng/gallery-dl.g
 备份或检查请使用装有 `gallery-dl` 的 Python 3.10 或更新版本。用 `[tools].instagram_session_python` 指定的解释器运行以下命令。`status` 和 `check-backup` 检查本机能否读取尚未过期的会话，服务端可用性可用下面的模拟提取验证。
 
 ```sh
-ig_python="$HOME/.local/lib/telegram-video-downloader/libexec/gallery-dl-1.32.22+tvd.1/bin/python"
+ig_python="$HOME/.local/lib/telegram-video-downloader/libexec/gallery-dl-1.32.22+tvd.4/bin/python"
 "$ig_python" scripts/instagram_session.py status primary
 "$ig_python" scripts/instagram_session.py backup primary
 "$ig_python" scripts/instagram_session.py check-backup primary
@@ -85,8 +85,8 @@ Instagram 帖子的高清归档卡将发布者和头像放在主图上方，在�
 
 提取器会按媒体 ID 保留每个轮播子项的原生配字。有独立配字的图片或视频会在原件后附上一张对应卡片。旧配置若仍使用上游 gallery-dl 1.32.21，Bot 会继续为轮播加载原有兼容扩展。
 
-固定版本的提取器另外会保存 Instagram 在单条 Story 元数据中返回的作者配字。预览卡左下方会叠加配字气泡，完整文本保存在归档的私有预览元数据中，供 `/preview` 重渲染。视频和图片原件仍按原样保存。旧归档如果此前没有存到配字，仅凭原件无法补齐。
+单条 Story 和 `/story` 批量下载都会为每条 Story 归档原生配字和评论。提取器读取一页评论，按 Instagram 的返回顺序保存可核对作者和媒体 ID 的顶层作者评论，每条 Story 最多保存 100 条，评论文本合计最多 32 KiB。评论以 `story_author_comments` 列表保存在该条 Story 的私有预览元数据中。预览卡仍优先显示原生配字，缺少配字时显示存下的第一条作者评论。评论查询失败时仍会下载原件，并保留可用的原生配字。视频和图片原件按原样保存。旧归档如果此前没有存到配字，仅凭原件无法补齐。
 
-帖子预览优先使用 Instagram 随帖子提供的作者头像，取不到时再按用户名查询。头像只在生成卡片时临时保存。
+首次生成帖子和 Story 预览时，优先使用 Instagram 随原内容提供的作者头像，取不到时再按用户名查询。头像只临时保存，使用 `/preview` 重渲染时会按用户名重新查询。同一批 Story 包含不同作者或作者不明时，卡片省略共用头像。
 
 卡片使用项目环境中已安装的 Playwright 离线渲染。首次配置可在项目目录运行 `uv sync --locked --no-dev`。

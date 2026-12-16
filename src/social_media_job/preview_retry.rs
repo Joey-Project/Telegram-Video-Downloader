@@ -4,7 +4,8 @@ use super::{
     INSTAGRAM_ALBUM_MANIFEST_VERSION, MAX_INSTAGRAM_METADATA, Originals, archive_path, bot_id,
     collect_instagram_previews, instagram_preview_avatar, instagram_story_owner, load_originals,
     owner_matches, private_directory_identity, private_instagram_avatar_directory,
-    social_storage_root, valid_instagram_username, valid_name, verified_file_digest,
+    social_storage_root, story_avatar_author_allowed, valid_instagram_username, valid_name,
+    verified_file_digest,
 };
 use crate::config::AppConfig;
 use crate::queue::{TaskRecord, TaskStatus};
@@ -23,6 +24,8 @@ use std::path::{Path, PathBuf};
 
 const METADATA_DIR: &str = ".instagram-preview-metadata";
 const MAX_CARD_BYTES: usize = 24 * 1024 * 1024;
+const MAX_STORY_AUTHOR_COMMENTS: usize = 100;
+const MAX_STORY_AUTHOR_COMMENT_BYTES: usize = 32 * 1024;
 const STORY_TEXT_FIELDS: &[&str] = &[
     "username",
     "fullname",
@@ -44,7 +47,8 @@ const POST_TEXT_FIELDS: &[&str] = &[
 
 fn preview_metadata(value: &Value, resolved_url: &str) -> Value {
     let mut metadata = Map::new();
-    let fields = if is_instagram_story(resolved_url) {
+    let story = is_instagram_story(resolved_url);
+    let fields = if story {
         STORY_TEXT_FIELDS
     } else {
         POST_TEXT_FIELDS
@@ -63,6 +67,9 @@ fn preview_metadata(value: &Value, resolved_url: &str) -> Value {
         }) {
             metadata.insert(name.to_owned(), text.into());
         }
+    }
+    if story && let Some(comments) = value.get("story_author_comments") {
+        metadata.insert("story_author_comments".into(), comments.clone());
     }
     if !metadata.contains_key("username")
         && let Some(username) = value.pointer("/user/username").and_then(Value::as_str)
@@ -87,6 +94,30 @@ fn preview_metadata(value: &Value, resolved_url: &str) -> Value {
     Value::Object(metadata)
 }
 
+fn bounded_story_author_comments(value: &RawValue) -> Option<Value> {
+    let comments = serde_json::from_str::<Vec<&RawValue>>(value.get()).ok()?;
+    let mut output = Vec::new();
+    let mut total_bytes = 0;
+    for comment in comments {
+        if output.len() >= MAX_STORY_AUTHOR_COMMENTS {
+            break;
+        }
+        let Ok(comment) = serde_json::from_str::<String>(comment.get()) else {
+            continue;
+        };
+        let comment_bytes = comment.len();
+        if comment.trim().is_empty() || comment_bytes > MAX_STORY_AUTHOR_COMMENT_BYTES {
+            continue;
+        }
+        if total_bytes + comment_bytes > MAX_STORY_AUTHOR_COMMENT_BYTES {
+            break;
+        }
+        total_bytes += comment_bytes;
+        output.push(Value::String(comment));
+    }
+    (!output.is_empty()).then_some(Value::Array(output))
+}
+
 pub(super) fn read_instagram_sidecar(bytes: &[u8], story: bool) -> Option<Value> {
     if !story {
         return serde_json::from_slice(bytes).ok();
@@ -98,12 +129,22 @@ pub(super) fn read_instagram_sidecar(bytes: &[u8], story: bool) -> Option<Value>
         .into_iter()
         .filter(|(name, _)| {
             STORY_TEXT_FIELDS.contains(&name.as_str())
-                || matches!(name.as_str(), "user" | "audio_artist" | "media_id")
+                || matches!(
+                    name.as_str(),
+                    "user"
+                        | "audio_artist"
+                        | "media_id"
+                        | "owner_avatar_url"
+                        | "story_author_comments"
+                )
         })
         .filter_map(|(name, value)| {
-            serde_json::from_str(value.get())
-                .ok()
-                .map(|value| (name, value))
+            let value = if name == "story_author_comments" {
+                bounded_story_author_comments(value)
+            } else {
+                serde_json::from_str(value.get()).ok()
+            }?;
+            Some((name, value))
         })
         .collect::<Map<String, Value>>();
     Some(Value::Object(fields))
@@ -364,13 +405,28 @@ fn read_saved_preview_metadata(root: &RootedFs, path: &Path) -> Result<Option<Va
     Ok(Some(row))
 }
 
+#[derive(Debug)]
+struct RefreshInputs {
+    files: Vec<PathBuf>,
+    author: Option<String>,
+    avatar_author: Option<String>,
+    legacy: bool,
+    damaged_metadata: bool,
+}
+
+fn preview_author(row: &Value) -> Option<&str> {
+    row.get("username")
+        .and_then(Value::as_str)
+        .filter(|name| valid_instagram_username(name))
+}
+
 fn refresh_inputs(
     root: &RootedFs,
     archive: &Path,
     originals: &Originals,
     scratch_root: &RootedFs,
     scratch: &Path,
-) -> Result<(Vec<PathBuf>, Option<String>, bool, bool)> {
+) -> Result<RefreshInputs> {
     let directory = archive.join(METADATA_DIR);
     let archive_identity = private_directory_identity(root, archive)?;
     let (has_saved_metadata, mut damaged_metadata) =
@@ -381,6 +437,7 @@ fn refresh_inputs(
         };
     let mut files = Vec::with_capacity(originals.files.len());
     let mut metadata = Vec::new();
+    let mut row_authors = Vec::with_capacity(originals.files.len());
     let mut author = None;
     for (index, original) in originals.files.iter().enumerate() {
         let path = archive.join(&original.name);
@@ -403,13 +460,10 @@ fn refresh_inputs(
         } else {
             None
         };
+        row_authors.push(stored.as_ref().and_then(preview_author).map(str::to_owned));
         let row = stored.unwrap_or_else(|| legacy_metadata(&original.name, &originals.url));
         if author.is_none() {
-            author = row
-                .get("username")
-                .and_then(Value::as_str)
-                .filter(|owner| valid_instagram_username(owner))
-                .map(str::to_owned);
+            author = preview_author(&row).map(str::to_owned);
         }
         metadata.push((index + 1, row));
     }
@@ -417,8 +471,21 @@ fn refresh_inputs(
         private_directory_identity(root, archive)? == archive_identity,
         "The Instagram archive changed during preview refresh"
     );
+    let avatar_author = if is_instagram_story(&originals.url)
+        && !story_avatar_author_allowed(row_authors.iter().map(Option::as_deref), author.as_deref())
+    {
+        None
+    } else {
+        author.clone()
+    };
     save_preview_metadata(scratch_root, scratch, metadata)?;
-    Ok((files, author, !has_saved_metadata, damaged_metadata))
+    Ok(RefreshInputs {
+        files,
+        author,
+        avatar_author,
+        legacy: !has_saved_metadata,
+        damaged_metadata,
+    })
 }
 
 fn refreshed_filename(archive_file: Option<&Path>, card_name: &str, item: usize) -> String {
@@ -454,7 +521,13 @@ pub(crate) async fn refresh_instagram_preview(
     let stage = scratch.path().to_owned();
     let output = stage.join("cards");
     scratch_root.create_dir(&output, 0o700)?;
-    let (files, author, legacy, damaged_metadata) = tokio::task::spawn_blocking({
+    let RefreshInputs {
+        files,
+        author,
+        avatar_author,
+        legacy,
+        damaged_metadata,
+    } = tokio::task::spawn_blocking({
         let archive = archive.clone();
         let stage = stage.clone();
         let scratch_root = scratch_root.clone();
@@ -467,7 +540,7 @@ pub(crate) async fn refresh_instagram_preview(
     if damaged_metadata {
         diagnostics.push("metadata_unavailable".into());
     }
-    let avatar = if let Some(author) = author.as_deref() {
+    let avatar = if let Some(author) = avatar_author.as_deref() {
         match instagram_preview_avatar(config, author, None).await {
             Ok(avatar) => Some(avatar),
             Err(code) => {
@@ -582,6 +655,74 @@ mod tests {
     }
 
     #[test]
+    fn instagram_story_author_comments_skip_bad_entries_and_preserve_native_caption() {
+        let row = read_instagram_sidecar(
+            br#"{"story_caption":"Native caption","story_author_comments":["First",7,"\ud800","  ","Second"]}"#,
+            true,
+        )
+        .expect("valid Story metadata should be read");
+        assert_eq!(row["story_caption"], "Native caption");
+        assert_eq!(
+            row["story_author_comments"],
+            serde_json::json!(["First", "Second"])
+        );
+
+        let story = preview_metadata(&row, "https://www.instagram.com/stories/example_user/");
+        assert_eq!(
+            story["story_author_comments"],
+            serde_json::json!(["First", "Second"])
+        );
+        let post = preview_metadata(&row, "https://www.instagram.com/p/Example/");
+        assert!(post.get("story_author_comments").is_none());
+    }
+
+    #[test]
+    fn instagram_story_author_comments_skip_oversized_entries_and_truncate_at_limits() {
+        let parse = |row: &Value| {
+            let bytes = serde_json::to_vec(row).unwrap();
+            read_instagram_sidecar(&bytes, true).unwrap()
+        };
+        let oversized = "x".repeat(MAX_STORY_AUTHOR_COMMENT_BYTES + 1);
+        let row = serde_json::json!({
+            "story_caption": "Caption survives",
+            "story_author_comments": [oversized, "healthy after oversized"]
+        });
+        let metadata = preview_metadata(
+            &parse(&row),
+            "https://www.instagram.com/stories/example_user/",
+        );
+        assert_eq!(metadata["story_caption"], "Caption survives");
+        assert_eq!(
+            metadata["story_author_comments"],
+            serde_json::json!(["healthy after oversized"])
+        );
+
+        let first = "a".repeat(MAX_STORY_AUTHOR_COMMENT_BYTES / 2 + 1);
+        let second = "b".repeat(MAX_STORY_AUTHOR_COMMENT_BYTES / 2 + 1);
+        let row = serde_json::json!({
+            "story_author_comments": [first.clone(), second, "after byte limit"]
+        });
+        let metadata = preview_metadata(
+            &parse(&row),
+            "https://www.instagram.com/stories/example_user/",
+        );
+        let comments = metadata["story_author_comments"].as_array().unwrap();
+        assert_eq!(comments, &[Value::String(first)]);
+
+        let values = (0..=MAX_STORY_AUTHOR_COMMENTS)
+            .map(|index| format!("comment {index}"))
+            .collect::<Vec<_>>();
+        let row = serde_json::json!({"story_author_comments": values});
+        let metadata = preview_metadata(
+            &parse(&row),
+            "https://www.instagram.com/stories/example_user/",
+        );
+        let comments = metadata["story_author_comments"].as_array().unwrap();
+        assert_eq!(comments.len(), MAX_STORY_AUTHOR_COMMENTS);
+        assert_eq!(comments.last().unwrap(), "comment 99");
+    }
+
+    #[test]
     fn instagram_legacy_preview_fields_are_recovered_from_archive_name() {
         let result = legacy_metadata(
             "example_user_20251205-135809_TestMediaCode_001.jpg",
@@ -645,7 +786,7 @@ mod tests {
             &archive,
             vec![(
                 2,
-                serde_json::json!({"story_caption":"Second Story caption"}),
+                serde_json::json!({"username":"example_user","story_caption":"Second Story caption"}),
             )],
         )
         .unwrap();
@@ -653,10 +794,18 @@ mod tests {
             .unwrap();
         let scratch = private_instagram_avatar_directory().unwrap();
         let scratch_root = RootedFs::new(scratch.path()).unwrap();
-        let (files, _, _, damaged_metadata) =
+        let inputs =
             refresh_inputs(&root, &archive, &originals, &scratch_root, scratch.path()).unwrap();
-        assert!(damaged_metadata);
-        assert_eq!(files, [archive.join("001.jpg"), archive.join("002.jpg")]);
+        assert!(inputs.damaged_metadata);
+        assert_eq!(inputs.author.as_deref(), Some("example_user"));
+        assert_eq!(
+            inputs.avatar_author, None,
+            "an ambiguous batch cannot share the fallback author"
+        );
+        assert_eq!(
+            inputs.files,
+            [archive.join("001.jpg"), archive.join("002.jpg")]
+        );
         assert_eq!(
             read_saved_preview_metadata(
                 &scratch_root,
@@ -706,12 +855,13 @@ mod tests {
             .unwrap();
         let scratch = private_instagram_avatar_directory().unwrap();
         let scratch_root = RootedFs::new(scratch.path()).unwrap();
-        let (files, author, legacy, damaged_metadata) =
+        let inputs =
             refresh_inputs(&root, &archive, &originals, &scratch_root, scratch.path()).unwrap();
-        assert_eq!(files.as_slice(), std::slice::from_ref(&media));
-        assert_eq!(author.as_deref(), Some("example_user"));
-        assert!(!legacy);
-        assert!(!damaged_metadata);
+        assert_eq!(inputs.files.as_slice(), std::slice::from_ref(&media));
+        assert_eq!(inputs.author.as_deref(), Some("example_user"));
+        assert_eq!(inputs.avatar_author.as_deref(), Some("example_user"));
+        assert!(!inputs.legacy);
+        assert!(!inputs.damaged_metadata);
         let sidecar = scratch.path().join(METADATA_DIR).join(metadata_name(1));
         let copied: Value = serde_json::from_slice(&std::fs::read(sidecar).unwrap()).unwrap();
         assert_eq!(copied["description"], "Original caption");
@@ -723,17 +873,17 @@ mod tests {
 
         let damaged = archive.join(METADATA_DIR).join(metadata_name(1));
         std::fs::write(&damaged, b"{").unwrap();
-        let (_, author, _, damaged_metadata) =
+        let inputs =
             refresh_inputs(&root, &archive, &originals, &scratch_root, scratch.path()).unwrap();
-        assert!(damaged_metadata);
-        assert_eq!(author.as_deref(), Some("example_user"));
+        assert!(inputs.damaged_metadata);
+        assert_eq!(inputs.author.as_deref(), Some("example_user"));
 
         std::fs::remove_file(&damaged).unwrap();
         root.create_dir(&damaged, 0o700).unwrap();
-        let (_, author, _, damaged_metadata) =
+        let inputs =
             refresh_inputs(&root, &archive, &originals, &scratch_root, scratch.path()).unwrap();
-        assert!(damaged_metadata);
-        assert_eq!(author.as_deref(), Some("example_user"));
+        assert!(inputs.damaged_metadata);
+        assert_eq!(inputs.author.as_deref(), Some("example_user"));
 
         std::fs::write(&media, b"modified").unwrap();
         let error =
