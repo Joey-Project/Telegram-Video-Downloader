@@ -1,5 +1,0 @@
-node_modules/
-.wrangler/
-.wrangler-build/
-worker-configuration.d.ts
-!migrations/*.sql

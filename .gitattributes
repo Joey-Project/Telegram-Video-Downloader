@@ -1,3 +1,0 @@
-vendor/single-file-cli/** linguist-vendored
-vendor/single-file-cli/build.sh -linguist-vendored
-vendor/single-file-cli/VENDORING.md -linguist-vendored
