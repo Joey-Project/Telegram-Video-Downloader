@@ -6,10 +6,28 @@
 
 """Extractors for https://ganknow.com/"""
 
+from urllib.parse import urlsplit, urlunsplit
+
 from .common import Extractor, Message
 from .. import text
 
 BASE_PATTERN = r"(?:https?://)?(?:www\.)?ganknow\.com"
+
+
+def _append_googleusercontent_size(url):
+    try:
+        parts = urlsplit(url)
+        hostname = parts.hostname
+        _ = parts.port  # Validate any explicitly supplied port.
+    except (TypeError, ValueError):
+        return url
+
+    if (parts.scheme not in ("http", "https") or not hostname or
+            not hostname.endswith(".googleusercontent.com") or
+            not parts.path):
+        return url
+
+    return urlunsplit(parts._replace(path=parts.path + "=s0"))
 
 
 class GanknowExtractor(Extractor):
@@ -71,9 +89,8 @@ class GanknowExtractor(Extractor):
                     self.log.warning("%s: No URL for media %s",
                                      post["id"], media["id"])
                     continue
-            elif media.get("type") == "image" and \
-                    ".googleusercontent.com/" in url:
-                url += "=s0"
+            elif media.get("type") == "image":
+                url = _append_googleusercontent_size(url)
 
             files.append({
                 "url"          : url,

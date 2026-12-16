@@ -89,7 +89,7 @@ def main():
         # environment variables
         if env := config.getg("environment"):
             if env.__class__ is dict:
-                env = env.dicts()
+                env = env.items()
             environ = os.environ
             if config.getg("environment-expand", True):
                 for key, value in env:
@@ -443,10 +443,10 @@ Entries:
                         return getattr(exc, "code", 128)
 
             if args.server and not nourls and input_manager.urls:
-                return server.send([
+                return 0 if server.send([
                     url[0] if url.__class__ is tuple else url
                     for url in input_manager.urls
-                ])
+                ]) else 1
 
             pformat = config.get(("output",), "progress", True)
             if pformat and args.loglevel < logging.ERROR and (

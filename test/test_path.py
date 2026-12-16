@@ -403,6 +403,21 @@ class TestPathOptions(TestPath):
         self.assertNotEqual(pfmt.realdirectory, "../bar/.././baz/")
         self.assertEqual(pfmt.realdirectory, "../bar/․․/․/baz/")
 
+    def test_option_pathsubl_empty(self):
+        config.setg("directory", ["{foo}", "{foolist:I}"])
+        config.setg("base-directory", "")
+        config.setg("path-subl", {})
+
+        data = {"foo": "..", "foolist": ["bar", "..", ".", "baz"]}
+        pfmt = self._pfmt(data, kwdict=True)
+        self.assertEqual(pfmt.sublist, {})
+        self.assertEqual(pfmt.realdirectory, "../bar/.././baz/")
+
+        config.setg("path-sub", {"..": "ddot"})
+        pfmt = self._pfmt(data, kwdict=True)
+        self.assertEqual(pfmt.sublist, {"..": "ddot"})
+        self.assertEqual(pfmt.realdirectory, "ddot/bar/ddot/./baz/")
+
     def test_option_pathsubl_custom(self):
         config.setg("directory", ["{foo}", "{foolist:I}"])
         config.setg("base-directory", "")
