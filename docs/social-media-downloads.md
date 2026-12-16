@@ -4,26 +4,53 @@
 
 也可直接发送 Instagram App 生成的 `/share/…`、`/share/p/…` 或 `/share/reel/…` 链接。Mac 会先解析到帖子或 Reel 的正规地址，再按该内容类型下载和归档。分享链接若要求登录才能解析，请发送帖子或 Reel 的直接链接。重试发送已归档的文件时可复用原任务记录。
 
-预览卡缺少主图或头像、或者整张卡无法生成时，Bot 仍回复原文件，并为已完成的任务附上一份 `instagram-preview.log`。日志记录失败阶段和错误类别。发送 `/preview <任务 ID>` 可用归档原件重新渲染并单独发送预览卡。任务 ID 可在诊断附件的说明或 `/queue history` 中找到。旧归档的预览文案可能限于文件名和任务记录中可恢复的信息。
+下载成功后 Bot 会回复原文件。预览渲染、素材处理或归档预览元数据实际失败时，才会附上 `instagram-preview.log`，记录失败阶段和错误类别。来源缺少可选配字或头像身份时会照常生成卡片。发送 `/preview <任务 ID>` 可用归档原件重新渲染并单独发送预览卡。任务 ID 可在诊断附件的说明或 `/queue history` 中找到。旧归档的预览文案可能限于文件名和任务记录中可恢复的信息。
 
 发送 `/story https://www.instagram.com/USERNAME/` 可下载该账号当前可见的所有活跃 Story，适合没有单条分享链接的情况。Bot 会用 Mac 上配置的 Instagram 会话读取该账号的 Story，并将原文件和每条 Story 的预览卡回复到这条指令。每次最多处理 100 条，超限会报错。直接发送主页链接仍会下载头像。
 
 ## Mac 配置
 
 - 将 Telegram 的 allowed_chat_ids 配置为一个私聊用户 ID，allow_all_chats 设为 false。
-- 配置 [tools] 中的 yt_dlp 和 gallery_dl。Instagram 使用 gallery-dl 1.32.21 验证过的浏览器 Cookie 读取和提取能力。LaunchAgent 可使用这两个工具及 FFmpeg 的绝对路径。
+- 配置 `[tools]` 中的 `yt_dlp` 和 `gallery_dl`。建议按下文从本仓库的 gallery-dl subtree 安装 Instagram 提取器。LaunchAgent 可使用这两个工具及 FFmpeg 的绝对路径。
 - Instagram 会话从 ~/.config/telegram-video-downloader/instagram-profiles.json 读取。文件权限为 0600，父目录为 0700。配置 primary 和可选 fallback 各自的 cookies_from_browser，值的格式为 chrome:/absolute/path/to/Chrome/Profile。使用独立浏览器目录完成登录。Bot 优先使用 primary。遇到账号访问或登录问题时试 fallback。用户端限流会直接报告。
 - 回传复用当前 Bot 的 token，以及 ~/.config/telegram-video-downloader/mtproto.json 中的应用凭据和固定安装目录中的私有 Music Python Runtime。参见 [运行时安装](macos-music-automation.md)。Music 自动导入开关可以保持关闭。Cloudflare 接收原始 Telegram 更新，下载和发送文件均在 Mac 执行。
 - 上传最多使用 4000 个 512 KiB 分片，即 2,097,152,000 字节，约 2 GB。超过上限时仍可在 Mac 取用原文件。见 [Telegram 文件上传文档](https://core.telegram.org/api/files)。
+
+## 安装固定版本的 gallery-dl
+
+`vendor/gallery-dl` 是 [JoeyTeng/gallery-dl](https://github.com/JoeyTeng/gallery-dl/tree/telegram-video-downloader) 的 subtree，基于上游 `v1.32.21`。它包含逐图配字、Story 配字和 macOS Chromium Cookie 兼容补丁，并保留了上游的许可证。运行时从当前 Bot checkout 的固定源码安装。
+
+```sh
+ig_runtime="$HOME/.local/lib/telegram-video-downloader/libexec/gallery-dl-1.32.21+tvd.1"
+uv venv "$ig_runtime"
+uv pip install --reinstall-package gallery-dl --python "$ig_runtime/bin/python" ./vendor/gallery-dl
+"$ig_runtime/bin/gallery-dl" --version
+```
+
+让 `[tools]` 中的两个路径指向同一个环境，直接下载和会话备份恢复就会使用同一版本。
+
+```toml
+[tools]
+gallery_dl = "~/.local/lib/telegram-video-downloader/libexec/gallery-dl-1.32.21+tvd.1/bin/gallery-dl"
+instagram_session_python = "~/.local/lib/telegram-video-downloader/libexec/gallery-dl-1.32.21+tvd.1/bin/python"
+```
+
+更新时先在 fork 的 `telegram-video-downloader` 分支整合上游变动，再将验证后的提交导入本仓库。将对应 fork 的提交 SHA 设为 `gallery_dl_commit` 后运行下列命令，保持 subtree 与 fork 的目录树一致。若使用 squash merge，合并提交需保留 `git-subtree-dir` 和 `git-subtree-split` trailers。
+
+```sh
+git subtree pull --prefix=vendor/gallery-dl git@github.com:JoeyTeng/gallery-dl.git "$gallery_dl_commit" --squash
+```
+
+本项目从 subtree 构建 Python 包。每次切换源码版本时，更新 fork 的 `gallery_dl/version.py` 里的版本号和安装说明里的运行时目录。
 
 ## Instagram 登录备份与恢复
 
 启用会话辅助运行时后，下载失败时 Bot 会检查对应的 Chrome profile。队列错误会注明本机会话缺失或过期、Instagram 明确要求重新登录，或本机无法验证会话。普通提取器异常仍以原错误为准。确认登录问题且暂存目录为空时，Bot 会先用对应账号的备份副本重试一次，再应用现有的备用账号策略。
 
-备份或检查请使用装有 `gallery-dl` 的 Python 3.10 或更新版本。通过 uv 安装 `gallery-dl` 的 Mac 通常可以运行以下命令。其他安装方式可以在 `[tools]` 配置 `instagram_session_python`。`status` 和 `check-backup` 检查本机能否读取尚未过期的会话，服务端可用性可用下面的模拟提取验证。
+备份或检查请使用装有 `gallery-dl` 的 Python 3.10 或更新版本。用 `[tools].instagram_session_python` 指定的解释器运行以下命令。`status` 和 `check-backup` 检查本机能否读取尚未过期的会话，服务端可用性可用下面的模拟提取验证。
 
 ```sh
-ig_python="$HOME/.local/share/uv/tools/gallery-dl/bin/python"
+ig_python="$HOME/.local/lib/telegram-video-downloader/libexec/gallery-dl-1.32.21+tvd.1/bin/python"
 "$ig_python" scripts/instagram_session.py status primary
 "$ig_python" scripts/instagram_session.py backup primary
 "$ig_python" scripts/instagram_session.py check-backup primary
@@ -56,7 +83,9 @@ social_archive_dir = "~/Pictures/.telegram-video-downloader-social"
 
 Instagram 帖子的高清归档卡将发布者和头像放在主图上方，在主图下完整展开帖文，保留原有换行和段落。每条 Story 生成独立的 9:16 归档卡，保留完整画面，上沿以白色文字叠加用户名、时间和音乐信息。顶部白色进度条表示这一条在本次归档中的位置。发布时间按来源的绝对时间显示为 `YYYY-MM-DD HH:mm:ss UTC`，Story 使用自己的发布时间，缺失时省略。来源提供音乐标题与艺人时，卡片会显示这两个字段。提取器提供独立媒体配字时，对应图片后的预览卡也会保留该配字。预览优先生成 HEIC，编码不可用时使用高质量 JPEG，作为可保存的图像文件放在回复里，也保存在任务的 .instagram-previews 子目录中。若 Bot 在渲染 Story 预览时中断，从 /queue 重试可直接发送已校验的原件，即使 Story 已过期。
 
-下载 Instagram 轮播帖子时，Bot 使用随程序附带的 gallery-dl 提取器扩展，按媒体 ID 保留每个轮播子项的原生配字。有独立配字的图片或视频会在原件后附上一张对应的卡片。整帖正文仍显示在帖子预览中。仅有无障碍描述的子项沿用普通原件回复。此扩展支持 gallery-dl 1.32.21 的 PyPI 安装包和 GitHub 标签源码，其他版本沿用普通下载。
+提取器会按媒体 ID 保留每个轮播子项的原生配字。有独立配字的图片或视频会在原件后附上一张对应卡片。旧配置若仍使用上游 gallery-dl 1.32.21，Bot 会继续为轮播加载原有兼容扩展。
+
+固定版本的提取器另外会保存 Instagram 在单条 Story 元数据中返回的作者配字。预览卡左下方会叠加配字气泡，完整文本保存在归档的私有预览元数据中，供 `/preview` 重渲染。视频和图片原件仍按原样保存。旧归档如果此前没有存到配字，仅凭原件无法补齐。
 
 帖子预览优先使用 Instagram 随帖子提供的作者头像，取不到时再按用户名查询。头像只在生成卡片时临时保存。
 
