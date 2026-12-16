@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 
-# Copyright 2022-2025 Mike Fährmann
+# Copyright 2022-2026 Mike Fährmann
 #
 # This program is free software; you can redistribute it and/or modify
 # it under the terms of the GNU General Public License version 2 as
@@ -78,13 +78,19 @@ def load_cookies_firefox(browser_name, profile=None,
         sql = f"{sql} WHERE ( {' ) AND ( '.join(conditions)} )"
 
     with DatabaseConnection(path) as db:
+        version = db.execute('PRAGMA user_version;').fetchone()[0]
+        _log_debug("Cookies database version: %s", version)
+        ms = (version >= 16)
+        rest = {}
+
         cookies = [
             Cookie(
                 0, name, value, None, False,
                 domain, True if domain else False,
                 domain[0] == "." if domain else False,
-                path, True if path else False, secure, expires,
-                False, None, None, {},
+                path, True if path else False, secure,
+                (expires / 1000) if ms and expires is not None else expires,
+                False, None, None, rest,
             )
             for name, value, domain, path, secure, expires in db.execute(
                 sql, parameters)
@@ -167,6 +173,8 @@ def load_cookies_chromium(browser_name, profile=None,
         decryptor = _chromium_cookie_decryptor(
             config["directory"], config["keyring"], keyring, meta_version)
 
+        rest = {}
+        offset = 11_644_473_600
         cookies = []
         for domain, name, value, enc_value, path, expires, secure in rows:
 
@@ -181,7 +189,7 @@ def load_cookies_chromium(browser_name, profile=None,
 
             if expires:
                 # https://stackoverflow.com/a/43520042
-                expires = int(expires) // 1000000 - 11644473600
+                expires = int(expires / 1_000_000) - offset
             else:
                 expires = None
 
@@ -194,7 +202,7 @@ def load_cookies_chromium(browser_name, profile=None,
                 domain, True if domain else False,
                 domain[0] == "." if domain else False,
                 path, True if path else False, secure, expires,
-                False, None, None, {},
+                False, None, None, rest,
             ))
 
     if failed_cookies > 0:
@@ -220,7 +228,7 @@ def _firefox_cookies_database(browser_name, profile=None, container=None):
         search_root = profile
     else:
         search_root = _firefox_browser_directory(browser_name)
-        if isinstance(search_root, str):
+        if search_root.__class__ is str:
             search_root = os.path.join(search_root, profile)
         else:
             search_root = [os.path.join(dir, profile) for dir in search_root]
@@ -254,12 +262,20 @@ def _firefox_cookies_database(browser_name, profile=None, container=None):
             identities = ()
 
         for context in identities:
-            if container == context.get("name") or container == text.extr(
-                    context.get("l10nID", ""), "userContext", ".label"):
-                container_id = context["userContextId"]
-                break
+            if c := context.get("name"):
+                if c == container:
+                    break
+            elif c := context.get("l10nId"):
+                if c.startswith("user-context-") and c[13:] == container:
+                    break
+                if c.rpartition("-")[2] == container:
+                    break
+            elif c := context.get("l10nID"):
+                if text.extr(c, "userContext", ".label") == container:
+                    break
         else:
             raise ValueError(f"Unable to find Firefox container '{container}'")
+        container_id = context["userContextId"]
         _log_debug("Only loading cookies from container '%s' (ID %s)",
                    container, container_id)
 
@@ -287,9 +303,9 @@ def _firefox_browser_directory(browser_name):
         }[browser_name]
     else:
         home = os.path.expanduser("~")
+        config = (os.environ.get("XDG_CONFIG_HOME") or
+                  os.path.expanduser("~/.config"))
         if browser_name == "firefox":
-            config = (os.environ.get("XDG_CONFIG_HOME") or
-                      os.path.expanduser("~/.config"))
             return (
                 # versions >= 147
                 join(config, "mozilla/firefox"),
@@ -301,7 +317,10 @@ def _firefox_browser_directory(browser_name):
                 # Snap
                 home + "/snap/firefox/common/.mozilla/firefox",
             )
-        return f"{home}/.{browser_name}"
+        return (
+            join(config, browser_name),
+            f"{home}/.{browser_name}",
+        )
 
 
 # --------------------------------------------------------------------
@@ -409,14 +428,19 @@ def _webkit_parse_cookies_record(data, cookies, host=None):
 # chromium
 
 def _chromium_cookies_database(profile, config):
-    if profile is None:
+    if not profile:
         search_root = config["directory"]
     elif _is_path(profile):
         search_root = profile
         config["directory"] = (os.path.dirname(profile)
                                if config["profiles"] else profile)
     elif config["profiles"]:
-        search_root = os.path.join(config["directory"], profile)
+        search_root = config["directory"]
+        if search_root.__class__ is str:
+            search_root = _chromium_profile(search_root, profile)
+        else:
+            search_root = [_chromium_profile(dir, profile)
+                           for dir in search_root]
     else:
         _log_warning("%s does not support profiles", config["browser"])
         search_root = config["directory"]
@@ -428,6 +452,21 @@ def _chromium_cookies_database(profile, config):
     return path
 
 
+def _chromium_profile(directory, profile):
+    state = os.path.join(directory, "Local State")
+    try:
+        with open(state, encoding="utf-8") as fp:
+            cache = util.json_loads(fp.read())["profile"]["info_cache"]
+        for dir, data in cache.items():
+            if profile == data["name"]:
+                profile = dir
+                break
+    except Exception as exc:
+        _log_debug("Error while searching profile '%s' (%s: %s)",
+                   profile, exc.__class__.__name__, exc)
+    return os.path.join(directory, profile)
+
+
 def _chromium_browser_settings(browser_name):
     # https://chromium.googlesource.com/chromium
     # /src/+/HEAD/docs/user_data_dir.md
@@ -437,8 +476,10 @@ def _chromium_browser_settings(browser_name):
         appdata_local = os.path.expandvars("%LOCALAPPDATA%")
         appdata_roaming = os.path.expandvars("%APPDATA%")
         browser_dir = {
-            "brave"   : join(appdata_local,
-                             R"BraveSoftware\Brave-Browser\User Data"),
+            "brave"   : (join(appdata_local,
+                              R"BraveSoftware\Brave-Browser\User Data"),
+                         join(appdata_local,
+                              R"BraveSoftware\Brave-Origin\User Data")),
             "chrome"  : join(appdata_local, R"Google\Chrome\User Data"),
             "chromium": join(appdata_local, R"Chromium\User Data"),
             "edge"    : join(appdata_local, R"Microsoft\Edge\User Data"),
@@ -450,7 +491,8 @@ def _chromium_browser_settings(browser_name):
     elif sys.platform == "darwin":
         appdata = os.path.expanduser("~/Library/Application Support")
         browser_dir = {
-            "brave"   : join(appdata, "BraveSoftware/Brave-Browser"),
+            "brave"   : (join(appdata, "BraveSoftware/Brave-Browser"),
+                         join(appdata, "BraveSoftware/Brave-Origin")),
             "chrome"  : join(appdata, "Google/Chrome"),
             "chromium": join(appdata, "Chromium"),
             "edge"    : join(appdata, "Microsoft Edge"),
@@ -463,7 +505,8 @@ def _chromium_browser_settings(browser_name):
         config = (os.environ.get("XDG_CONFIG_HOME") or
                   os.path.expanduser("~/.config"))
         browser_dir = {
-            "brave"   : join(config, "BraveSoftware/Brave-Browser"),
+            "brave"   : (join(config, "BraveSoftware/Brave-Browser"),
+                         join(config, "BraveSoftware/Brave-Origin")),
             "chrome"  : join(config, "google-chrome"),
             "chromium": join(config, "chromium"),
             "edge"    : join(config, "microsoft-edge"),
@@ -614,8 +657,9 @@ class MacChromiumCookieDecryptor(ChromiumCookieDecryptor):
 
     def _decrypt_value(self, ciphertext, key):
         block_size = aes.BLOCK_SIZE_BYTES
-        if len(ciphertext) < self._offset + block_size or \
-                len(ciphertext) % block_size:
+        if (
+                len(ciphertext) < self._offset + block_size or
+                len(ciphertext) % block_size):
             return None
         try:
             plaintext = aes.aes_cbc_decrypt_bytes(
@@ -626,8 +670,9 @@ class MacChromiumCookieDecryptor(ChromiumCookieDecryptor):
         if not plaintext:
             return None
         padding = plaintext[-1]
-        if not 1 <= padding <= block_size or \
-                plaintext[-padding:] != bytes((padding,)) * padding:
+        if (
+                not 1 <= padding <= block_size or
+                plaintext[-padding:] != bytes((padding,)) * padding):
             return None
 
         plaintext = plaintext[:-padding]
@@ -1093,6 +1138,8 @@ def pbkdf2_sha1(password, salt, iterations, key_length):
 
 def _decrypt_aes_cbc(ciphertext, key, offset=0,
                      initialization_vector=b" " * 16):
+    if not ciphertext:
+        return ""
     plaintext = aes.unpad_pkcs7(aes.aes_cbc_decrypt_bytes(
         ciphertext, key, initialization_vector))
     if offset:
@@ -1104,6 +1151,8 @@ def _decrypt_aes_cbc(ciphertext, key, offset=0,
 
 
 def _decrypt_aes_gcm(ciphertext, key, nonce, authentication_tag, offset=0):
+    if not ciphertext:
+        return ""
     try:
         plaintext = aes.aes_gcm_decrypt_and_verify_bytes(
             ciphertext, key, authentication_tag, nonce)
@@ -1151,7 +1200,7 @@ def _decrypt_windows_dpapi(ciphertext):
 
 
 def _find_most_recently_used_file(roots, filename):
-    if isinstance(roots, str):
+    if roots.__class__ is str:
         roots = (roots,)
 
     # if the provided root points to an exact profile path

@@ -33,6 +33,9 @@
     --windows-filenames         Force filenames to be Windows-compatible
     -X, --extractors PATH       Load external extractors from PATH
     --compat                    Restore legacy 'category' names
+    -S, --server                Enable server mode. Send input URLs to a
+                                gallery-dl server or create an IPC server when
+                                no input URLs are given
 
 ## Update Options:
     -U, --update                Update to the latest version
@@ -146,6 +149,7 @@
     --config-type TYPE          Set filetype of default configuration files
                                 (json, yaml, toml)
     --config-ignore             Do not load default configuration files
+    --config-strict             Exit on invalid default configuration files
     --config-create             Create a basic configuration file
     --config-status             Show configuration file status
     --config-open               Open configuration file in external application

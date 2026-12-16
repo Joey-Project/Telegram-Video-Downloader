@@ -12,7 +12,7 @@ import logging
 from . import version, config, option, output, extractor, job, util, exception
 
 __author__ = "Mike Fährmann"
-__copyright__ = "Copyright 2014-2025 Mike Fährmann"
+__copyright__ = "Copyright 2014-2026 Mike Fährmann"
 __license__ = "GPLv2"
 __maintainer__ = "Mike Fährmann"
 __email__ = "mike_faehrmann@web.de"
@@ -32,6 +32,8 @@ def main():
             except Exception as exc:
                 config.log.error(exc)
         if args.config_load:
+            if args.config_strict:
+                os.environ["GDL_CONFIG_STRICT"] = "1"
             config.load()
         if args.configs_extra:
             config.load(args.configs_extra, strict=True)
@@ -48,7 +50,7 @@ def main():
             config.load(args.configs_toml, strict=True, loads=toml.loads)
         if not args.colors:
             output.ANSI = False
-            config.set((), "colors", False)
+            config.setg("colors", False)
             if util.WINDOWS:
                 config.set(("output",), "ansi", False)
         if args.filename:
@@ -57,16 +59,16 @@ def main():
                 filename = "{filename}.{extension}"
             elif filename.startswith("\\f"):
                 filename = f"\f{filename[2:]}"
-            config.set((), "filename", filename)
+            config.setg("filename", filename)
         if args.directory is not None:
-            config.set((), "base-directory", args.directory)
-            config.set((), "directory", ())
+            config.setg("base-directory", args.directory)
+            config.setg("directory", ())
         if args.postprocessors:
-            config.set((), "postprocessors", args.postprocessors)
+            config.setg("postprocessors", args.postprocessors)
         if args.abort:
-            config.set((), "skip", "abort:" + args.abort)
+            config.setg("skip", "abort:" + args.abort)
         if args.terminate:
-            config.set((), "skip", "terminate:" + args.terminate)
+            config.setg("skip", "terminate:" + args.terminate)
         if args.cookies_from_browser:
             browser, _, profile = args.cookies_from_browser.partition(":")
             browser, _, keyring = browser.partition("+")
@@ -76,19 +78,33 @@ def main():
                 profile = None
             else:
                 profile, _, container = profile.partition("::")
-            config.set((), "cookies", (
-                browser, profile, keyring, container, domain))
+            config.setg("cookies", [
+                browser, profile, keyring, container, domain])
+            config.setg("cookies-select", None)
         if args.options_pp:
-            config.set((), "postprocessor-options", args.options_pp)
+            config.setg("postprocessor-options", args.options_pp)
         for opts in args.options:
             config.set(*opts)
 
+        # environment variables
+        if env := config.getg("environment"):
+            if env.__class__ is dict:
+                env = env.dicts()
+            environ = os.environ
+            if config.getg("environment-expand", True):
+                for key, value in env:
+                    environ[key] = util.expand_path(value)
+            else:
+                for key, value in env:  # faster than '.update()'
+                    environ[key] = value
+
         output.configure_standard_streams()
+        output.configure_units()
 
         # signals
-        if signals := config.get((), "signals-ignore"):
+        if signals := config.getg("signals-ignore"):
             import signal
-            if isinstance(signals, str):
+            if signals.__class__ is str:
                 signals = signals.split(",")
             for signal_name in signals:
                 signal_num = getattr(signal, signal_name, None)
@@ -97,7 +113,7 @@ def main():
                 else:
                     signal.signal(signal_num, signal.SIG_IGN)
 
-        if signals := config.get((), "signals-actions"):
+        if signals := config.getg("signals-actions"):
             from . import actions
             actions.parse_signals(signals)
 
@@ -117,28 +133,32 @@ def main():
             output.ANSI = True
 
         # filter environment
-        filterenv = config.get((), "filters-environment", True)
+        filterenv = config.getg("filters-environment", True)
         if filterenv is True:
             pass
         elif not filterenv:
             util.compile_expression = util.compile_expression_raw
-        elif isinstance(filterenv, str):
+        elif filterenv.__class__ is str:
             if filterenv == "raw":
                 util.compile_expression = util.compile_expression_raw
             elif filterenv.startswith("default"):
                 util.compile_expression = util.compile_expression_defaultdict
 
         # format string options
-        if not config.get((), "format-operator-dot", True):
+        if not config.getg("format-operator-dot", True):
             from . import formatter
             formatter._attrgetter = formatter.operator.attrgetter
-        if separator := config.get((), "format-separator"):
+        if separator := config.getg("format-separator"):
             from . import formatter
             formatter._SEPARATOR = separator
 
         # eval globals
-        if path := config.get((), "globals"):
+        if path := config.getg("globals"):
             util.GLOBALS.update(util.import_file(path).__dict__)
+
+        # symlinks
+        if config.getg("follow-symlinks"):
+            util.SYMLINKS = True
 
         # loglevels
         output.configure_logging(args.loglevel)
@@ -160,15 +180,22 @@ def main():
             log.debug("Python %s - %s",
                       platform.python_version(), platform.platform())
             try:
-                log.debug("requests %s - urllib3 %s",
+                import certifi
+                certifi_version = " - certifi " + certifi.__version__
+            except Exception:
+                certifi_version = ""
+
+            try:
+                log.debug("requests %s - urllib3 %s%s",
                           requests.__version__,
-                          requests.packages.urllib3.__version__)
+                          requests.packages.urllib3.__version__,
+                          certifi_version)
             except AttributeError:
                 pass
 
             log.debug("Configuration Files %s", config._files)
 
-        if args.cache_file:
+        if args.cache_file is not None:
             config.set(("cache",), "file", args.cache_file)
 
         if args.cache_status:
@@ -210,7 +237,7 @@ def main():
 File:
   {cache.path()}
 Size:
-  {util.format_value(size)}
+  {output.format_bytes(size)}
 Entries:
 """)
             for key, cnt in sorted(cnts.items(), key=lambda i: (-i[1], i[0])):
@@ -256,7 +283,7 @@ Entries:
             after = os.stat(path).st_size
             if before - after:
                 cache.log.info("Reduced database size by %s bytes",
-                               util.format_value(before - after))
+                               output.format_bytes(before - after))
             return 0
 
         if args.config:
@@ -283,7 +310,7 @@ Entries:
         # extractor modules
         modules = config.get(("extractor",), "modules")
         if modules is not None:
-            if isinstance(modules, str):
+            if modules.__class__ is str:
                 modules = modules.split(",")
             extractor.modules = modules
 
@@ -298,14 +325,24 @@ Entries:
             modules = []
 
             for source in sources:
-                if source:
+                if source.__class__ is str:
                     path = util.expand_path(source)
                     try:
-                        files = os.listdir(path)
+                        files = [name[:-3] for name in os.listdir(path)
+                                 if name.endswith(".py")]
                         modules.append(extractor._modules_path(path, files))
                     except Exception as exc:
                         log.warning("Unable to load modules from %s (%s: %s)",
                                     path, exc.__class__.__name__, exc)
+                elif source.__class__ is dict:
+                    path = util.expand_path(source["from"])
+                    files = source["import"]
+                    try:
+                        modules.append(extractor._modules_path(path, files))
+                    except Exception as exc:
+                        log.warning("Unable to load modules [%s] "
+                                    "from %s (%s: %s)",
+                                    files, path, exc.__class__.__name__, exc)
                 else:
                     modules.append(extractor._modules_internal())
 
@@ -341,20 +378,25 @@ Entries:
                 ))
 
         else:
-            if input_files := config.get((), "input-files"):
+            if input_files := config.getg("input-files"):
                 for input_file in input_files:
-                    if isinstance(input_file, str):
+                    if input_file.__class__ is str:
                         input_file = (input_file, None)
                     args.input_files.append(input_file)
 
-            if not args.urls and not args.input_files:
-                if args.cookies_from_browser or config.interpolate(
-                        ("extractor",), "cookies"):
-                    args.urls.append("noop")
+            nourls = (not args.urls and not args.input_files)
+            if not args.server:
+                if nourls:
+                    if args.cookies_from_browser or config.interpolate(
+                            ("extractor",), "cookies"):
+                        args.urls.append("noop")
+                    else:
+                        parser.error(
+                            "The following arguments are required: URL\n"
+                            "Use 'gallery-dl --help' to get a list of all "
+                            "options.")
                 else:
-                    parser.error(
-                        "The following arguments are required: URL\nUse "
-                        "'gallery-dl --help' to get a list of all options.")
+                    args.server = config.get(("server",), "enabled", False)
 
             if args.list_urls:
                 jobtype = job.UrlJob
@@ -367,7 +409,11 @@ Entries:
             else:
                 jobtype = args.jobtype or job.DownloadJob
 
-            input_manager = InputManager()
+            if args.server:
+                from . import server
+                input_manager = server.start() if nourls else InputManager()
+            else:
+                input_manager = InputManager()
             input_manager.log = input_log = logging.getLogger("inputfile")
 
             # unsupported file logging handler
@@ -396,9 +442,15 @@ Entries:
                         input_log.error(exc)
                         return getattr(exc, "code", 128)
 
+            if args.server and not nourls and input_manager.urls:
+                return server.send([
+                    url[0] if url.__class__ is tuple else url
+                    for url in input_manager.urls
+                ])
+
             pformat = config.get(("output",), "progress", True)
-            if pformat and len(input_manager.urls) > 1 and \
-                    args.loglevel < logging.ERROR:
+            if pformat and args.loglevel < logging.ERROR and (
+                    args.server or len(input_manager.urls) > 1):
                 input_manager.progress(pformat)
 
             if catmap := config.interpolate(("extractor",), "category-map"):
@@ -407,6 +459,7 @@ Entries:
                         "coomer"       : "coomerparty",
                         "kemono"       : "kemonoparty",
                         "turbo"        : "saint",
+                        "schalenetwork": "koharu",
                         "naver-blog"   : "naver",
                         "naver-chzzk"  : "chzzk",
                         "naver-webtoon": "naverwebtoon",
@@ -425,7 +478,7 @@ Entries:
                 try:
                     log.debug("Starting %s for '%s'", jobtype.__name__, url)
 
-                    if isinstance(url, ExtendedUrl):
+                    if url.__class__ is ExtendedUrl:
                         for opts in url.gconfig:
                             config.set(*opts)
                         with config.apply(url.lconfig):
@@ -633,6 +686,8 @@ class InputManager():
         try:
             with open(path_tmp, "w", encoding="utf-8") as fp:
                 fp.writelines(lines)
+            if util.SYMLINKS and os.path.islink(path):
+                path = os.path.realpath(path)
             os.replace(path_tmp, path)
         except Exception as exc:
             self.log.warning(
@@ -657,7 +712,7 @@ class InputManager():
         except IndexError:
             raise StopIteration
 
-        if isinstance(url, tuple):
+        if url.__class__ is tuple:
             self._item = url
             url = url[0]
         else:

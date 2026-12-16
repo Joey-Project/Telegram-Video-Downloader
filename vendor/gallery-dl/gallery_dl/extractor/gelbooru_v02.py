@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 
-# Copyright 2021-2025 Mike Fährmann
+# Copyright 2021-2026 Mike Fährmann
 #
 # This program is free software; you can redistribute it and/or modify
 # it under the terms of the GNU General Public License version 2 as
@@ -22,11 +22,21 @@ class GelbooruV02Extractor(booru.BooruExtractor):
         self.root_api = self.config_instance("root-api") or self.root
 
     def _init(self):
-        self.api_key = self.config("api-key")
-        self.user_id = self.config("user-id")
+        if api_key := self.config("api-key"):
+            if "&" in api_key:
+                creds = text.parse_query(api_key)
+                self.api_key = creds["api_key"]
+                self.user_id = creds["user_id"]
+            else:
+                self.api_key = api_key
+                self.user_id = self.config("user-id")
+        else:
+            self.api_key = self.user_id = None
 
         if self.category == "rule34":
             self._file_url = self._file_url_rule34
+        elif self.category == "hypnohub":
+            self._file_url = self._file_url_hypnohub
 
     def import_blacklist(self):
         url = self.root + "/index.php?page=account&s=options"
@@ -35,8 +45,9 @@ class GelbooruV02Extractor(booru.BooruExtractor):
         return (tags[tags.find(">")+1:]).split()
 
     def _api_request(self, params):
-        params["api_key"] = self.api_key
-        params["user_id"] = self.user_id
+        if self.api_key is not None:
+            params["api_key"] = self.api_key
+            params["user_id"] = self.user_id
 
         url = self.root_api + "/index.php?page=dapi&s=post&q=index"
         root = self.request_xml(url, params=params)
@@ -125,6 +136,10 @@ class GelbooruV02Extractor(booru.BooruExtractor):
             post["file_url"] = url = "https://wimg." + path
 
         return url
+
+    def _file_url_hypnohub(self, post):
+        url = post["file_url"]
+        return f"{url[:20]}/{url[20:]}"
 
     def _prepare(self, post):
         post["tags"] = post["tags"].strip()

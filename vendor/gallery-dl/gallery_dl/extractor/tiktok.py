@@ -10,7 +10,6 @@ from .common import Extractor, Message, Dispatch
 from .. import text, util, ytdl
 import functools
 import itertools
-import binascii
 import hashlib
 import random
 import time
@@ -47,7 +46,7 @@ class TiktokExtractor(Extractor):
         self.subtitle_langs = None
 
         if self.subtitles and self.subtitles != "all":
-            if self.subtitles is True or not isinstance(self.subtitles, str):
+            if self.subtitles is True or self.subtitles.__class__ is not str:
                 self.subtitles = "ASR"
 
             known_sources = {"ASR", "MT", "LC"}
@@ -164,7 +163,7 @@ class TiktokExtractor(Extractor):
         challenge_attempt = False
         while True:
             try:
-                response = self.request(url)
+                response = self.request(url, headers=generate_headers())
                 if response.history and "/login" in response.url:
                     raise self.exc.AuthorizationError(
                         "HTTP redirect to login page "
@@ -247,11 +246,11 @@ class TiktokExtractor(Extractor):
 
     def _solve_challenge(self, html):
         cs = text.extr(text.extr(html, 'id="cs"', '>'), 'class="', '"')
-        c = util.json_loads(binascii.a2b_base64(cs + "==").decode())
+        c = util.json_loads(util.b64decode(cs + "=="))
 
         # find index of expected digest
-        expected = binascii.a2b_base64(c["v"]["c"] + "==")
-        base = hashlib.sha256(binascii.a2b_base64(c["v"]["a"] + "=="))
+        expected = util.b64rdecode(c["v"]["c"] + "==")
+        base = hashlib.sha256(util.b64rdecode(c["v"]["a"] + "=="))
         for idx in range(1_000_000):
             test = base.copy()
             test.update(str(idx).encode())
@@ -268,9 +267,9 @@ class TiktokExtractor(Extractor):
         # set cookie values
         domain = self.cookies_domain
         expires = int(time.time()) + 5
-        c["d"] = binascii.b2a_base64(str(idx).encode(), newline=False).decode()
-        v = binascii.b2a_base64(util.json_dumps(c).encode(), newline=False)
-        self.cookies.set(wci, v.decode(), domain=domain, expires=expires)
+        c["d"] = util.b64rencode(str(idx).encode()).decode()
+        v = util.b64rencode(util.json_dumps(c).encode()).decode()
+        self.cookies.set(wci, v, domain=domain, expires=expires)
         if rs:
             self.cookies.set(rci, rs, domain=domain, expires=expires)
 
@@ -332,10 +331,12 @@ class TiktokExtractor(Extractor):
         # This will include URLs pointing to the best quality videos.
         if "bitrateInfo" in video:
             bitrate_info = video["bitrateInfo"]
-            if not isinstance(bitrate_info, list):
+            if bitrate_info.__class__ is not list:
                 bitrate_info = [bitrate_info]
             bitrate_urls = {}
             for video_info in bitrate_info:
+                if video_info.get("Format", "").lower() == "dash":
+                    continue
                 play_addr = video_info["PlayAddr"]
                 width = text.parse_int(play_addr.get("Width"))
                 height = text.parse_int(play_addr.get("Height"))
@@ -944,7 +945,8 @@ class TiktokTimeCursor(TiktokPaginationCursor):
             elif not self.reverse and (new_cursor < self.cursor or no_cursor):
                 new_cursor = self.fallback_cursor(data)
         elif no_cursor:
-            raise self.exc.ExtractionError("Could not extract next cursor")
+            raise TiktokExtractor.exc.ExtractionError(
+                "Could not extract next cursor")
         self.cursor = new_cursor
         return not data.get(self.has_more_key, False)
 
@@ -1082,10 +1084,9 @@ class TiktokPaginationRequest:
                                                  set(incoming_items.keys()))
                     self.items.update(incoming_items)
                     if cursor:
-                        final_page_reached = cursor.next_page(data,
-                                                              final_parameters)
-                        exit_early = self.exit_early(extractor, url)
-                        if exit_early or final_page_reached:
+                        if self.exit_early(extractor, url):
+                            return True
+                        if cursor.next_page(data, final_parameters):
                             return True
                         # Continue to next page and reset tries counter.
                         break
@@ -1215,7 +1216,7 @@ class TiktokPaginationRequest:
                     cursor,
                     query_parameters
                 )
-                response = extractor.request(url)
+                response = extractor.request(url, headers=generate_headers())
                 return (util.json_loads(response.text), final_parameters)
             except ValueError:
                 if retries == 1:
@@ -1273,7 +1274,7 @@ class TiktokPaginationRequest:
             extractor.log.warning("%s: TikTok API keeps sending the same "
                                   "page. Taking measures to avoid an infinite "
                                   "loop", url)
-            raise self.exc.ExtractionError(
+            raise extractor.exc.ExtractionError(
                 "TikTok API keeps sending the same page")
 
 
@@ -1285,8 +1286,8 @@ class TiktokItemListRequest(TiktokPaginationRequest):
         self.exit_early_due_to_no_items = False
 
     def extract_items(self, data):
-        if "itemList" not in data:
-            if not data.get("hasMorePrevious", data.get("hasMore", False)):
+        if not data.get("itemList"):
+            if not self.items:
                 self.exit_early_due_to_no_items = True
             return {}
         return {item["id"]: item for item in data["itemList"]}
@@ -1517,6 +1518,8 @@ class TiktokStoryBatchItemListRequest(TiktokItemListRequest):
             return items
         for userStories in data["batchStoryItemLists"]:
             items.update(super().extract_items(userStories))
+        if items:
+            self.exit_early_due_to_no_items = False
         return items
 
 
@@ -1550,3 +1553,15 @@ class TiktokStoryUserListRequest(TiktokPaginationRequest):
     def generate_urls(self):
         return [(id, f"https://www.tiktok.com/@{name}")
                 for id, name in self.items.items()]
+
+
+def generate_headers(min_headers=3, max_headers=8):
+    """Randomize HTTP header fingerprint
+       in an attempt to avoid HTTP Error 403 blockage"""
+    def randletters(min, max):
+        return "".join(random.choices(
+            "bcdfghjklmnpqrstvwxz", k=random.randint(min, max)))
+    return {
+        randletters(8, 24): randletters(16, 32)
+        for _ in range(random.randint(min_headers, max_headers))
+    }

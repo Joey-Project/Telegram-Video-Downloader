@@ -9,7 +9,7 @@
 """Collection of extractors for various imagehosts"""
 
 from .common import Extractor, Message
-from .. import text
+from .. import text, dt
 
 
 class ImagehostImageExtractor(Extractor):
@@ -66,6 +66,8 @@ class ImagehostImageExtractor(Extractor):
             data = text.nameext_from_url(url)
         data["token"] = self.token
         data["post_url"] = self.page_url
+        data["_http_headers"] = {"Referer": self.page_url}
+
         data.update(self.metadata(page))
 
         if url.startswith("http:"):
@@ -102,22 +104,40 @@ class ImxtoImageExtractor(ImagehostImageExtractor):
             self.page_url = self.page_url.replace("img.yt", "imx.to")
 
     def get_info(self, page):
-        url, pos = text.extract(
-            page, '<div style="text-align:center;"><a href="', '"')
-        if not url:
+        for needle in (
+            '<a class="img-photo" href="',
+            '<div style="text-align:center;"><a href="',
+            'class="img-center"><a href="',
+            'class="centred img-full" src="',
+        ):
+            if img := text.extr(page, needle, '>'):
+                break
+        else:
             self.not_found()
-        filename, pos = text.extract(page, ' title="', '"', pos)
-        return url, filename or None
+
+        self.file_url = url = img[:img.find('"')]
+        filename = (text.extr(img, ' title="', '"') or
+                    text.extr(img, ' alt="', '"') or None)
+        return url, filename
 
     def metadata(self, page):
-        extr = text.extract_from(page, page.index("[ FILESIZE <"))
-        size = extr(">", "</span>").replace(" ", "")[:-1]
-        width, _, height = extr(">", " px</span>").partition("x")
+        extr = text.extract_from(page, page.index('class="img-meta'))
+        size = extr("<b>", "<")
+        width, _, height = extr("<b>", " px<").partition("&times;")
+
+        try:
+            _, y, m, d, _ = self.file_url.rsplit("/", 4)
+            date = dt.datetime(int(y), int(m), int(d))
+        except Exception as exc:
+            self.log.traceback(exc)
+            date = dt.NONE
+
         return {
-            "size"  : text.parse_bytes(size),
+            "size"  : text.parse_bytes(size.replace(" ", "")[:-1]),
             "width" : text.parse_int(width),
             "height": text.parse_int(height),
-            "hash"  : extr(">", "</span>"),
+            "hash"  : extr("<b>", "<"),
+            "date"  : date,
         }
 
 
@@ -130,10 +150,10 @@ class ImxtoGalleryExtractor(ImagehostImageExtractor):
 
     def items(self):
         page = self.request(self.page_url).text
-        title, pos = text.extract(page, '<div class="title', '<')
+        title, pos = text.extract(page, 'class="gal-title', '<')
         data = {
             "_extractor": ImxtoImageExtractor,
-            "title": text.unescape(title.partition(">")[2]).strip(),
+            "title": text.unescape(title[title.find(">")+1:]).strip(),
         }
 
         params = {"page": 1}
@@ -142,12 +162,24 @@ class ImxtoGalleryExtractor(ImagehostImageExtractor):
                 if "/i/" in url:
                     yield Message.Queue, url.strip("\"'"), data
 
-            if 'class="pagination' not in page or \
-                    'class="disabled">Last' in page:
-                return
+            if ' rel="next"' not in page:
+                break
 
             params["page"] += 1
             page = self.request(self.page_url, params=params).text
+
+
+class ImxtwImageExtractor(ImagehostImageExtractor):
+    """Extractor for single images from imx.bz"""
+    category = "imxtw"
+    pattern = (r"(?:https?://)?(?:www\.)?(imx\.(?:bz|tw)/(\w+))")
+    example = "https://imx.bz/ID"
+    _params = "complex"
+
+    def get_info(self, page):
+        url, pos = text.extract(page, '<br><img src="', '"')
+        alt, pos = text.extract(page, ' alt="', '"', pos)
+        return url, alt or None
 
 
 class AcidimgImageExtractor(ImagehostImageExtractor):
@@ -214,8 +246,10 @@ class ImagetwistImageExtractor(ImagehostImageExtractor):
         return self.request(self.page_url).cookies
 
     def get_info(self, page):
-        url     , pos = text.extract(page, '<img src="', '"')
-        if url and url.startswith("/imgs/"):
+        pos = page.find("</header>") + 1
+        url     , pos = text.extract(page, '<img src="', '"', pos)
+        if url is None or url.startswith("/imgs/") or \
+                'class="it-missing' in page:
             self.not_found()
         filename, pos = text.extract(page, ' alt="', '"', pos)
         return url, filename
@@ -236,24 +270,23 @@ class ImagetwistGalleryExtractor(ImagehostImageExtractor):
         page = self.request(url).text
 
         extr = text.extract_from(page)
+        title = extr('id="it-gallery-title"', "<")
         data = {
             "_extractor"   : ImagetwistImageExtractor,
-            "gallery_title": text.unescape(extr('page_main_title">', "<")),
+            "gallery_title": text.unescape(title[title.find(">")+1:]),
             "gallery_id"   : self.groups[2] or extr("&amp;fld_id=", "&"),
         }
         del extr
 
         while True:
-            gallery = text.extr(page, 'class="gallerys', "</div")
-            for path in text.extract_iter(gallery, ' href="', '"'):
-                yield Message.Queue, root + path, data
+            for url in text.extract_iter(
+                    page, 'class="it-pg__card" href="', '"'):
+                yield Message.Queue, url, data
 
-            pos = page.find("&#187;</a>")
-            if pos < 0:
+            next = text.extr(page, 'rel="next" href="', '"')
+            if not next:
                 break
-            qs = text.unescape(text.rextr(page, "href='", "'", pos))
-
-            page = self.request(f"{root}/{qs}").text
+            page = self.request(root + text.unescape(next)).text
 
 
 class ImgadultImageExtractor(ImagehostImageExtractor):
@@ -292,29 +325,28 @@ class ImgspiceImageExtractor(ImagehostImageExtractor):
 
 
 class PixhostImageExtractor(ImagehostImageExtractor):
-    """Extractor for single images from pixhost.to"""
+    """Extractor for single images from pixhost.cc"""
     category = "pixhost"
-    root = "https://pixhost.to"
-    pattern = (r"(?:https?://)?(?:www\.)?pixhost\.(?:to|org)"
+    root = "https://pixhost.cc"
+    pattern = (r"(?:https?://)?(?:www\.)?pixhost\.(?:cc|to|org)"
                r"(/show/\d+/(\d+)_[^/?#]+)")
-    example = "https://pixhost.to/show/123/12345_NAME.EXT"
+    example = "https://pixhost.cc/show/123/12345_NAME.EXT"
     _cookies = {"pixhostads": "1", "pixhosttest": "1"}
 
     def get_info(self, page):
         self.kwdict["directory"] = self.page_url.rsplit("/")[-2]
-        url , pos = text.extract(page, "class=\"image-img\" src=\"", "\"")
-        name, pos = text.extract(page, "alt=\"", "\"", pos)
-        return url, text.unescape(name) if name else None
+        data = self._extract_jsonld(page)
+        return data["contentUrl"], data.get("name")
 
 
 class PixhostGalleryExtractor(ImagehostImageExtractor):
-    """Extractor for image galleries from pixhost.to"""
+    """Extractor for image galleries from pixhost.cc"""
     category = "pixhost"
     subcategory = "gallery"
-    root = "https://pixhost.to"
-    pattern = (r"(?:https?://)?(?:www\.)?pixhost\.(?:to|org)"
+    root = "https://pixhost.cc"
+    pattern = (r"(?:https?://)?(?:www\.)?pixhost\.(?:cc|to|org)"
                r"(/gallery/([^/?#]+))")
-    example = "https://pixhost.to/gallery/ID"
+    example = "https://pixhost.cc/gallery/ID"
 
     def items(self):
         page = text.extr(self.request(
@@ -469,6 +501,22 @@ class FappicImageExtractor(ImagehostImageExtractor):
         url     , pos = text.extract(page, '<a href="#"><img src="', '"')
         filename, pos = text.extract(page, 'alt="', '"', pos)
         return url, text.re(r"^Porn[ -]Pic(?:s|ture)[ -]").sub("", filename)
+
+
+class FastpicImageExtractor(ImagehostImageExtractor):
+    """Extractor for single images from fastpic.org"""
+    category = "fastpic"
+    pattern = (r"(?:https?://)?((?:www\.)?fastpic\.org"
+               r"/view/\d+/\d+/\d+/(\w{10,})\.[\w\.]+)")
+    example = "https://fastpic.org/view/1/2000/1000/abcde12345.EXT.html"
+
+    def _cookies(self):
+        return self.request(self.page_url).cookies
+
+    def get_info(self, page):
+        if url := text.extr(page, '<template><img src="', '"'):
+            return text.unescape(url), None
+        self.not_found()
 
 
 class PicstateImageExtractor(ImagehostImageExtractor):

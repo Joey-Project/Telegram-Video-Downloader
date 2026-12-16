@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 
-# Copyright 2019-2025 Mike Fährmann
+# Copyright 2019-2026 Mike Fährmann
 #
 # This program is free software; you can redistribute it and/or modify
 # it under the terms of the GNU General Public License version 2 as
@@ -41,7 +41,7 @@ class _35photoExtractor(Extractor):
 
     def _pagination(self, params, extra_ids=None):
         url = "https://35photo.pro/show_block.php"
-        headers = {"Referer": self.root, "X-Requested-With": "XMLHttpRequest"}
+        headers = {"X-Requested-With": "XMLHttpRequest"}
         params["type"] = "getNextPageData"
 
         if "lastId" not in params:
@@ -55,8 +55,24 @@ class _35photoExtractor(Extractor):
 
     def _photo_data(self, photo_id):
         params = {"method": "photo.getData", "photoId": photo_id}
-        data = self.request_json(
-            "https://api.35photo.pro/", params=params)["data"][photo_id]
+        data = self.request_json("https://api.35photo.pro/", params=params)
+
+        try:
+            data = data["data"][photo_id]
+        except (KeyError, TypeError):
+            self.log.debug("Server response: %s", data)
+            code = data.get("response")
+            data = data.get("data")
+            if code == 403 and not data:
+                msg = ('"18+ Content. To view this photo, sign in '
+                       'and turn off the adult content filter '
+                       'in your account settings."')
+            elif code == 400 and data == "":
+                msg = "Photo not found"
+            else:
+                msg = "Failed to retrieve photo data"
+            return self.log.warning("%s: %s", photo_id, msg)
+
         info = {
             "url"        : data["src"],
             "id"         : data["photo_id"],

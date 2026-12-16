@@ -24,11 +24,7 @@ class SkebExtractor(Extractor):
     def _init(self):
         self.thumbnails = self.config("thumbnails", False)
         self.article = self.config("article", False)
-        self.headers = {
-            "Accept": "application/json, text/plain, */*",
-            "sec-fetch-mode": "cors",
-            "sec-fetch-site": "same-origin",
-        }
+        self.headers = {"Accept": "application/json, text/plain, */*"}
 
         if "Authorization" not in self.session.headers:
             self.headers["Authorization"] = "Bearer null"
@@ -87,7 +83,7 @@ class SkebExtractor(Extractor):
                 user_name = parts[1][1:]
                 post_num = parts[3]
 
-                if post["private"]:
+                if post.get("private"):
                     self.log.debug("Skipping @%s/%s (private)",
                                    user_name, post_num)
                     continue
@@ -258,7 +254,6 @@ class SkebSearchExtractor(SkebExtractor):
             "x-algolia-agent": "Algolia for JavaScript (4.13.1); Browser",
         }
         headers = {
-            "Origin": self.root,
             "x-algolia-api-key": "9a4ce7d609e71bf29e977925e4c6740c",
             "x-algolia-application-id": "HB1JT3KRE9",
         }
@@ -267,7 +262,7 @@ class SkebSearchExtractor(SkebExtractor):
         if filters is None:
             filters = ("genre:art OR genre:voice OR genre:novel OR "
                        "genre:video OR genre:music OR genre:correction")
-        elif not isinstance(filters, str):
+        elif filters.__class__ is not str:
             filters = " OR ".join(filters)
 
         page = 0

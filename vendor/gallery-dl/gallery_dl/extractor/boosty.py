@@ -4,7 +4,7 @@
 # it under the terms of the GNU General Public License version 2 as
 # published by the Free Software Foundation.
 
-"""Extractors for https://www.boosty.to/"""
+"""Extractors for https://boosty.to/"""
 
 from .common import Extractor, Message
 from .. import text, util
@@ -33,9 +33,9 @@ class BoostyExtractor(Extractor):
 
         videos = self.config("videos")
         if videos is None or videos:
-            if isinstance(videos, str):
+            if videos.__class__ is str:
                 videos = videos.split(",")
-            elif not isinstance(videos, (list, tuple)):
+            elif videos.__class__ is not list:
                 # ultra_hd: 2160p
                 #  quad_hd: 1440p
                 #  full_hd: 1080p

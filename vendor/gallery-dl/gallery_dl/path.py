@@ -20,6 +20,7 @@ EXTENSION_MAP = {
     "jfif": "jpg",
     "jif" : "jpg",
     "jfi" : "jpg",
+    "html": "htm",
 }
 
 
@@ -37,7 +38,7 @@ class PathFormat():
         try:
             if filename_fmt is None:
                 filename_fmt = extractor.filename_fmt
-            elif isinstance(filename_fmt, dict):
+            elif filename_fmt.__class__ is dict:
                 self.filename_conditions = [
                     (util.compile_filter(expr),
                      formatter.parse(fmt, kwdefault).format_map)
@@ -54,7 +55,7 @@ class PathFormat():
         try:
             if directory_fmt is None:
                 directory_fmt = extractor.directory_fmt
-            elif isinstance(directory_fmt, dict):
+            elif directory_fmt.__class__ is dict:
                 self.directory_conditions = [
                     (util.compile_filter(expr), [
                         formatter.parse(fmt, kwdefault).format_map
@@ -81,6 +82,7 @@ class PathFormat():
         self.path = ""
         self.realpath = ""
         self.temppath = ""
+        self.part = False
 
         extension_map = config("extension-map")
         if extension_map is None:
@@ -117,6 +119,18 @@ class PathFormat():
             strip = ". "
         self.strip = strip
 
+        self.sub = sub if (sub := config("path-sub")) else None
+        if sublist := config("path-subl"):
+            if sub is not None:
+                sublist = {**sub, **sublist}
+        elif sublist is None:
+            sublist = {".": "․", "..": "․․"}
+            if sub is not None:
+                sublist.update(sub)
+        else:
+            sublist = sub
+        self.sublist = sublist
+
         if WINDOWS:
             self.extended = config("path-extended", True)
 
@@ -127,7 +141,7 @@ class PathFormat():
             if basedir is None:
                 basedir = self.clean_path(f".{os.sep}gallery-dl{os.sep}")
             elif basedir:
-                if isinstance(basedir, dict):
+                if basedir.__class__ is dict:
                     self.basedirectory_conditions = conds = []
                     for expr, bdir in basedir.items():
                         if not expr:
@@ -225,6 +239,7 @@ class PathFormat():
 
     def set_filename(self, kwdict):
         """Set general filename data"""
+        self.part = False
         self.kwdict = kwdict
         self.filename = self.temppath = self.prefix = ""
 
@@ -287,20 +302,27 @@ class PathFormat():
                               for fmt in segments]
 
             segments = []
+            sub = self.sub
+            sublist = self.sublist
             strip = self.strip
+            dots = {".", ".."}
             for fmt in formatters:
                 segment = fmt(kwdict)
                 if segment.__class__ is str:
                     segment = segment.strip()
-                    if strip and segment not in {".", ".."}:
+                    if strip and segment not in dots:
                         segment = segment.rstrip(strip)
+                    if sub is not None and segment in sub:
+                        segment = sub[segment]
                     if segment:
                         segments.append(self.clean_segment(segment))
                 else:  # assume list
                     for segment in segment:
                         segment = segment.strip()
-                        if strip and segment not in {".", ".."}:
+                        if strip and segment not in dots:
                             segment = segment.rstrip(strip)
+                        if segment in sublist:
+                            segment = sublist[segment]
                         if segment:
                             segments.append(self.clean_segment(segment))
             return segments
@@ -349,6 +371,8 @@ class PathFormat():
 
     def part_enable(self, part_directory=None):
         """Enable .part file usage"""
+        if self.part:
+            return
         if self.extension:
             self.temppath += ".part"
         else:
@@ -357,7 +381,7 @@ class PathFormat():
             self.build_path()
 
         if part_directory is not None:
-            if isinstance(part_directory, list):
+            if part_directory.__class__ is list:
                 for condition, part_directory in part_directory:
                     if condition(self.kwdict):
                         break
@@ -368,6 +392,7 @@ class PathFormat():
                 part_directory,
                 os.path.basename(self.temppath),
             )
+        self.part = True
 
     def part_size(self):
         """Return size of .part file"""
@@ -384,6 +409,8 @@ class PathFormat():
 
     def finalize(self):
         """Move tempfile to its target location"""
+        self.part = False
+
         if self.delete:
             self.delete = False
             os.unlink(self.temppath)
@@ -435,7 +462,7 @@ def _build_convertfunc(func, conv):
 def _build_cleanfunc(chars, repl, conv=None):
     if not chars:
         func = util.identity
-    elif isinstance(chars, dict):
+    elif chars.__class__ is dict:
         if 0 not in chars:
             chars = _process_repl_dict(chars)
             chars[0] = None

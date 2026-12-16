@@ -11,7 +11,9 @@
 from .common import Extractor, Message
 from .. import text, util
 
-BASE_PATTERN = r"(?:https?://)?(?:www\.)?vipergirls\.to"
+BASE_PATTERN = (r"(?:https?://)?(?:www\.)?(?:viper(?:"
+                r"(?:girls)?\.to|bb\.rocks|kats\.eu|ohilia\.art|proxy\.org"
+                r"|vault\.link)|planetviper\.club)")
 
 
 class VipergirlsExtractor(Extractor):
@@ -23,7 +25,7 @@ class VipergirlsExtractor(Extractor):
     cookies_domain = ".vipergirls.to"
     cookies_names = ("vg_userid", "vg_password")
 
-    def _init(self):
+    def initialize(self):
         if domain := self.config("domain"):
             pos = domain.find("://")
             if pos >= 0:
@@ -36,12 +38,16 @@ class VipergirlsExtractor(Extractor):
         else:
             self.root = "https://viper.click"
             self.cookies_domain = ".viper.click"
+        Extractor.initialize(self)
 
     def items(self):
         self.login()
         root = self.posts()
-        forum_title = root[1].attrib["title"]
-        thread_title = root[2].attrib["title"]
+
+        kw = self.kwdict
+        kw["forum_title"] = root[1].attrib.get("title")
+        kw["thread_title"] = root[2].attrib.get("title")
+        kw["thread_id"] = self.thread_id
 
         if like := self.config("like"):
             user_hash = root[0].get("hash")
@@ -65,9 +71,6 @@ class VipergirlsExtractor(Extractor):
             images = list(post)
 
             data = post.attrib
-            data["forum_title"] = forum_title
-            data["thread_id"] = self.thread_id
-            data["thread_title"] = thread_title
             data["post_id"] = data.pop("id")
             data["post_num"] = data.pop("number")
             data["post_title"] = data.pop("title")
@@ -80,6 +83,24 @@ class VipergirlsExtractor(Extractor):
                     yield Message.Queue, image.attrib["main_url"], data
                 if like:
                     self.like(post, user_hash)
+
+    def request_api(self, params):
+        # https://vipergirls.to/threads/16459526-Viper-Ripper-API
+        root = self.request_xml(self.root + "/vr.php", params=params)
+
+        if root[1].tag == "error":
+            msg = root[1].attrib.get("details")
+            if not msg:
+                pass
+            elif msg.startswith("hread too large", 1):
+                return None
+            elif msg.endswith("Access Denied!"):
+                raise self.exc.AuthRequired(
+                    ("username & password", "authenticated cookies"),
+                    "thread", msg)
+            raise self.exc.AbortExtraction(msg)
+
+        return root
 
     def login(self):
         if self.cookies_check(self.cookies_names):
@@ -94,7 +115,11 @@ class VipergirlsExtractor(Extractor):
     def _login_impl(self, username, password):
         self.log.info("Logging in as %s", username)
 
-        url = self.root + "/login.php?do=login"
+        root = self.root
+        if root == "https://viper.click":
+            root = VipergirlsExtractor.root
+
+        url = root + "/login.php?do=login"
         data = {
             "vb_login_username": username,
             "vb_login_password": password,
@@ -128,13 +153,26 @@ class VipergirlsThreadExtractor(VipergirlsExtractor):
                r"/threads/(\d+)(?:-[^/?#]+)?(/page\d+)?(?:$|#|\?(?!p=))")
     example = "https://vipergirls.to/threads/12345-TITLE"
 
-    def __init__(self, match):
-        VipergirlsExtractor.__init__(self, match)
-        self.thread_id, self.page = match.groups()
-
     def posts(self):
-        url = f"{self.root}/vr.php?t={self.thread_id}"
-        return self.request_xml(url)
+        self.thread_id, self.page = self.groups
+
+        params = {"t": self.thread_id}
+        if thread := self.request_api(params):
+            return thread
+
+        self.log.info("Collecting posts of thread %s", self.thread_id)
+        params["limit"] = "1000"
+        thread = root = self.request_api(params)
+
+        while True:
+            pager = root[-2]
+            if pager.tag != "pager" or pager.get("more") != "1":
+                break
+            params["since"] = pager.get("next_after")
+            root = self.request_api(params)
+            thread.extend(root.iter("post"))
+
+        return thread
 
 
 class VipergirlsPostExtractor(VipergirlsExtractor):
@@ -144,11 +182,7 @@ class VipergirlsPostExtractor(VipergirlsExtractor):
                r"/threads/(\d+)(?:-[^/?#]+)?\?p=\d+[^#]*#post(\d+)")
     example = "https://vipergirls.to/threads/12345-TITLE?p=23456#post23456"
 
-    def __init__(self, match):
-        VipergirlsExtractor.__init__(self, match)
-        self.thread_id, self.post_id = match.groups()
-        self.page = 0
-
     def posts(self):
-        url = f"{self.root}/vr.php?p={self.post_id}"
-        return self.request_xml(url)
+        self.page = 0
+        self.thread_id, post_id = self.groups
+        return self.request_api({"p": post_id})

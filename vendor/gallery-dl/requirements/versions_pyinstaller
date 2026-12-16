@@ -1,0 +1,9 @@
+pyinstaller==6.22.3
+pyinstaller-hooks-contrib==2026.10
+
+importlib-metadata==10.2.0
+packaging==26.4
+pefile==2024.8.26
+pywin32-ctypes==0.2.3
+setuptools==84.2.1
+zipp==4.1.2

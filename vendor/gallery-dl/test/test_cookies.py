@@ -46,7 +46,7 @@ class TestCookiejar(unittest.TestCase):
         config.clear()
 
     def test_cookiefile(self):
-        config.set((), "cookies", self.cookiefile)
+        config.setg("cookies", self.cookiefile)
         cookies = _get_extractor("test").cookies
         self.assertEqual(len(cookies), 1)
 
@@ -63,7 +63,7 @@ class TestCookiejar(unittest.TestCase):
         self._test_warning(join(self.path.name, "nothing"), FileNotFoundError)
 
     def _test_warning(self, filename, exc):
-        config.set((), "cookies", filename)
+        config.setg("cookies", filename)
         log = logging.getLogger("generic")
 
         with mock.patch.object(log, "warning") as mock_warning:
@@ -78,7 +78,7 @@ class TestCookiedict(unittest.TestCase):
 
     def setUp(self):
         self.cdict = {"NAME1": "VALUE1", "NAME2": "VALUE2"}
-        config.set((), "cookies", self.cdict)
+        config.setg("cookies", self.cdict)
 
     def tearDown(self):
         config.clear()
@@ -91,7 +91,7 @@ class TestCookiedict(unittest.TestCase):
         self.assertEqual(sorted(cookies.values()), sorted(self.cdict.values()))
 
     def test_domain(self):
-        for category in ["nijie", "horne"]:
+        for category in ["exhentai", "nijie", "horne", "poipiku"]:
             extr = _get_extractor(category)
             cookies = extr.cookies
             for key in self.cdict:
@@ -107,12 +107,14 @@ class TestCookieLogin(unittest.TestCase):
 
     def test_cookie_login(self):
         extr_cookies = {
+            "exhentai"   : ("ipb_member_id", "ipb_pass_hash"),
             "nijie"      : ("nijie_tok",),
             "horne"      : ("horne_tok",),
+            "poipiku"    : ("POIPIKU_LK",),
         }
         for category, cookienames in extr_cookies.items():
             cookies = {name: "value" for name in cookienames}
-            config.set((), "cookies", cookies)
+            config.setg("cookies", cookies)
             extr = _get_extractor(category)
             with mock.patch.object(extr, "_login_impl") as mock_login:
                 extr.login()
@@ -321,8 +323,10 @@ def _get_extractor(category):
 
 
 URLS = {
+    "exhentai"   : "https://exhentai.org/g/1200119/d55c44d3d0/",
     "nijie"      : "https://nijie.info/view.php?id=1",
     "horne"      : "https://horne.red/view.php?id=1",
+    "poipiku"    : "https://poipiku.com/1/",
     "test"       : "generic:https://example.org/",
 }
 

@@ -77,6 +77,46 @@ __tests__ = (
 },
 
 {
+    "#url"     : "https://www.imagepond.net/i/IlvZPNmu",
+    "#comment" : "expired item page",
+    "#category": ("chevereto", "imagepond", "file"),
+    "#class"   : imagepond.ImagepondFileExtractor,
+    "#results" : "https://media.imagepond.net/media/images/9Hri7tmHQQki_768x0_1_1GDtDTWw.jpg",
+
+    "album"    : "",
+    "album_id" : "",
+    "date"     : "type:NullDatetime",
+    "extension": "jpg",
+    "filename" : "9Hri7tmHQQki_768x0_1_1GDtDTWw",
+    "id"       : "IlvZPNmu",
+    "mime"     : "image/jpg",
+    "title"    : "",
+    "type"     : "image",
+    "url"      : "https://media.imagepond.net/media/images/9Hri7tmHQQki_768x0_1_1GDtDTWw.jpg",
+    "user"     : "",
+},
+
+{
+    "#url"     : "https://www.imagepond.net/i/voCUUYAj",
+    "#comment" : "expired video item page",
+    "#category": ("chevereto", "imagepond", "file"),
+    "#class"   : imagepond.ImagepondFileExtractor,
+    "#results" : "https://media.imagepond.net/media/videos/20260820_221249_TfNxuyl0.mp4",
+
+    "extension": "mp4",
+    "filename" : "20260820_221249_TfNxuyl0",
+    "id"       : "voCUUYAj",
+    "mime"     : "video/mp4",
+    "type"     : "video",
+},
+
+{
+    "#url"     : "https://www.imagepond.net/videos/Ew9BR9Ji",
+    "#category": ("chevereto", "imagepond", "file"),
+    "#class"   : imagepond.ImagepondFileExtractor,
+},
+
+{
     "#url"     : "https://www.imagepond.net/a/chv_2822",
     "#category": ("chevereto", "imagepond", "album"),
     "#class"   : imagepond.ImagepondAlbumExtractor,

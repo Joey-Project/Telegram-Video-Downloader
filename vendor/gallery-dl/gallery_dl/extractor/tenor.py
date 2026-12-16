@@ -27,7 +27,7 @@ class TenorExtractor(Extractor):
         if formats is None:
             self.formats = ("gif", "mp4", "webm", "webp")
         else:
-            if isinstance(formats, str):
+            if formats.__class__ is str:
                 formats = formats.split(",")
             self.formats = formats
 
@@ -88,13 +88,9 @@ class TenorExtractor(Extractor):
             "pos": None,
             "component": "web_desktop",
         }
-        headers = {
-            "Referer": self.root + "/",
-            "Origin" : self.root,
-        }
 
         while True:
-            data = self.request_json(url, params=params, headers=headers)
+            data = self.request_json(url, params=params)
 
             yield from data["results"]
 

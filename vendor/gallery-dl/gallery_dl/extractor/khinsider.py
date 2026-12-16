@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 
-# Copyright 2016-2025 Mike Fährmann
+# Copyright 2016-2026 Mike Fährmann
 #
 # This program is free software; you can redistribute it and/or modify
 # it under the terms of the GNU General Public License version 2 as
@@ -8,14 +8,15 @@
 
 """Extractors for https://downloads.khinsider.com/"""
 
-from .common import Extractor, Message, AsynchronousMixin
+from .common import Extractor, Message
 from .. import text
 
 
-class KhinsiderSoundtrackExtractor(AsynchronousMixin, Extractor):
+class KhinsiderSoundtrackExtractor(Extractor):
     """Extractor for soundtracks from khinsider.com"""
     category = "khinsider"
     subcategory = "soundtrack"
+    async_mode = True
     root = "https://downloads.khinsider.com"
     directory_fmt = ("{category}", "{album[name]}")
     archive_fmt = "{filename}.{extension}"
@@ -68,7 +69,7 @@ class KhinsiderSoundtrackExtractor(AsynchronousMixin, Extractor):
 
     def _extract_tracks(self, page):
         fmt = self.config("format", ("mp3",))
-        if fmt and isinstance(fmt, str):
+        if fmt and fmt.__class__ is str:
             if fmt == "all":
                 fmt = None
             else:

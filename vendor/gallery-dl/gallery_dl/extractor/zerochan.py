@@ -104,7 +104,7 @@ class ZerochanExtractor(BooruExtractor):
 
     def _parse_entry_api(self, entry_id):
         url = f"{self.root}/{entry_id}?json"
-        txt = self.request(url).text
+        txt = self.request(url, expected=(500,)).text
         try:
             item = util.json_loads(txt)
         except ValueError:
@@ -160,12 +160,8 @@ class ZerochanExtractor(BooruExtractor):
 class ZerochanTagExtractor(ZerochanExtractor):
     subcategory = "tag"
     directory_fmt = ("{category}", "{search_tags}")
-    pattern = BASE_PATTERN + r"/(?!\d+$)([^/?#]+)/?(?:\?([^#]+))?"
+    pattern = BASE_PATTERN + r"/(?!\d+$)([^?#]+)/?(?:\?([^#]+))?"
     example = "https://www.zerochan.net/TAG"
-
-    def __init__(self, match):
-        ZerochanExtractor.__init__(self, match)
-        self.search_tag, self.query = match.groups()
 
     def _init(self):
         if self.config("pagination") == "html":
@@ -175,21 +171,21 @@ class ZerochanTagExtractor(ZerochanExtractor):
             self.posts = self.posts_api
 
         if exts := self.config("extensions"):
-            if isinstance(exts, str):
+            if exts.__class__ is str:
                 exts = exts.split(",")
             self.exts = exts
         else:
             self.exts = ("jpg", "png", "webp", "gif")
 
     def metadata(self):
-        return {"search_tags": text.unquote(
-            self.search_tag.replace("+", " "))}
+        return {"search_tags": text.unquote(self.groups[0].replace("+", " "))}
 
     def posts_html(self):
-        url = self.root + "/" + self.search_tag
+        tag, qs = self.groups
+        url = f"{self.root}/{tag}"
         metadata = self.config("metadata")
 
-        params = text.parse_query(self.query, empty=True)
+        params = text.parse_query(qs, empty=True)
         params["p"] = text.parse_int(params.get("p"), self.page_start)
 
         while True:
@@ -229,10 +225,11 @@ class ZerochanTagExtractor(ZerochanExtractor):
             params["p"] += 1
 
     def posts_api(self):
-        url = self.root + "/" + self.search_tag
+        tag, qs = self.groups
+        url = f"{self.root}/{tag}"
         metadata = self.config("metadata")
 
-        params = text.parse_query(self.query, empty=True)
+        params = text.parse_query(qs, empty=True)
         params["p"] = text.parse_int(params.get("p"), self.page_start)
         params.setdefault("l", self.per_page)
         params["json"] = "1"
@@ -240,20 +237,28 @@ class ZerochanTagExtractor(ZerochanExtractor):
         while True:
             try:
                 response = self.request(
-                    url, params=params, allow_redirects=False)
+                    url, params=params, expected=(500,), allow_redirects=False)
             except self.exc.HttpError as exc:
                 if exc.status == 404:
                     return
                 raise
 
-            if response.status_code >= 300:
+            if 300 <= response.status_code < 400:
                 url = text.urljoin(self.root, response.headers["location"])
                 self.log.warning("HTTP redirect to %s", url)
                 if self.config("redirects"):
                     continue
                 raise self.exc.AbortExtraction()
 
-            data = response.json()
+            try:
+                data = response.json()
+            except ValueError:
+                # strip HTML inserts in JSON data
+                page = response.text
+                data = util.json_loads(
+                    "{" + page[page.find('"items":'):page.rfind("}<")+1])
+                del page
+
             try:
                 posts = data["items"]
             except Exception:

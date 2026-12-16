@@ -17,6 +17,8 @@ from . import config, util, formatter
 # --------------------------------------------------------------------
 # Globals
 
+format_bytes = util.format_bytes_decimal
+
 try:
     TTY_STDOUT = sys.stdout.isatty()
 except Exception:
@@ -58,7 +60,7 @@ else:
     CHAR_SKIP = "# "
     CHAR_SUCCESS = "✔ "
     CHAR_ELLIPSIES = "…"
-
+OFFSET_BYTES = 7
 
 # --------------------------------------------------------------------
 # Logging
@@ -146,7 +148,7 @@ class Formatter(logging.Formatter):
     """Custom formatter that supports different formats per loglevel"""
 
     def __init__(self, fmt, datefmt):
-        if isinstance(fmt, dict):
+        if fmt.__class__ is dict:
             for key in LOG_LEVELS:
                 value = fmt[key] if key in fmt else LOG_FORMAT
                 fmt[key] = (formatter.parse(value).format_map,
@@ -255,7 +257,7 @@ def configure_logging(loglevel):
         opts = LOG_FORMAT
 
     if opts:
-        if isinstance(opts, str):
+        if opts.__class__ is str:
             logfmt = opts
             opts = {}
         elif "format" in opts:
@@ -263,7 +265,7 @@ def configure_logging(loglevel):
         else:
             logfmt = LOG_FORMAT
 
-        if not isinstance(logfmt, dict) and colors:
+        if logfmt.__class__ is not dict and colors:
             ansifmt = "\033[{}m{}\033[0m".format
             lf = {}
             for level in LOG_LEVELS:
@@ -295,7 +297,7 @@ def setup_logging_handler(key, fmt=LOG_FORMAT, lvl=LOG_LEVEL, mode="w",
     opts = config.interpolate(("output",), key)
     if not opts:
         return None
-    if not isinstance(opts, dict):
+    if opts.__class__ is not dict:
         opts = {"path": opts}
 
     path = opts.get("path")
@@ -352,18 +354,26 @@ else:
 def configure_standard_streams():
     for name in ("stdout", "stderr", "stdin"):
         stream = getattr(sys, name, None)
-        if not stream:
+        if not stream or not hasattr(stream, "reconfigure"):
             continue
 
         options = config.get(("output",), name)
         if not options:
             options = {"errors": "replace"}
-        elif isinstance(options, str):
+        elif options.__class__ is str:
             options = {"errors": "replace", "encoding": options}
         elif not options.get("errors"):
             options["errors"] = "replace"
 
         stream.reconfigure(**options)
+
+
+def configure_units():
+    global format_bytes, OFFSET_BYTES
+
+    if config.get(("output",), "units") in {"binary", "base-2", "iec"}:
+        format_bytes = util.format_bytes_binary
+        OFFSET_BYTES = 8
 
 
 # --------------------------------------------------------------------
@@ -381,7 +391,7 @@ def select():
                 output = PipeOutput()
         except Exception:
             output = PipeOutput()
-    elif isinstance(mode, dict):
+    elif mode.__class__ is dict:
         output = CustomOutput(mode)
     elif not mode:
         output = NullOutput()
@@ -445,13 +455,13 @@ class TerminalOutput():
         stdout_write(f"\r{self.shorten(CHAR_SUCCESS + path)}\n")
 
     def progress(self, bytes_total, bytes_downloaded, bytes_per_second):
-        bdl = util.format_value(bytes_downloaded)
-        bps = util.format_value(bytes_per_second)
+        bdl = format_bytes(bytes_downloaded)
+        bps = format_bytes(bytes_per_second)
         if bytes_total is None:
-            stderr_write(f"\r{bdl:>7}B {bps:>7}B/s ")
+            stderr_write(f"\r{bdl:>{OFFSET_BYTES}}B {bps:>{OFFSET_BYTES}}B/s ")
         else:
             stderr_write(f"\r{bytes_downloaded * 100 // bytes_total:>3}% "
-                         f"{bdl:>7}B {bps:>7}B/s ")
+                         f"{bdl:>{OFFSET_BYTES}}B {bps:>{OFFSET_BYTES}}B/s ")
 
 
 class ColorOutput(TerminalOutput):
@@ -485,11 +495,11 @@ class CustomOutput():
         fmt_success = options.get("success")
         off_skip = off_start = off_success = 0
 
-        if isinstance(fmt_skip, list):
+        if fmt_skip.__class__ is list:
             off_skip, fmt_skip = fmt_skip
-        if isinstance(fmt_start, list):
+        if fmt_start.__class__ is list:
             off_start, fmt_start = fmt_start
-        if isinstance(fmt_success, list):
+        if fmt_success.__class__ is list:
             off_success, fmt_success = fmt_success
 
         if shorten := config.get(("output",), "shorten", True):
@@ -526,13 +536,13 @@ class CustomOutput():
         stdout_write(self._fmt_success(path))
 
     def progress(self, bytes_total, bytes_downloaded, bytes_per_second):
-        bdl = util.format_value(bytes_downloaded)
-        bps = util.format_value(bytes_per_second)
+        bdl = format_bytes(bytes_downloaded)
+        bps = format_bytes(bytes_per_second)
         if bytes_total is None:
             stderr_write(self._fmt_progress(bdl, bps))
         else:
             stderr_write(self._fmt_progress_total(
-                bdl, bps, util.format_value(bytes_total),
+                bdl, bps, format_bytes(bytes_total),
                 bytes_downloaded * 100 // bytes_total))
 
 

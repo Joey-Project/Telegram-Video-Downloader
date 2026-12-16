@@ -11,7 +11,6 @@
 from .common import Extractor, Message
 from . import gelbooru_v02
 from .. import text
-import binascii
 
 BASE_PATTERN = r"(?:https?://)?(?:www\.)?gelbooru\.com/(?:index\.php)?\?"
 
@@ -27,8 +26,9 @@ class GelbooruBase():
         if "s" not in params:
             params["s"] = "post"
 
-        params["api_key"] = self.api_key
-        params["user_id"] = self.user_id
+        if self.api_key is not None:
+            params["api_key"] = self.api_key
+            params["user_id"] = self.user_id
 
         url = self.root + "/index.php?page=dapi&q=index&json=1"
         try:
@@ -50,7 +50,7 @@ class GelbooruBase():
                 self.log.debug("%s", data)
             return []
 
-        if not isinstance(posts, list):
+        if posts.__class__ is not list:
             return (posts,)
         return posts
 
@@ -295,12 +295,8 @@ class GelbooruRedirectExtractor(GelbooruBase, Extractor):
                r"/redirect\.php\?s=([^&#]+)")
     example = "https://gelbooru.com/redirect.php?s=BASE64"
 
-    def __init__(self, match):
-        Extractor.__init__(self, match)
-        self.url_base64 = match[1]
-
     def items(self):
-        url = text.ensure_http_scheme(binascii.a2b_base64(
-            self.url_base64).decode())
+        from .. import util
+        url = text.ensure_http_scheme(util.b64decode(self.groups[0]))
         data = {"_extractor": GelbooruPostExtractor}
         yield Message.Queue, url, data

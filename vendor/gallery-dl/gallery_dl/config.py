@@ -197,6 +197,7 @@ def remap_categories():
             ("coomerparty" , "coomer"),
             ("kemonoparty" , "kemono"),
             ("giantessbooru", "sizebooru"),
+            ("koharu"      , "schalenetwork"),
             ("naver"       , "naver-blog"),
             ("chzzk"       , "naver-chzzk"),
             ("naverwebtoon", "naver-webtoon"),
@@ -205,12 +206,13 @@ def remap_categories():
         )
     elif not cmap:
         return
-    elif isinstance(cmap, dict):
+    elif cmap.__class__ is dict:
         cmap = cmap.items()
 
     for old, new in cmap:
-        if old in opts and new not in opts:
-            opts[new] = opts[old]
+        if old in opts:
+            opts[new] = ({**opts[old], **opts[new]} if new in opts else
+                         opts[old])
 
 
 def load(files=None, strict=False, loads=None, conf=_config):
@@ -230,7 +232,7 @@ def load(files=None, strict=False, loads=None, conf=_config):
         except Exception as exc:
             log.error("%s when loading '%s': %s",
                       exc.__class__.__name__, path, exc)
-            if strict:
+            if strict or os.environ.get("GDL_CONFIG_STRICT"):
                 raise SystemExit(2)
         else:
             if not conf:
@@ -241,7 +243,7 @@ def load(files=None, strict=False, loads=None, conf=_config):
 
             if "subconfigs" in config:
                 if subconfigs := config["subconfigs"]:
-                    if isinstance(subconfigs, str):
+                    if subconfigs.__class__ is str:
                         subconfigs = (subconfigs,)
                     load(subconfigs, strict, loads, conf)
 
@@ -249,6 +251,10 @@ def load(files=None, strict=False, loads=None, conf=_config):
 def clear():
     """Reset configuration to an empty state"""
     _config.clear()
+
+
+getg = _config.get
+setg = _config.__setitem__
 
 
 def get(path, key, default=None, conf=_config):
@@ -313,7 +319,7 @@ def accumulate(path, key, conf=_config):
     try:
         if key in conf:
             if value := conf[key]:
-                if isinstance(value, list):
+                if value.__class__ is list:
                     result.extend(value)
                 else:
                     result.append(value)
@@ -321,7 +327,7 @@ def accumulate(path, key, conf=_config):
             conf = conf[p]
             if key in conf:
                 if value := conf[key]:
-                    if isinstance(value, list):
+                    if value.__class__ is list:
                         result[:0] = value
                     else:
                         result.insert(0, value)

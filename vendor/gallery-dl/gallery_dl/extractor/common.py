@@ -50,10 +50,12 @@ class Extractor():
     browser = None
     useragent = util.USERAGENT_FIREFOX
     geobypass = None
+    download_interval = 0.0
     request_interval = 0.0
     request_interval_min = 0.0
     request_interval_429 = 60.0
     request_timestamp = 0.0
+    async_mode = False
     exc = exception
     finalize = skip_files = skip_posts = skip_children = skip_date = \
         import_blacklist = None
@@ -84,7 +86,7 @@ class Extractor():
 
     @classmethod
     def from_url(cls, url):
-        if isinstance(cls.pattern, str):
+        if cls.pattern.__class__ is str:
             cls.pattern = util.re_compile(cls.pattern)
         match = cls.pattern.match(url)
         return cls(match) if match else None
@@ -271,6 +273,22 @@ class Extractor():
         return self.request(url, **kwargs).headers.get("location", "")
 
     def request_json(self, url, **kwargs):
+        if headers := kwargs.get("headers"):
+            headers.setdefault("Referer", self.root + "/")
+            headers.setdefault("Origin" , self.root)
+            headers.setdefault("Sec-Fetch-Dest", "empty")
+            headers.setdefault("Sec-Fetch-Mode", "cors")
+            headers.setdefault("Sec-Fetch-Site", "same-site")
+        elif headers is None:
+            kwargs["headers"] = {
+                "Referer": self.root + "/",
+                "Origin" : self.root,
+                "Sec-Fetch-Dest": "empty",
+                "Sec-Fetch-Mode": "cors",
+                "Sec-Fetch-Site": "same-site",
+            }
+        else:
+            del kwargs["headers"]
         response = self.request(url, **kwargs)
 
         try:
@@ -317,7 +335,7 @@ class Extractor():
             seconds = float(seconds)
             until = now + seconds
         elif until:
-            if isinstance(until, dt.datetime):
+            if until.__class__ is dt.datetime:
                 # convert to UTC timestamp
                 until = dt.to_ts(until)
             else:
@@ -494,7 +512,7 @@ class Extractor():
                 self._interval_retry = util.build_duration_func_ex(
                     _interval_retry)
             except Exception as exc:
-                self.log.error("Invalid 'sleep-retry' value '%s' (%s: %s)",
+                self.log.error("Invalid 'sleep-retries' value: '%s' (%s: %s)",
                                _interval_retry, exc.__class__.__name__, exc)
                 self._interval_retry = util.identity
 
@@ -504,7 +522,7 @@ class Extractor():
         try:
             self._interval_429 = util.build_duration_func_ex(_interval_429)
         except Exception as exc:
-            self.log.error("Invalid 'sleep-429' value '%s' (%s: %s)",
+            self.log.error("Invalid 'sleep-429' value: '%s' (%s: %s)",
                            _interval_429, exc.__class__.__name__, exc)
             self._interval_429 = util.build_duration_func_ex(
                 self.request_interval_429)
@@ -515,13 +533,13 @@ class Extractor():
         headers.clear()
         ssl_options = ssl_ciphers = 0
 
-        # .netrc Authorization headers are alwsays disabled
+        # .netrc Authorization headers are always disabled
         session.trust_env = True if self.config("proxy-env", True) else False
 
         browser = self.config("browser")
         if browser is None:
             browser = self.browser
-        if browser and isinstance(browser, str):
+        if browser and browser.__class__ is str:
             browser, _, platform = browser.lower().partition(":")
 
             if not platform or platform == "auto":
@@ -534,10 +552,13 @@ class Extractor():
             elif platform == "macos":
                 platform = "Macintosh; Intel Mac OS X 15.5"
 
-            if browser == "chrome":
-                if platform.startswith("Macintosh"):
-                    platform = platform.replace(".", "_")
-            else:
+            if browser.startswith("chrome") and \
+                    platform.startswith("Macintosh"):
+                platform = platform.replace(".", "_")
+
+            if browser not in HEADERS:
+                self.log.warning("Unsupported browser %r. "
+                                 "Falling back to 'firefox'", browser)
                 browser = "firefox"
 
             for key, value in HEADERS[browser]:
@@ -566,7 +587,7 @@ class Extractor():
             headers["Accept-Encoding"] += ", zstd"
 
         if referer := self.config("referer", self.referer):
-            if isinstance(referer, str):
+            if referer.__class__ is str:
                 headers["Referer"] = referer
             elif self.root:
                 headers["Referer"] = self.root + "/"
@@ -609,7 +630,7 @@ class Extractor():
                                  custom_xff)
 
         if custom_headers := self.config("headers"):
-            if isinstance(custom_headers, str):
+            if custom_headers.__class__ is str:
                 if custom_headers in HEADERS:
                     custom_headers = HEADERS[custom_headers]
                 else:
@@ -619,7 +640,7 @@ class Extractor():
             headers.update(custom_headers)
 
         if custom_ciphers := self.config("ciphers"):
-            if isinstance(custom_ciphers, list):
+            if custom_ciphers.__class__ is list:
                 ssl_ciphers = ":".join(custom_ciphers)
             elif custom_ciphers in CIPHERS:
                 ssl_ciphers = CIPHERS[custom_ciphers]
@@ -627,7 +648,7 @@ class Extractor():
                 ssl_ciphers = custom_ciphers
 
         if source_address := self.config("source-address"):
-            if isinstance(source_address, str):
+            if source_address.__class__ is str:
                 source_address = (source_address, 0)
             else:
                 source_address = (source_address[0], source_address[1])
@@ -656,7 +677,8 @@ class Extractor():
     def _init_cookies(self):
         """Populate the session's cookiejar"""
         if cookies := self.config("cookies"):
-            if select := self.config("cookies-select"):
+            if cookies.__class__ is not str and (
+                    select := self.config("cookies-select")):
                 if select == "rotate":
                     cookies = cookies[self.cookies_index % len(cookies)]
                     Extractor.cookies_index += 1
@@ -665,10 +687,10 @@ class Extractor():
             self.cookies_load(cookies)
 
     def cookies_load(self, cookies_source):
-        if isinstance(cookies_source, dict):
+        if cookies_source.__class__ is dict:
             self.cookies_update_dict(cookies_source, self.cookies_domain)
 
-        elif isinstance(cookies_source, str):
+        elif cookies_source.__class__ is str:
             path = util.expand_path(cookies_source)
             try:
                 with open(path, encoding="utf-8") as fp:
@@ -688,7 +710,7 @@ class Extractor():
                     set_cookie(cookie)
                 self.cookies_file = path
 
-        elif isinstance(cookies_source, (list, tuple)):
+        elif cookies_source.__class__ is list:
             key = tuple(cookies_source)
             cookies = CACHE_COOKIES.get(key)
 
@@ -720,7 +742,7 @@ class Extractor():
         if not export:
             return
 
-        if isinstance(export, str):
+        if export.__class__ is str:
             path = util.expand_path(export)
         else:
             path = self.cookies_file
@@ -731,6 +753,8 @@ class Extractor():
         try:
             with open(path_tmp, "w", encoding="utf-8") as fp:
                 util.cookiestxt_store(fp, self.cookies)
+            if util.SYMLINKS and os.path.islink(path):
+                path = os.path.realpath(path)
             os.replace(path_tmp, path)
         except OSError as exc:
             self.log.error("cookies: Failed to write to '%s' "
@@ -738,7 +762,7 @@ class Extractor():
 
     def cookies_update(self, cookies, domain=""):
         """Update the session's cookiejar with 'cookies'"""
-        if isinstance(cookies, dict):
+        if cookies.__class__ is dict:
             self.cookies_update_dict(cookies, domain or self.cookies_domain)
         else:
             set_cookie = self.cookies.set_cookie
@@ -792,30 +816,72 @@ class Extractor():
                         cookie.domain.lstrip("."), cookie.name,
                         hours + 1, "s" if hours else "")
 
+            if not cookie.value:
+                self.log.warning("cookies: %s/%s is empty",
+                                 cookie.domain.lstrip("."), cookie.name)
+                continue
+
             names.discard(cookie.name)
             if not names:
                 return True
         return False
 
     def _extract_jsonld(self, page):
+        pos = page.find(' type="application/ld+json"')
+        if pos < 0:
+            pos = page.find(" type='application/ld+json'")
         return util.json_loads(
-            text.extr(page, '<script type="application/ld+json">',
-                      "</script>") or
-            text.extr(page, "<script type='application/ld+json'>",
-                      "</script>"))
+            page[page.find(">", pos)+1:page.find("</script>", pos)])
 
     def _extract_nextdata(self, page):
+        pos = page.find(' id="__NEXT_DATA__"')
+        if pos < 0:
+            pos = page.find(" id='__NEXT_DATA__'")
         return util.json_loads(
-            text.extr(page, ' id="__NEXT_DATA__" type="application/json">',
-                      "</script>") or
-            text.extr(page, " id='__NEXT_DATA__' type='application/json'>",
-                      "</script>"))
+            page[page.find(">", pos)+1:page.find("</script>", pos)])
+
+    def _extract_nuxtdata(self, page):
+        pos = page.find(' id="__NUXT_DATA__"')
+        if pos < 0:
+            pos = page.find(" id='__NUXT_DATA__'")
+        return self.utils("/nuxt").resolve(util.json_loads(
+            page[page.find(">", pos)+1:page.find("</script>", pos)]))
+
+    def _async_items_main(self):
+        messages = queue.Queue(self._async_queue)
+        thread = threading.Thread(
+            target=self._async_items_thread,
+            args=(messages,),
+            daemon=True,
+        )
+
+        self._async_exception = None
+        self.log.debug("Starting background thread")
+
+        thread.start()
+        while True:
+            msg = messages.get()
+            if msg is None:
+                thread.join()
+                if self._async_exception:
+                    raise self._async_exception
+                return
+            yield msg
+            messages.task_done()
+
+    def _async_items_thread(self, messages):
+        try:
+            for msg in self._async_items():
+                messages.put(msg)
+        except Exception as exc:
+            self._async_exception = exc
+        messages.put(None)
 
     def _get_date_min_max(self, dmin=None, dmax=None):
         """Retrieve and parse 'date-min' and 'date-max' config values"""
         def get(key, default):
             ts = self.config(key, default)
-            if isinstance(ts, str):
+            if ts.__class__ is str:
                 dt_obj = dt.parse_iso(ts)
                 if dt_obj is dt.NONE:
                     self.log.warning("Unable to parse '%s': Invalid ISO 8601 "
@@ -874,6 +940,7 @@ class GalleryExtractor(Extractor):
     filename_fmt = "{category}_{gallery_id}_{num:>03}.{extension}"
     directory_fmt = ("{category}", "{gallery_id} {title}")
     archive_fmt = "{gallery_id}_{num}"
+    start = 1
     enum = "num"
 
     def __init__(self, match, url=None):
@@ -899,10 +966,11 @@ class GalleryExtractor(Extractor):
 
         if "count" in data:
             if self.config("page-reverse"):
-                images = util.enumerate_reversed(imgs, 1, data["count"])
+                images = util.enumerate_reversed(
+                    imgs, self.start, data["count"])
             else:
                 images = zip(
-                    range(1, data["count"]+1),
+                    range(self.start, data["count"]+1),
                     imgs,
                 )
         else:
@@ -914,7 +982,7 @@ class GalleryExtractor(Extractor):
             else:
                 if self.config("page-reverse"):
                     enum = util.enumerate_reversed
-            images = enum(imgs, 1)
+            images = enum(imgs, self.start)
 
         yield Message.Directory, "", data
         enum_key = self.enum
@@ -1020,17 +1088,25 @@ class Dispatch():
         pass
 
     def _dispatch_extractors(self, extractor_data, default=(), alt=None):
-        extractors = {
-            data[0].subcategory: data
-            for data in extractor_data
-        }
+        if extractor_data.__class__ is dict:
+            extractors = extractor_data
+        else:
+            extractors = {
+                data[0].subcategory: data
+                for data in extractor_data
+            }
 
-        include = self.config("include", default) or ()
+        include = self.config("include")
         if include == "all":
             include = extractors
         else:
-            if isinstance(include, str):
+            if include is None:
+                include = default
+            elif not include:
+                include = ()
+            elif include.__class__ is str:
                 include = include.replace(" ", "").split(",")
+
             if alt is not None:
                 for sub, sub_alt, url in alt:
                     extractors[sub_alt] = (extractors[sub] if url is None else
@@ -1045,40 +1121,6 @@ class Dispatch():
             else:
                 results.append((Message.Queue, url, {"_extractor": extr}))
         return iter(results)
-
-
-class AsynchronousMixin():
-    """Run info extraction in a separate thread"""
-
-    def __iter__(self):
-        self.initialize()
-
-        messages = queue.Queue(5)
-        thread = threading.Thread(
-            target=self.async_items,
-            args=(messages,),
-            daemon=True,
-        )
-
-        thread.start()
-        while True:
-            msg = messages.get()
-            if msg is None:
-                thread.join()
-                return
-            if isinstance(msg, Exception):
-                thread.join()
-                raise msg
-            yield msg
-            messages.task_done()
-
-    def async_items(self, messages):
-        try:
-            for msg in self.items():
-                messages.put(msg)
-        except Exception as exc:
-            messages.put(exc)
-        messages.put(None)
 
 
 class BaseExtractor(Extractor):
@@ -1106,7 +1148,7 @@ class BaseExtractor(Extractor):
     def update(cls, instances):
         if extra_instances := config.get(("extractor",), cls.basecategory):
             for category, info in extra_instances.items():
-                if isinstance(info, dict) and "root" in info:
+                if info.__class__ is dict and "root" in info:
                     instances[category] = info
 
         pattern_list = []
@@ -1225,6 +1267,27 @@ CACHE_UTILS = {}
 CATEGORY_MAP = ()
 
 
+HEADERS_FIREFOX_153 = (
+    ("User-Agent", "Mozilla/5.0 ({}; rv:153.0) Gecko/20100101 Firefox/153.0"),
+    ("Accept", "text/html,application/xhtml+xml,"
+               "application/xml;q=0.9,*/*;q=0.8"),
+    ("Accept-Language", "en-US,en;q=0.9"),
+    ("Accept-Encoding", None),
+    ("Referer", None),
+    ("Content-Type", None),
+    ("Content-Length", None),
+    ("Origin", None),
+    ("Alt-Used", None),
+    ("Connection", "keep-alive"),
+    ("Cookie", None),
+    ("Upgrade-Insecure-Requests", "1"),
+    ("Sec-Fetch-Dest", "document"),
+    ("Sec-Fetch-Mode", "navigate"),
+    ("Sec-Fetch-Site", "same-site"),
+    #  ("Sec-Fetch-User", "?1"),
+    ("Priority", "u=0, i"),
+    ("TE", "trailers"),
+)
 HEADERS_FIREFOX_140 = (
     ("User-Agent", "Mozilla/5.0 ({}; rv:140.0) Gecko/20100101 Firefox/140.0"),
     ("Accept", "text/html,application/xhtml+xml,"
@@ -1256,6 +1319,24 @@ HEADERS_FIREFOX_128 = (
     ("Sec-Fetch-Mode", "no-cors"),
     ("Sec-Fetch-Site", "same-origin"),
     ("TE", "trailers"),
+)
+HEADERS_CHROMIUM_150 = (
+    ("Connection", "keep-alive"),
+    ("sec-ch-ua", '"Not;A=Brand";v="8", "Chromium";v="150"'),
+    ("sec-ch-ua-mobile", "?0"),
+    ("sec-ch-ua-platform", '"Windows"'),
+    ("Upgrade-Insecure-Requests", "1"),
+    ("User-Agent", "Mozilla/5.0 ({}) AppleWebKit/537.36 (KHTML, "
+                   "like Gecko) Chrome/150.0.0.0 Safari/537.36"),
+    ("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,"
+               "image/avif,image/webp,image/apng,*/*;q=0.8,"
+               "application/signed-exchange;v=b3;q=0.7"),
+    ("Sec-Fetch-Site", "none"),
+    ("Sec-Fetch-Mode", "navigate"),
+    #  ("Sec-Fetch-User", "?1"),
+    ("Sec-Fetch-Dest", "document"),
+    ("Accept-Encoding", None),
+    ("Accept-Language", "en-US,en;q=0.9"),
 )
 HEADERS_CHROMIUM_138 = (
     ("Connection", "keep-alive"),
@@ -1294,15 +1375,35 @@ HEADERS_CHROMIUM_111 = (
     ("content-length", None),
 )
 HEADERS = {
-    "firefox"    : HEADERS_FIREFOX_140,
+    "firefox"    : HEADERS_FIREFOX_153,
+    "firefox/153": HEADERS_FIREFOX_153,
     "firefox/140": HEADERS_FIREFOX_140,
     "firefox/128": HEADERS_FIREFOX_128,
-    "chrome"     : HEADERS_CHROMIUM_138,
+    "chrome"     : HEADERS_CHROMIUM_150,
+    "chrome/150" : HEADERS_CHROMIUM_150,
     "chrome/138" : HEADERS_CHROMIUM_138,
     "chrome/111" : HEADERS_CHROMIUM_111,
 }
 
-CIPHERS_FIREFOX = (
+CIPHERS_FIREFOX_153 = (
+    "TLS_AES_128_GCM_SHA256:"
+    "TLS_CHACHA20_POLY1305_SHA256:"
+    "TLS_AES_256_GCM_SHA384:"
+    "ECDHE-ECDSA-AES128-GCM-SHA256:"
+    "ECDHE-RSA-AES128-GCM-SHA256:"
+    "ECDHE-ECDSA-CHACHA20-POLY1305:"
+    "ECDHE-RSA-CHACHA20-POLY1305:"
+    "ECDHE-ECDSA-AES256-GCM-SHA384:"
+    "ECDHE-RSA-AES256-GCM-SHA384:"
+    "ECDHE-ECDSA-AES256-SHA:"
+    "ECDHE-RSA-AES128-SHA:"
+    "ECDHE-RSA-AES256-SHA:"
+    "AES128-GCM-SHA256:"
+    "AES256-GCM-SHA384:"
+    "AES128-SHA:"
+    "AES256-SHA"
+)
+CIPHERS_FIREFOX_140 = (
     "TLS_AES_128_GCM_SHA256:"
     "TLS_CHACHA20_POLY1305_SHA256:"
     "TLS_AES_256_GCM_SHA384:"
@@ -1339,10 +1440,12 @@ CIPHERS_CHROMIUM = (
     "AES256-SHA"
 )
 CIPHERS = {
-    "firefox"    : CIPHERS_FIREFOX,
-    "firefox/140": CIPHERS_FIREFOX,
-    "firefox/128": CIPHERS_FIREFOX,
+    "firefox"    : CIPHERS_FIREFOX_153,
+    "firefox/153": CIPHERS_FIREFOX_153,
+    "firefox/140": CIPHERS_FIREFOX_140,
+    "firefox/128": CIPHERS_FIREFOX_140,
     "chrome"     : CIPHERS_CHROMIUM,
+    "chrome/150" : CIPHERS_CHROMIUM,
     "chrome/138" : CIPHERS_CHROMIUM,
     "chrome/111" : CIPHERS_CHROMIUM,
 }
@@ -1367,7 +1470,7 @@ except AttributeError:
     ZSTD = False
 
 # set (urllib3) warnings filter
-action = config.get((), "warnings", "default")
+action = config.getg("warnings", "default")
 if action:
     try:
         import warnings

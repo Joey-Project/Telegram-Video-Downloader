@@ -18,6 +18,11 @@ __tests__ = (
 },
 
 {
+    "#url"  : "https://ecchi.iwara.tv/profile/user2426993",
+    "#class": iwara.IwaraUserExtractor,
+},
+
+{
     "#url"     : "https://www.iwara.ai/profile/goldenapple",
     "#class"   : iwara.IwaraUserExtractor,
     "#results" : (
@@ -283,6 +288,46 @@ Twitter : https://x.com/croove_nsfw\
         "role"       : "user",
         "status"     : "active",
     },
+},
+
+{
+    "#url"     : "https://www.iwara.tv/video/alEv09J4n6lIFQ/project-diva-mega39s-mod-romeo-and-cinderella",
+    "#comment" : "embedded youtube video",
+    "#class"   : iwara.IwaraVideoExtractor,
+    "#options" : {"embeds": True},
+    "#results" : "ytdl:https://youtu.be/ctEzwsBE8hc",
+
+    "date"        : "dt:2026-08-09 14:28:55",
+    "date_updated": "dt:2026-08-09 16:52:19",
+    "duration"    : None,
+    "extension"   : "",
+    "file_id"     : "alEv09J4n6lIFQ",
+    "filename"    : "",
+    "format"      : "embed",
+    "height"      : None,
+    "id"          : "alEv09J4n6lIFQ",
+    "rating"      : "general",
+    "size"        : None,
+    "slug"        : "project-diva-mega39s-mod-romeo-and-cinderella",
+    "title"       : "【PROJECT DIVA MEGA39's+ MOD】ロミオとシンデレラ (Romeo and Cinderella)",
+    "type"        : None,
+    "width"       : None,
+    "tags"        : [
+        "kagamine_rin",
+        "project_diva",
+        "uncategorized",
+        "vocaloid",
+    ],
+    "user"        : {
+        "name": "murakoshi_channel",
+    },
+},
+
+{
+    "#url"     : "https://www.iwara.ai/video/6QvQvzZnELJ9vv/bluearchive-rio",
+    "#comment" : "'iwara.tv' video at 'iwara.ai' URL",
+    "#class"   : iwara.IwaraVideoExtractor,
+    "#pattern" : r"https://\w+.iwara.tv/download\?hash=\w+&filename=7ba6e734-b9df-4588-88fc-4eef2bbf5c56_Source.mp4&path=2025%2F07%2F05&expires=\w+",
 },
 
 {
