@@ -68,6 +68,14 @@ pub(super) fn preview_metadata(value: &Value, resolved_url: &str) -> Value {
     if is_instagram_post(resolved_url) {
         metadata.insert("post_url".into(), resolved_url.into());
     }
+    if is_instagram_story(resolved_url)
+        && let Some(caption) = value
+            .get("story_caption")
+            .and_then(Value::as_str)
+            .filter(|text| !text.trim().is_empty() && text.len() <= 32 * 1024)
+    {
+        metadata.insert("story_caption".into(), caption.into());
+    }
     Value::Object(metadata)
 }
 
@@ -109,9 +117,6 @@ fn issue_description(code: &str) -> Option<&'static str> {
         "avatar_decode_error" => "FFmpeg reported an error while decoding the avatar.",
         "avatar_no_frame" => "FFmpeg did not produce a valid avatar image.",
         "avatar_input_invalid" => "The downloaded avatar could not be validated.",
-        "avatar_identity_unavailable" => {
-            "No usable account name was available for the avatar lookup."
-        }
         "avatar_lookup_timeout" => "The Instagram avatar lookup timed out.",
         "avatar_lookup_failed" => "The Instagram avatar lookup did not return a usable file.",
         "render_timeout" => "The preview renderer reached its overall time limit.",
@@ -119,9 +124,6 @@ fn issue_description(code: &str) -> Option<&'static str> {
         "render_interrupted" => "The previous preview render was interrupted before publication.",
         "metadata_unavailable" => "Instagram preview metadata was unavailable.",
         "metadata_save_failed" => "Preview metadata could not be saved for a future refresh.",
-        "legacy_metadata_unavailable" => {
-            "This archive predates saved preview metadata. Text is limited to information recoverable from the archive."
-        }
         _ => return None,
     })
 }
@@ -363,20 +365,16 @@ pub(crate) async fn refresh_instagram_preview(
     .context("Instagram preview input verification did not finish")??;
 
     let mut diagnostics: Vec<String> = Vec::new();
-    if legacy && !story {
-        diagnostics.push("legacy_metadata_unavailable".into());
-    }
     let avatar = if let Some(author) = author.as_deref() {
-        instagram_preview_avatar(config, author, None).await
-    } else {
-        Err("avatar_identity_unavailable")
-    };
-    let avatar = match avatar {
-        Ok(avatar) => Some(avatar),
-        Err(code) => {
-            diagnostics.push(code.into());
-            None
+        match instagram_preview_avatar(config, author, None).await {
+            Ok(avatar) => Some(avatar),
+            Err(code) => {
+                diagnostics.push(code.into());
+                None
+            }
         }
+    } else {
+        None
     };
     let metadata_dir = stage.join(METADATA_DIR);
     let rendered = render_instagram_preview(
@@ -440,13 +438,24 @@ mod tests {
             "SECRET=https://example.com".to_owned(),
             "avatar_lookup_timeout".to_owned(),
             "media_timeout".to_owned(),
+            "avatar_identity_unavailable".to_owned(),
+            "legacy_metadata_unavailable".to_owned(),
         ];
         let log = String::from_utf8(diagnostic_document(&codes).unwrap()).unwrap();
         assert_eq!(log.matches("media_timeout").count(), 1);
         assert!(log.contains("avatar_lookup_timeout"));
         assert!(!log.contains("SECRET"));
         assert!(!log.contains("https://"));
-        assert!(diagnostic_document(&["unknown".into()]).is_none());
+        assert!(!log.contains("avatar_identity_unavailable"));
+        assert!(!log.contains("legacy_metadata_unavailable"));
+        assert!(
+            diagnostic_document(&[
+                "unknown".into(),
+                "avatar_identity_unavailable".into(),
+                "legacy_metadata_unavailable".into(),
+            ])
+            .is_none()
+        );
     }
 
     #[test]
@@ -455,6 +464,7 @@ mod tests {
             &serde_json::json!({
                 "user": {"username":"example_user","profile_pic_url":"https://cdn.invalid/secret"},
                 "description":"Caption",
+                "story_caption":"Story text",
                 "audio_title":"Track",
                 "audio_artist":["Artist"],
                 "post_url":"https://example.com",
@@ -464,6 +474,7 @@ mod tests {
         );
         assert_eq!(metadata["username"], "example_user");
         assert_eq!(metadata["description"], "Caption");
+        assert!(!metadata.as_object().unwrap().contains_key("story_caption"));
         assert_eq!(metadata["post_url"], "https://www.instagram.com/p/Example/");
         assert!(!metadata.to_string().contains("cdn.invalid"));
     }

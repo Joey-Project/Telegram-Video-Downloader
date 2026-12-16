@@ -102,6 +102,78 @@ class InstagramPreviewTests(unittest.TestCase):
         )
         self.assertIsNone(ignores_post_date.published_at)
 
+    def test_story_caption_is_read_only_from_its_dedicated_story_field(self) -> None:
+        story = preview._story_metadata(
+            {
+                "description": "Linked Reel description must not appear",
+                "story_caption": "A caption for this Story",
+            },
+            None,
+        )
+        post = preview.PostMetadata.from_mapping(
+            {
+                "description": "Post caption",
+                "story_caption": "This field is not post metadata",
+            }
+        )
+
+        self.assertEqual(story.story_caption, "A caption for this Story")
+        self.assertEqual(story.caption, "")
+        self.assertEqual(post.caption, "Post caption")
+        self.assertIsNone(post.story_caption)
+
+    def test_absent_or_malformed_story_caption_creates_no_bubble(self) -> None:
+        invalid_values = (
+            None,
+            "",
+            " \n\t ",
+            7,
+            ["caption"],
+            {"text": "caption"},
+            "x" * (preview.MAX_CAPTION_BYTES + 1),
+            "invalid \ud800 caption",
+        )
+        for value in invalid_values:
+            with self.subTest(value_type=type(value).__name__):
+                source = {} if value is None else {"story_caption": value}
+                metadata = preview._story_metadata(source, None)
+                markup = preview._story_card_html(
+                    metadata,
+                    "data:image/png;base64,c3ludGhldGlj",
+                    None,
+                    ordinal=1,
+                    total=1,
+                )
+
+                self.assertIsNone(metadata.story_caption)
+                self.assertNotIn('class="story-caption-bubble"', markup)
+
+    def test_story_caption_escapes_markup_and_keeps_long_text_bounded(self) -> None:
+        caption = "第一行 <img src=x onerror=alert(1)>\n\n" + ("漢" * 6_000)
+        avatar_uri = "data:image/png;base64,cmVhbC1hdmF0YXI="
+        metadata = preview._story_metadata({"story_caption": caption}, None)
+        markup = preview._story_card_html(
+            metadata,
+            "data:image/png;base64,c3ludGhldGlj",
+            avatar_uri,
+            ordinal=1,
+            total=1,
+        )
+        bubble_style = markup.split(".story-caption-bubble{", 1)[1].split("}", 1)[0]
+        text_style = markup.split(".story-caption-text{", 1)[1].split("}", 1)[0]
+
+        self.assertIn('class="story-caption-bubble" aria-label="Story caption"', markup)
+        self.assertIn('class="story-caption-avatar"', markup)
+        self.assertEqual(markup.count(f'src="{avatar_uri}"'), 2)
+        self.assertIn(preview.html.escape(caption, quote=True), markup)
+        self.assertNotIn("<img src=x", markup)
+        self.assertIn("max-width:min(560px,calc(100% - 42px))", bubble_style)
+        self.assertIn("max-height:36%", bubble_style)
+        self.assertIn("overflow:hidden", bubble_style)
+        self.assertIn("white-space:pre-wrap", text_style)
+        self.assertIn("overflow-wrap:anywhere", text_style)
+        self.assertIn("-webkit-line-clamp:12", text_style)
+
     def test_post_timestamps_normalize_offsets_and_skip_invalid_candidates(self) -> None:
         metadata = preview.PostMetadata.from_mapping(
             {
@@ -929,7 +1001,12 @@ class InstagramPreviewTests(unittest.TestCase):
     def test_metadata_dir_uses_ordinal_sidecars_for_post_and_story(self) -> None:
         (self.input_dir / "renamed.jpg").write_bytes(b"synthetic media")
         os.chmod(self.input_dir / "renamed.jpg", 0o600)
-        self.sidecar("renamed.jpg", username="stale_creator", description="Stale caption")
+        self.sidecar(
+            "renamed.jpg",
+            username="stale_creator",
+            description="Stale caption",
+            story_caption="Stale Story caption",
+        )
 
         metadata_dir = self.root / "refresh-metadata"
         metadata_dir.mkdir(mode=0o700)
@@ -941,6 +1018,7 @@ class InstagramPreviewTests(unittest.TestCase):
                     "username": "fresh_creator",
                     "description": "Refreshed post caption",
                     "item_caption": "Refreshed item caption",
+                    "story_caption": "Refreshed Story caption",
                     "date": "2026-12-15T09:30:00+00:00",
                 }
             ),
@@ -1011,8 +1089,11 @@ class InstagramPreviewTests(unittest.TestCase):
                 self.assertNotIn("stale_creator", observed[0].html)
                 if story:
                     self.assertIn("2026-12-15 09:30:00 UTC", observed[0].html)
+                    self.assertIn("Refreshed Story caption", observed[0].html)
+                    self.assertNotIn("Stale Story caption", observed[0].html)
                 else:
                     self.assertIn("Refreshed post caption", observed[0].html)
+                    self.assertNotIn("Refreshed Story caption", observed[0].html)
                     self.assertNotIn("Stale caption", observed[0].html)
                     self.assertIn("Refreshed item caption", observed[1].html)
 
@@ -1081,6 +1162,7 @@ class InstagramPreviewTests(unittest.TestCase):
                     "date": "2026-12-15T09:30:00+00:00",
                     "post_date": "2026-12-14T12:00:00+00:00",
                     "description": "bad \ud800 caption not rendered by Story",
+                    "story_caption": "Dedicated caption <for this Story>",
                     "media_url": "https://cdn.example/private-story.mp4?token=secret",
                     "audio_artist": "Verified Artist",
                     "audio_title": "Verified Track",
@@ -1093,7 +1175,11 @@ class InstagramPreviewTests(unittest.TestCase):
         second = self.input_dir / "002.jpg.json"
         second.write_text(
             json.dumps(
-                {"audio_artist": "Artist", "audio_title": "bad \ud800 title"},
+                {
+                    "description": "Linked post text without a Story caption",
+                    "audio_artist": "Artist",
+                    "audio_title": "bad \ud800 title",
+                },
                 ensure_ascii=True,
             ),
             encoding="utf-8",
@@ -1127,11 +1213,14 @@ class InstagramPreviewTests(unittest.TestCase):
             return names
 
         def media_frame(_: object, __: object, ___: str, ____: Path, ordinal: int) -> bytes | None:
-            return PNG if ordinal == 1 else None
+            if ordinal == 1:
+                return PNG
+            raise preview.PreviewError("local input unavailable")
 
         with (
             patch.object(preview, "_media_frame", side_effect=media_frame),
             patch.object(preview, "_avatar_frame", return_value=None),
+            patch.object(preview, "_report_preview_issue") as report_issue,
             patch.object(preview, "_capture_cards", new=capture_story),
         ):
             names = preview.render_previews(
@@ -1150,13 +1239,18 @@ class InstagramPreviewTests(unittest.TestCase):
         self.assertNotIn("2026-12-14 12:00:00 UTC", observed[0].html)
         self.assertIn("Creator 名 🌱", observed[0].html)
         self.assertIn("Verified Artist · Verified Track", observed[0].html)
+        self.assertIn('class="story-caption-bubble"', observed[0].html)
+        self.assertIn("Dedicated caption &lt;for this Story&gt;", observed[0].html)
         self.assertNotIn("cdn.example", observed[0].html)
         self.assertNotIn("bad", observed[0].html)
         self.assertIn('class="creator-name">fallback_creator</div>', observed[1].html)
+        self.assertNotIn('class="story-caption-bubble"', observed[1].html)
+        self.assertNotIn("Linked post text without a Story caption", observed[1].html)
         self.assertNotIn("@fallback_creator", observed[1].html)
         self.assertNotIn("bad", observed[1].html)
         self.assertIn("Local media preview unavailable", observed[1].html)
         self.assertEqual(set(os.listdir(self.output_dir)), {"item-001.jpg", "item-002.jpg"})
+        report_issue.assert_any_call("media_no_frame")
 
     def test_story_render_supports_100_items_without_output_accumulation(self) -> None:
         files = [f"{index:03}.jpg" for index in range(1, preview.MAX_FILES + 1)]
@@ -1275,7 +1369,7 @@ class InstagramPreviewTests(unittest.TestCase):
         )
         for path in (image, video):
             os.chmod(path, 0o600)
-        self.sidecar("001.png", count=2)
+        self.sidecar("001.png", count=2, story_caption="Story caption · 中文 🌿")
         self.sidecar("002.mp4", count=2, media_caption="A genuine second-frame caption")
 
         names = preview.render_previews(

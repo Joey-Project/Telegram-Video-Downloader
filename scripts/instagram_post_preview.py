@@ -101,6 +101,7 @@ class PostMetadata:
     location: str | None
     post_url: str | None
     audio_credit: str | None = None
+    story_caption: str | None = None
 
     @classmethod
     def from_mapping(cls, value: dict[str, Any]) -> PostMetadata:
@@ -404,7 +405,11 @@ border-top:1px solid #e5e5e5;color:#616161;font-size:10px;line-height:1.4;overfl
 def _story_metadata(value: dict[str, Any] | None, fallback_username: str | None) -> PostMetadata:
     source = value if isinstance(value, dict) else {}
     normalized: dict[str, str] = {}
-    # Story cards render only identity and per-item date; leave captions and URLs unread.
+    # Story cards use the dedicated per-item caption field, never related-post descriptions.
+    try:
+        story_caption = _text(source.get("story_caption"), MAX_CAPTION_BYTES)
+    except PreviewError:
+        story_caption = None
     limits = {
         "username": MAX_FIELD_BYTES,
         "fullname": MAX_FIELD_BYTES,
@@ -422,6 +427,7 @@ def _story_metadata(value: dict[str, Any] | None, fallback_username: str | None)
     # per-media `date` is the only Story timestamp rendered here. `media_url` is
     # intentionally discarded; preview pixels always come from the local file.
     metadata = PostMetadata.from_mapping(normalized)
+    metadata = replace(metadata, story_caption=story_caption)
     if metadata.username is None and fallback_username is not None:
         metadata = replace(metadata, username=fallback_username)
     return metadata
@@ -495,6 +501,19 @@ def _story_card_html(
         subline = f'<div class="creator-subline">{"".join(subline_parts)}</div>'
     else:
         subline = ""
+    caption_bubble = ""
+    if metadata.story_caption:
+        caption_avatar = (
+            f'<img class="story-caption-avatar" src="{html.escape(avatar_uri, quote=True)}" alt="">'
+            if avatar_uri
+            else ""
+        )
+        caption_bubble = (
+            '<aside class="story-caption-bubble" aria-label="Story caption">'
+            f'{caption_avatar}<div class="story-caption-text">'
+            f"{_escape(metadata.story_caption)}</div>"
+            "</aside>"
+        )
     theme = "has-media" if hero_uri else "media-missing"
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width={CSS_WIDTH}">
@@ -527,10 +546,18 @@ font-variant-numeric:tabular-nums;white-space:nowrap}}
 line-height:15px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}}
 .story-music{{min-width:0;max-width:100%;color:#fff;font-size:13px;
 line-height:16px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}}
+.story-caption-bubble{{position:absolute;z-index:2;left:21px;bottom:24px;display:flex;
+align-items:flex-start;gap:10px;width:max-content;max-width:min(560px,calc(100% - 42px));
+max-height:36%;overflow:hidden;padding:12px 14px;background:rgba(249,248,245,.96);
+border:1px solid #aeb6b7;border-radius:8px;color:#202b30}}
+.story-caption-avatar{{width:30px;height:30px;flex:0 0 30px;border-radius:50%;object-fit:cover}}
+.story-caption-text{{min-width:0;overflow:hidden;
+font-size:14px;line-height:1.45;white-space:pre-wrap;overflow-wrap:anywhere;
+display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:12}}
 </style></head><body><main class="sheet story-sheet {theme}">
 {hero}{progress}<header class="story-overlay">{avatar}<div class="creator-lines">
 <div class="creator-main"><div class="creator-name">{name}</div>{timestamp}</div>
-{subline}</div></header>
+{subline}</div></header>{caption_bubble}
 </main></body></html>"""
 
 
@@ -1048,6 +1075,7 @@ def _story_cards(
         try:
             frame = _media_frame(ffmpeg, input_fd, filename, temporary_dir, ordinal)
         except PreviewError:
+            _report_preview_issue("media_no_frame")
             frame = None
         yield PreviewCard(
             f"item-{ordinal:03}",

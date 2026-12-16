@@ -1233,16 +1233,16 @@ async fn prepare_instagram_previews_with_plan(
         tracing::warn!("Instagram preview metadata could not be retained for refresh");
         diagnostics.push("metadata_save_failed".into());
     }
-    let avatar = match author.as_deref() {
-        Some(author) => instagram_preview_avatar(config, author, owner_avatar_url.as_deref()).await,
-        None => Err("avatar_identity_unavailable"),
-    };
-    let avatar = match avatar {
-        Ok(avatar) => Some(avatar),
-        Err(issue) => {
-            diagnostics.push(issue.into());
-            None
+    let avatar = if let Some(author) = author.as_deref() {
+        match instagram_preview_avatar(config, author, owner_avatar_url.as_deref()).await {
+            Ok(avatar) => Some(avatar),
+            Err(issue) => {
+                diagnostics.push(issue.into());
+                None
+            }
         }
+    } else {
+        None
     };
     let output = staging.join(PREVIEW_DIR);
     let output_identity = match root.entry_identity_if_parent_exists(&output)? {
@@ -2562,7 +2562,8 @@ printf 'synthetic card' > "$output/item-001.jpg"
             .unwrap();
         root.create_new_bound_file(
             &sidecar,
-            br#"{"date":"2026-12-15 12:02:03","media_id":"456"}"#,
+            r#"{"date":"2026-12-15 12:02:03","media_id":"456","story_caption":"古早视频两条"}"#
+                .as_bytes(),
             0o600,
         )
         .unwrap();
@@ -2575,7 +2576,7 @@ printf 'synthetic card' > "$output/item-001.jpg"
             previews: Vec::new(),
             preview_diagnostics: Vec::new(),
         };
-        let (previews, prefixes, _) =
+        let (previews, prefixes, diagnostics) =
             prepare_instagram_previews(&config, &root, &staging, &originals)
                 .await
                 .unwrap();
@@ -2584,6 +2585,12 @@ printf 'synthetic card' > "$output/item-001.jpg"
         assert_eq!(previews[0].item, Some(1));
         assert_eq!(std::fs::read(media).unwrap(), b"original bytes");
         assert!(!sidecar.exists());
+        assert!(diagnostics.is_empty());
+        let archived: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(staging.join(".instagram-preview-metadata/001.jpg.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(archived["story_caption"], "古早视频两条");
     }
 
     #[tokio::test]
