@@ -522,7 +522,7 @@ mod tests {
         let scratch_root = RootedFs::new(scratch.path()).unwrap();
         let (files, author, legacy) =
             refresh_inputs(&root, &archive, &originals, &scratch_root, scratch.path()).unwrap();
-        assert_eq!(files, [media.clone()]);
+        assert_eq!(files.as_slice(), std::slice::from_ref(&media));
         assert_eq!(author.as_deref(), Some("example_user"));
         assert!(!legacy);
         let sidecar = scratch.path().join(METADATA_DIR).join(metadata_name(1));
