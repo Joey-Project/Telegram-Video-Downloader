@@ -76,6 +76,17 @@ pub(crate) fn canonicalize_story_homepage(raw: &str) -> Option<String> {
     Some(format!("https://www.instagram.com/stories/{owner}/"))
 }
 
+pub(crate) fn canonicalize_story_username(raw: &str) -> Option<String> {
+    if matches!(raw, "." | "..") || !valid_instagram_homepage_owner(raw) {
+        return None;
+    }
+    Some(format!("https://www.instagram.com/stories/{raw}/"))
+}
+
+pub(crate) fn canonicalize_story_target(raw: &str) -> Option<String> {
+    canonicalize_story_username(raw).or_else(|| canonicalize_story_homepage(raw))
+}
+
 fn canonical_story_collection_url(raw: &str) -> Option<&str> {
     let owner = raw
         .strip_prefix("https://www.instagram.com/stories/")?
@@ -2007,6 +2018,36 @@ exit 39
                 canonical_story_collection_url(unsupported_internal),
                 None,
                 "{unsupported_internal}"
+            );
+        }
+    }
+
+    #[test]
+    fn story_username_canonicalizes_only_valid_instagram_owners() {
+        assert_eq!(
+            canonicalize_story_username("creator.example"),
+            canonicalize_story_homepage("https://www.instagram.com/creator.example/"),
+        );
+        assert_eq!(
+            canonicalize_story_target("creator.example"),
+            canonicalize_story_target("https://www.instagram.com/creator.example/"),
+        );
+
+        for unsupported in [
+            "",
+            ".",
+            "..",
+            "creator/avatar",
+            "@creator",
+            "accounts",
+            "https://instagram.com/creator/",
+            "ftp://instagram.com/creator/",
+            "测试",
+        ] {
+            assert_eq!(
+                canonicalize_story_username(unsupported),
+                None,
+                "{unsupported}"
             );
         }
     }

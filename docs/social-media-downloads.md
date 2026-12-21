@@ -6,7 +6,7 @@
 
 下载成功后 Bot 会回复原文件。预览渲染、素材处理或归档预览元数据实际失败时，才会附上 `instagram-preview.log`，记录失败阶段和错误类别。来源缺少可选配字或头像身份时会照常生成卡片。发送 `/preview <任务 ID>` 可用归档原件重新渲染并单独发送预览卡。任务 ID 可在诊断附件的说明或 `/queue history` 中找到。旧归档的预览文案可能限于文件名和任务记录中可恢复的信息。
 
-发送 `/story https://www.instagram.com/USERNAME/` 可下载该账号当前可见的所有活跃 Story，适合没有单条分享链接的情况。Bot 会用 Mac 上配置的 Instagram 会话读取该账号的 Story，并将原文件和每条 Story 的预览卡回复到这条指令。每次最多处理 100 条，超限会报错。直接发送主页链接仍会下载头像。
+发送 `/story USERNAME` 或 `/story https://www.instagram.com/USERNAME/` 可下载该账号当前可见的所有活跃 Story，适合没有单条分享链接的情况。Bot 会用 Mac 上配置的 Instagram 会话读取该账号的 Story，并将原文件和每条 Story 的预览卡回复到这条指令。每次最多处理 100 条，超限会报错。直接发送主页链接仍会下载头像。
 
 ## Mac 配置
 
