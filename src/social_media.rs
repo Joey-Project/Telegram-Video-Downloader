@@ -76,6 +76,17 @@ pub(crate) fn canonicalize_story_homepage(raw: &str) -> Option<String> {
     Some(format!("https://www.instagram.com/stories/{owner}/"))
 }
 
+pub(crate) fn canonicalize_story_username(raw: &str) -> Option<String> {
+    if matches!(raw, "." | "..") || !valid_instagram_homepage_owner(raw) {
+        return None;
+    }
+    Some(format!("https://www.instagram.com/stories/{raw}/"))
+}
+
+pub(crate) fn canonicalize_story_target(raw: &str) -> Option<String> {
+    canonicalize_story_username(raw).or_else(|| canonicalize_story_homepage(raw))
+}
+
 fn canonical_story_collection_url(raw: &str) -> Option<&str> {
     let owner = raw
         .strip_prefix("https://www.instagram.com/stories/")?
@@ -333,6 +344,14 @@ pub(crate) fn is_instagram_post(url: &str) -> bool {
     media_code(shortcode)
 }
 
+pub(crate) fn instagram_video_post_shortcode(url: &str) -> Option<&str> {
+    let shortcode = url
+        .strip_prefix("https://www.instagram.com/reel/")
+        .or_else(|| url.strip_prefix("https://www.instagram.com/tv/"))?
+        .strip_suffix('/')?;
+    media_code(shortcode).then_some(shortcode)
+}
+
 pub(crate) fn is_instagram_story(url: &str) -> bool {
     if canonical_story_collection_url(url).is_some() {
         return true;
@@ -353,6 +372,12 @@ pub(crate) fn is_instagram_story(url: &str) -> bool {
         return false;
     };
     highlight.starts_with("aGlnaGxpZ2h0") && media_code(highlight) && numeric_id(story_id)
+}
+
+fn is_instagram_metadata_url(url: &str) -> bool {
+    is_instagram_post(url)
+        || instagram_video_post_shortcode(url).is_some()
+        || is_instagram_story(url)
 }
 
 fn valid_user(value: &str) -> bool {
@@ -525,11 +550,7 @@ async fn download_instagram(
     .await?;
     let staging_is_empty = std::fs::read_dir(staging)?.next().is_none();
     if primary.status.success() && !staging_is_empty {
-        return media_files(
-            staging,
-            story_collection,
-            is_instagram_post(url) || is_instagram_story(url),
-        );
+        return media_files(staging, story_collection, is_instagram_metadata_url(url));
     }
     if primary.diagnostics.failure == InstagramFailure::Account
         && let Some(fallback) = &profiles.fallback
@@ -547,11 +568,7 @@ async fn download_instagram(
         .await?;
         let staging_is_empty = std::fs::read_dir(staging)?.next().is_none();
         if fallback_outcome.status.success() && !staging_is_empty {
-            return media_files(
-                staging,
-                story_collection,
-                is_instagram_post(url) || is_instagram_story(url),
-            );
+            return media_files(staging, story_collection, is_instagram_metadata_url(url));
         }
         let primary_logout = primary.auth_summary.filter(|summary| {
             !matches!(summary.diagnosis, InstagramAuthDiagnosis::CheckUnavailable)
@@ -689,7 +706,7 @@ async fn run_instagram_with_recovery(
     ]);
     command.arg(url).arg("--directory").arg(staging);
     command.args(["--range", &range, "--filename", filename]);
-    if is_instagram_post(url) || is_instagram_story(url) {
+    if is_instagram_metadata_url(url) {
         command.arg("--write-metadata");
     }
     command.arg("--profile-path").arg(&selected_path);
@@ -815,7 +832,7 @@ async fn run_instagram(
     ]);
     command.arg("--directory").arg(staging);
     command.args(["--filename", filename]);
-    if is_instagram_post(url) || is_instagram_story(url) {
+    if is_instagram_metadata_url(url) {
         command.arg("--write-metadata");
     }
     if let Some(extractors) = extractors {
@@ -1672,6 +1689,10 @@ case "$4" in
                 [ "${{13}}" = --write-metadata ] && [ "${{14}}" = --profile-path ] || exit 38
                 [ -d "$TMPDIR" ] && [ "${{16}}" = --extractors ] || exit 38
                 [ -d "${{17}}" ] && [ -f "${{17}}/instagram_carousel_captions.py" ] || exit 38 ;;
+            'https://www.instagram.com/reel/Example/' | 'https://www.instagram.com/tv/Example/')
+                [ "${{10}}" = 1-65 ] && [ "${{12}}" = '{{num:0>3}}.{{extension}}' ] || exit 35
+                [ "${{13}}" = --write-metadata ] && [ "${{14}}" = --profile-path ] || exit 38
+                [ -d "$TMPDIR" ] && [ -z "${{16}}" ] || exit 38 ;;
             'https://www.instagram.com/stories/creator/123/' | 'https://www.instagram.com/s/aGlnaGxpZ2h0OjEy?story_media_id=456')
                 [ "${{10}}" = 1-65 ] && [ "${{12}}" = '{{num:0>3}}.{{extension}}' ] || exit 35
                 [ "${{13}}" = --write-metadata ] && [ "${{14}}" = --profile-path ] || exit 38
@@ -1719,6 +1740,14 @@ exit 39
             Some("https://x.com/creator/status/12345".into())
         );
         assert!(is_instagram_post("https://www.instagram.com/p/Example/"));
+        assert_eq!(
+            canonicalize_url("https://instagram.com/reel/Example/?igsh=tracking"),
+            Some("https://www.instagram.com/reel/Example/".into())
+        );
+        assert_eq!(
+            canonicalize_url("https://instagram.com/tv/Example/?igsh=tracking"),
+            Some("https://www.instagram.com/tv/Example/".into())
+        );
         for story in [
             "https://www.instagram.com/stories/creator/",
             "https://www.instagram.com/stories/creator/123/",
@@ -1745,6 +1774,43 @@ exit 39
             "https://instagram.com/p/Example/",
         ] {
             assert!(!is_instagram_post(non_post), "{non_post}");
+        }
+    }
+
+    #[test]
+    fn instagram_video_shortcode_matches_only_canonical_reel_and_tv_urls() {
+        for (url, shortcode) in [
+            (
+                "https://www.instagram.com/reel/ReelSynthetic_1/",
+                "ReelSynthetic_1",
+            ),
+            (
+                "https://www.instagram.com/tv/LegacySynthetic-2/",
+                "LegacySynthetic-2",
+            ),
+        ] {
+            assert_eq!(instagram_video_post_shortcode(url), Some(shortcode));
+            assert!(
+                !is_instagram_post(url),
+                "video routes stay outside p-only checks"
+            );
+        }
+
+        for unsupported in [
+            "https://instagram.com/reel/ReelSynthetic_1/",
+            "https://www.instagram.com/reel/ReelSynthetic_1",
+            "https://www.instagram.com/reel/ReelSynthetic_1/?igsh=tracking",
+            "https://www.instagram.com/reel/ReelSynthetic_1/extra/",
+            "https://www.instagram.com/reels/ReelSynthetic_1/",
+            "https://www.instagram.com/p/ReelSynthetic_1/",
+            "https://www.instagram.com/tv/Bad%2FCode/",
+            "https://www.instagram.com/tv//",
+        ] {
+            assert_eq!(
+                instagram_video_post_shortcode(unsupported),
+                None,
+                "{unsupported}"
+            );
         }
     }
 
@@ -1813,11 +1879,20 @@ exit 39
         );
 
         let bare = Url::parse("https://www.instagram.com/share/BareShareSynthetic/").unwrap();
+        let resolved_reel =
+            instagram_share_redirect_target(&bare, "../../reel/ResolvedReelSynthetic/");
         assert_eq!(
-            instagram_share_redirect_target(&bare, "../../reel/ResolvedReelSynthetic/"),
+            resolved_reel,
             Some(InstagramShareRedirect::Content(
                 "https://www.instagram.com/reel/ResolvedReelSynthetic/".into()
             ))
+        );
+        let Some(InstagramShareRedirect::Content(resolved_reel_url)) = resolved_reel else {
+            panic!("share link did not resolve to a Reel");
+        };
+        assert_eq!(
+            instagram_video_post_shortcode(&resolved_reel_url),
+            Some("ResolvedReelSynthetic")
         );
         assert_eq!(
             instagram_share_redirect_target(
@@ -1948,6 +2023,36 @@ exit 39
     }
 
     #[test]
+    fn story_username_canonicalizes_only_valid_instagram_owners() {
+        assert_eq!(
+            canonicalize_story_username("creator.example"),
+            canonicalize_story_homepage("https://www.instagram.com/creator.example/"),
+        );
+        assert_eq!(
+            canonicalize_story_target("creator.example"),
+            canonicalize_story_target("https://www.instagram.com/creator.example/"),
+        );
+
+        for unsupported in [
+            "",
+            ".",
+            "..",
+            "creator/avatar",
+            "@creator",
+            "accounts",
+            "https://instagram.com/creator/",
+            "ftp://instagram.com/creator/",
+            "测试",
+        ] {
+            assert_eq!(
+                canonicalize_story_username(unsupported),
+                None,
+                "{unsupported}"
+            );
+        }
+    }
+
+    #[test]
     fn media_file_order_uses_story_ordinal_and_story_limit_is_one_hundred() {
         let fixture = tempfile::tempdir().unwrap();
         for name in ["002-story-c.mp4", "001-story-b.mp4", "001-story-a.jpg"] {
@@ -2046,7 +2151,7 @@ exit 39
     }
 
     #[tokio::test]
-    async fn gallery_metadata_is_enabled_for_posts_and_supported_stories() {
+    async fn gallery_metadata_is_enabled_for_posts_videos_and_supported_stories() {
         use std::os::unix::fs::PermissionsExt;
 
         let fixture = tempfile::tempdir().unwrap();
@@ -2105,8 +2210,8 @@ if [ "$metadata" = 1 ]; then printf '%s\n' '{}' >001.jpg.json; fi
         };
         let urls = [
             ("https://www.instagram.com/p/Example/", false, true),
-            ("https://www.instagram.com/reel/Example/", false, false),
-            ("https://www.instagram.com/tv/Example/", false, false),
+            ("https://www.instagram.com/reel/Example/", false, true),
+            ("https://www.instagram.com/tv/Example/", false, true),
             (
                 "https://www.instagram.com/stories/creator/123/",
                 false,
@@ -2631,7 +2736,7 @@ exit 2
             temp,
             "python-recovered",
             20,
-            "printf 'recovered' >\"$8/001.jpg\"; exit 0",
+            "printf 'recovered' >\"$8/001.jpg\"; printf '{}\\n' >\"$8/001.jpg.json\"; exit 0",
         );
         let recovered_python_path = recovered_python.0.clone();
         let config_with = |python| {
@@ -2662,7 +2767,9 @@ exit 2
             .unwrap(),
             [recovered_staging.join("001.jpg")]
         );
-        for (index, (story_url, story_collection)) in [
+        for (index, (url, story_collection)) in [
+            ("https://www.instagram.com/reel/Example/", false),
+            ("https://www.instagram.com/tv/Example/", false),
             ("https://www.instagram.com/stories/creator/123/", false),
             (
                 "https://www.instagram.com/s/aGlnaGxpZ2h0OjEy?story_media_id=456",
@@ -2673,12 +2780,12 @@ exit 2
         .into_iter()
         .enumerate()
         {
-            let staging = temp.join(format!("recovered-story-{index}"));
+            let staging = temp.join(format!("recovered-url-{index}"));
             std::fs::create_dir(&staging).unwrap();
             assert_eq!(
                 download_instagram(
                     &config_with(recovered_python_path.clone()),
-                    story_url,
+                    url,
                     &staging,
                     &recovered_profiles,
                     story_collection,
@@ -2686,12 +2793,12 @@ exit 2
                 .await
                 .unwrap(),
                 [staging.join("001.jpg")],
-                "{story_url}"
+                "{url}"
             );
         }
         assert_eq!(
             std::fs::read_to_string(recovered_python.1).unwrap(),
-            "status:primary\nrestore:primary\n".repeat(4)
+            "status:primary\nrestore:primary\n".repeat(6)
         );
 
         let readable_python = mock_instagram_session_python(

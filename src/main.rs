@@ -8860,7 +8860,9 @@ async fn replay_message(config_path: PathBuf, text: String) -> Result<()> {
         }
         RouteResult::PdfUsage => bail!("usage: /pdf https://example.com"),
         RouteResult::HtmlUsage => bail!("usage: /html https://example.com"),
-        RouteResult::StoryUsage => bail!("usage: /story https://www.instagram.com/USERNAME/"),
+        RouteResult::StoryUsage => {
+            bail!("Use /story USERNAME or /story https://www.instagram.com/USERNAME/")
+        }
         RouteResult::Help => {
             println!("{}", help_message());
             Ok(())
@@ -9283,7 +9285,7 @@ async fn handle_message(
             send_or_log(
                 &telegram,
                 chat_id,
-                "Usage: /story https://www.instagram.com/USERNAME/".to_string(),
+                "Use /story USERNAME or /story https://www.instagram.com/USERNAME/".to_string(),
             )
             .await;
         }
@@ -9486,7 +9488,7 @@ fn help_message() -> String {
         "/help - Show this help.",
         "/pdf URL - Save a webpage as PDF, including WeChat articles.",
         "/html URL - Save one public webpage as self-contained HTML.",
-        "/story INSTAGRAM_PROFILE_URL - Download all currently visible Stories from an Instagram profile.",
+        "/story USERNAME - Download all currently visible Stories. An Instagram profile URL also works.",
         "/file - Open the private file manager in a private chat.",
         "/settings - Manage media libraries and download defaults in a private chat.",
         "/queue - View active tasks; use /queue history [page] for history.",
@@ -20050,7 +20052,7 @@ mod tests {
                     "message_id": message_id,
                     "chat": {"id": chat_id, "type": "private"},
                     "from": {"id": sender_id},
-                    "text": "/story https://www.instagram.com/creator.example/?igsh=tracking"
+                    "text": "/story creator.example"
                 }
             })
         };
@@ -20757,7 +20759,7 @@ print(json.dumps({"ok": True}))
             "/help",
             "/pdf URL",
             "/html URL",
-            "/story INSTAGRAM_PROFILE_URL",
+            "/story USERNAME",
             "/torrents filter KEYWORDS",
             "/torrents filter sheep detective",
             "tap Move, and reply with the destination folder",

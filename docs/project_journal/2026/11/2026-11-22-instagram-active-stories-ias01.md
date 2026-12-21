@@ -3,7 +3,7 @@ id: 20261122-ias01
 title: Download active Instagram Stories from a profile link
 status: completed
 created: 2026-11-22
-updated: 2026-11-22
+updated: 2026-12-21
 branch: "codex/instagram-active-stories"
 pr: ""
 supersedes: []
@@ -12,7 +12,7 @@ superseded_by: ""
 
 # Download active Instagram Stories from a profile link
 
-- Admit `/story <Instagram profile URL>` through the same owner-only queue as single Instagram media. Plain profile URLs continue to resolve to avatars.
+- Admit `/story USERNAME` and `/story <Instagram profile URL>` through the same owner-only queue as single Instagram media. A bare username and the corresponding profile URL resolve to the same Story collection URL. Plain profile URLs continue to resolve to avatars.
 - Download the active Stories visible to the configured Instagram session and reply with their original files to the command message. Reject batches above 100 items before publication. Retry reuses archived files and durable delivery receipts when available.
 - Accept verified files when gallery-dl succeeds after a recovered downloader error. A failed exit or invalid staging still blocks publication.
 

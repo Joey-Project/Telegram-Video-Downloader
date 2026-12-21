@@ -137,7 +137,7 @@ pub fn route_message(text: &str, auto_pdf_domains: &[String]) -> RouteResult {
     if let Some(args) = story_command_args(trimmed) {
         let mut parts = args.split_whitespace();
         return match (parts.next(), parts.next()) {
-            (Some(profile), None) => crate::social_media::canonicalize_story_homepage(profile)
+            (Some(target), None) => crate::social_media::canonicalize_story_target(target)
                 .map(|url| RouteResult::Jobs(vec![JobRequest::Social { url }]))
                 .unwrap_or(RouteResult::StoryUsage),
             _ => RouteResult::StoryUsage,
@@ -1061,6 +1061,14 @@ mod tests {
                 }])
             );
         }
+        for command in ["/story", "/story@DownloaderBot"] {
+            assert_eq!(
+                route_message(&format!("{command} creator.example"), &auto_pdf_domains()),
+                RouteResult::Jobs(vec![JobRequest::Social {
+                    url: stories.into()
+                }])
+            );
+        }
         assert_eq!(
             route_message(profile, &auto_pdf_domains()),
             RouteResult::Jobs(vec![JobRequest::Social {
@@ -1078,6 +1086,15 @@ mod tests {
         for input in [
             "/story",
             "/story @creator",
+            "/story .",
+            "/story ..",
+            "/story creator/avatar",
+            "/story creator\\avatar",
+            "/story accounts",
+            "/story https://instagram.com/creator/ extra",
+            "/story creator.example extra",
+            "/story ftp://instagram.com/creator/",
+            "/story 测试",
             "/story https://instagram.com/creator/ https://instagram.com/other/",
             "/story https://notinstagram.com/creator/",
             "/story https://instagram.com/accounts/",

@@ -6,7 +6,7 @@
 
 下载成功后 Bot 会回复原文件。预览渲染、素材处理或归档预览元数据实际失败时，才会附上 `instagram-preview.log`，记录失败阶段和错误类别。来源缺少可选配字或头像身份时会照常生成卡片。发送 `/preview <任务 ID>` 可用归档原件重新渲染并单独发送预览卡。任务 ID 可在诊断附件的说明或 `/queue history` 中找到。旧归档的预览文案可能限于文件名和任务记录中可恢复的信息。
 
-发送 `/story https://www.instagram.com/USERNAME/` 可下载该账号当前可见的所有活跃 Story，适合没有单条分享链接的情况。Bot 会用 Mac 上配置的 Instagram 会话读取该账号的 Story，并将原文件和每条 Story 的预览卡回复到这条指令。每次最多处理 100 条，超限会报错。直接发送主页链接仍会下载头像。
+发送 `/story USERNAME` 或 `/story https://www.instagram.com/USERNAME/` 可下载该账号当前可见的所有活跃 Story，适合没有单条分享链接的情况。Bot 会用 Mac 上配置的 Instagram 会话读取该账号的 Story，并将原文件和每条 Story 的预览卡回复到这条指令。每次最多处理 100 条，超限会报错。直接发送主页链接仍会下载头像。
 
 ## Mac 配置
 
@@ -80,6 +80,8 @@ social_archive_dir = "~/Pictures/.telegram-video-downloader-social"
 采用默认下载设置时，完整原始文件发布到所选下载位置下的 `.telegram-video-downloader-social/TASK_ID`，下载失败或中断的片段留在媒体库根目录的 `.telegram-video-downloader-social-staging`。
 
 新下载的 Instagram 帖子和 Story 以附件组回复，每组最多 10 个，预览卡也计入这个上限。原媒体保留帖子顺序、格式和字节。新下载的帖子用可取得的用户名、发布时间、帖子短码及序号命名。Story 使用各条的发布时间和媒体 ID，文件格式和字节保持原样。上传失败时，可从 /queue 重试，同一 Bot 上的任务会复用已经验证的文件及已确认的发送回执。已归档的任务继续沿用归档时的发送方式、文件名和回执。超过上传上限的文件会留在 Mac，其余文件会继续发送。File Manager 的 Video staging 清理目前只处理它能识别的常规视频任务。
+
+新下载的 Reel 和旧版 IGTV（含分享链接）也使用用户名、发布时间、短码及序号命名。缺少发布时间时省略该字段，缺少用户名时使用 `instagram`。Mac 归档和 Telegram 文件回复使用同一个文件名。
 
 Instagram 帖子的高清归档卡将发布者和头像放在主图上方，在主图下完整展开帖文，保留原有换行和段落。每条 Story 生成独立的 9:16 归档卡，保留完整画面，上沿以白色文字叠加用户名、时间和音乐信息。顶部白色进度条表示这一条在本次归档中的位置。发布时间按来源的绝对时间显示为 `YYYY-MM-DD HH:mm:ss UTC`，Story 使用自己的发布时间，缺失时省略。来源提供音乐标题与艺人时，卡片会显示这两个字段。提取器提供独立媒体配字时，对应图片后的预览卡也会保留该配字。预览优先生成 HEIC，编码不可用时使用高质量 JPEG，作为可保存的图像文件放在回复里，也保存在任务的 .instagram-previews 子目录中。若 Bot 在渲染 Story 预览时中断，从 /queue 重试可直接发送已校验的原件，即使 Story 已过期。
 

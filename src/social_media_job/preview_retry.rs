@@ -2,10 +2,10 @@
 
 use super::{
     INSTAGRAM_ALBUM_MANIFEST_VERSION, MAX_INSTAGRAM_METADATA, Originals, archive_path, bot_id,
-    collect_instagram_previews, instagram_preview_avatar, instagram_story_owner, load_originals,
-    owner_matches, private_directory_identity, private_instagram_avatar_directory,
-    social_storage_root, story_avatar_author_allowed, valid_instagram_username, valid_name,
-    verified_file_digest,
+    collect_instagram_previews, instagram_preview_avatar, instagram_sidecar_username,
+    instagram_story_owner, load_originals, owner_matches, private_directory_identity,
+    private_instagram_avatar_directory, social_storage_root, story_avatar_author_allowed,
+    valid_instagram_username, valid_name, verified_file_digest,
 };
 use crate::config::AppConfig;
 use crate::queue::{TaskRecord, TaskStatus};
@@ -71,10 +71,7 @@ fn preview_metadata(value: &Value, resolved_url: &str) -> Value {
     if story && let Some(comments) = value.get("story_author_comments") {
         metadata.insert("story_author_comments".into(), comments.clone());
     }
-    if !metadata.contains_key("username")
-        && let Some(username) = value.pointer("/user/username").and_then(Value::as_str)
-        && valid_instagram_username(username)
-    {
+    if let Some(username) = instagram_sidecar_username(value) {
         metadata.insert("username".into(), username.into());
     }
     if let Some(artists) = value.get("audio_artist")
