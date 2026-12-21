@@ -179,7 +179,16 @@ pub(crate) async fn run(
         load_originals(&root, &archive, task, url)?
     } else {
         send_progress(progress, "Downloading original media on the Mac".into());
-        download_and_publish(config, &root, &archive, task, url).await?
+        download_and_publish(
+            config,
+            &root,
+            &archive,
+            task,
+            url,
+            crate::social_media::resolve_instagram_share_url,
+            crate::social_media::download,
+        )
+        .await?
     };
 
     // Preserve the original delivery mode across retries, including v1 archives
@@ -740,9 +749,11 @@ async fn download_and_publish(
     archive: &Path,
     task: &TaskRecord,
     request_url: &str,
+    resolve_share: impl AsyncFn(&str) -> Result<String>,
+    download: impl AsyncFn(&AppConfig, &str, &Path) -> Result<Vec<PathBuf>>,
 ) -> Result<Originals> {
     let resolved_url = if is_instagram_share_url(request_url) {
-        Some(crate::social_media::resolve_instagram_share_url(request_url).await?)
+        Some(resolve_share(request_url).await?)
     } else {
         None
     };
@@ -760,7 +771,7 @@ async fn download_and_publish(
     let staging_identity = root
         .create_dir(&staging, 0o700)?
         .context("Social download staging directory already exists")?;
-    let files = crate::social_media::download(config, url, &staging).await?;
+    let files = download(config, url, &staging).await?;
     ensure!(private_directory_identity(root, &staging)? == staging_identity);
     let worker_root = root.clone();
     let worker_staging = staging.clone();
@@ -894,6 +905,8 @@ async fn download_and_publish(
         }
         originals.previews = previews;
         originals.preview_diagnostics = diagnostics;
+    } else if crate::social_media::instagram_video_post_shortcode(url).is_some() {
+        prepare_instagram_video_attachments(root, &staging, &mut originals)?;
     }
     // Keep the task's source link in the manifest so retry can load this archive
     // without resolving the share again, even if the redirect has expired.
@@ -1302,12 +1315,7 @@ impl InstagramNamingMetadata {
         } else {
             &["post_date", "date"]
         };
-        let username = [value.get("username"), value.pointer("/user/username")]
-            .into_iter()
-            .flatten()
-            .filter_map(serde_json::Value::as_str)
-            .find(|username| valid_instagram_username(username))
-            .map(str::to_owned);
+        let username = instagram_sidecar_username(value).map(str::to_owned);
         let story_avatar_username = if story {
             value
                 .pointer("/user/username")
@@ -1380,6 +1388,14 @@ fn story_avatar_author_allowed<'a>(
         1 => selected_author.is_some(),
         _ => selected_author.is_some_and(|author| row_authors.all(|row| row == Some(author))),
     }
+}
+
+fn instagram_sidecar_username(value: &serde_json::Value) -> Option<&str> {
+    [value.get("username"), value.pointer("/user/username")]
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .find(|username| valid_instagram_username(username))
 }
 
 fn valid_instagram_username(username: &str) -> bool {
@@ -1460,12 +1476,36 @@ fn instagram_attachment_prefixes(
         .strip_prefix("https://www.instagram.com/p/")
         .and_then(|path| path.strip_suffix('/'))
         .filter(|code| is_instagram_post(&originals.url) && !code.is_empty())
+        .or_else(|| crate::social_media::instagram_video_post_shortcode(&originals.url))
         .context("Invalid canonical Instagram post URL")?;
     let prefix = match metadata.iter().find_map(|item| item.time.as_deref()) {
         Some(time) => format!("{username}_{time}_{shortcode}"),
         None => format!("{username}_{shortcode}"),
     };
     Ok(vec![prefix; originals.files.len()])
+}
+
+fn prepare_instagram_video_attachments(
+    root: &RootedFs,
+    staging: &Path,
+    originals: &mut Originals,
+) -> Result<()> {
+    let sidecars = preview_retry::read_preview_sidecars(root, staging, originals)?;
+    let metadata = sidecars
+        .display
+        .iter()
+        .map(|(_, value)| InstagramNamingMetadata::from_sidecar(value, false))
+        .collect::<Vec<_>>();
+    let author = metadata.iter().find_map(|item| item.username.as_deref());
+    let prefixes = instagram_attachment_prefixes(originals, &metadata, author, false)?;
+
+    for (index, (original, prefix)) in originals.files.iter_mut().zip(prefixes).enumerate() {
+        rename_instagram_attachment(root, staging, original, &prefix, index + 1, false)?;
+    }
+    for (entry, identity) in sidecars.raw {
+        root.remove_bound_file_if_identity(&entry, identity)?;
+    }
+    Ok(())
 }
 
 fn instagram_filename_time(text: &str) -> Option<String> {
@@ -3048,6 +3088,149 @@ printf 'synthetic card' > "$output/item-001.jpg"
             b"unchanged original"
         );
         assert!(!source.exists());
+    }
+
+    #[tokio::test]
+    async fn instagram_video_archives_use_current_names_and_single_reply_sender() {
+        let directory = tempfile::tempdir().unwrap();
+        let video_library = directory.path().join("video-library");
+        std::fs::create_dir(&video_library).unwrap();
+        std::fs::set_permissions(&video_library, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let root = RootedFs::new(&video_library).unwrap();
+        let sender = directory.path().join("fake-mtproto-python");
+        std::fs::write(
+            &sender,
+            r#"#!/usr/bin/env python3
+import hashlib
+import json
+from pathlib import Path
+import sys
+
+request = json.load(sys.stdin)
+file = Path(request["file_path"])
+assert file.name == request["file_name"]
+assert hashlib.sha256(file.read_bytes()).hexdigest() == request["expected_sha256"]
+log = Path(__file__).with_name("reply-captures.jsonl")
+with log.open("a") as stream:
+    stream.write(json.dumps(request) + "\n")
+print(json.dumps({"ok": True}))
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&sender, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut config = AppConfig::for_test();
+        config.downloads.video_dir = video_library;
+        config.music.helper_python = sender;
+        config.music.credentials_path = directory.path().join("unused-mtproto.json");
+        let captures = directory.path().join("reply-captures.jsonl");
+        let cases = [
+            (
+                "https://www.instagram.com/share/reel/ShareCode9/",
+                "https://www.instagram.com/reel/ReelCode9/",
+                br#"{"username":"","user":{"username":"creator"},"post_date":"2026-12-14T10:24:36+00:00","media_url":"https://cdn.example/private-token"}"#
+                    .as_slice(),
+                true,
+                "creator_20261214-102436_ReelCode9_001.mp4",
+            ),
+            (
+                "https://www.instagram.com/tv/TvCode8/",
+                "https://www.instagram.com/tv/TvCode8/",
+                br#"{}"#.as_slice(),
+                false,
+                "instagram_TvCode8_001.mp4",
+            ),
+        ];
+
+        for (index, (request_url, download_url, sidecar, is_share, expected_name)) in
+            cases.into_iter().enumerate()
+        {
+            assert!(crate::social_media::instagram_video_post_shortcode(download_url).is_some());
+            let task_id = format!("video-{index}");
+            let chat_id = config.telegram.allowed_chat_ids[0];
+            let message_id = 200 + index as i64;
+            let task = TaskRecord::new(
+                task_id,
+                100 + index as i64,
+                message_id,
+                chat_id,
+                Some(chat_id),
+                0,
+                JobRequest::Social {
+                    url: request_url.into(),
+                },
+            );
+            let archive = archive_path(&config, &task).unwrap();
+            let originals = download_and_publish(
+                &config,
+                &root,
+                &archive,
+                &task,
+                request_url,
+                async |url: &str| -> Result<String> {
+                    ensure!(
+                        is_share,
+                        "Direct Instagram video must not resolve a share URL"
+                    );
+                    ensure!(url == request_url, "Share resolver received the wrong URL");
+                    Ok(download_url.to_owned())
+                },
+                async |_: &AppConfig, url: &str, staging: &Path| -> Result<Vec<PathBuf>> {
+                    ensure!(url == download_url, "Extractor received the wrong URL");
+                    let media = staging.join("001.mp4");
+                    std::fs::write(&media, b"original video bytes")?;
+                    std::fs::write(staging.join("001.mp4.json"), sidecar)?;
+                    Ok(vec![media])
+                },
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(originals.url, request_url);
+            assert_eq!(originals.version, SINGLE_REPLY_MANIFEST_VERSION);
+            assert_eq!(originals.files[0].name, expected_name);
+            assert!(originals.previews.is_empty());
+            assert!(archive.is_dir());
+            assert!(!archive.join("001.mp4.json").exists());
+            assert!(!archive.join(format!("{expected_name}.json")).exists());
+            assert!(!archive.join(PREVIEW_DIR).exists());
+            assert!(!archive.join(".instagram-preview-metadata").exists());
+            let archived_original = root
+                .open_bound_file(&archive.join(expected_name))
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                verified_file_digest(&archived_original).unwrap(),
+                originals.files[0].sha256
+            );
+            let loaded = load_originals(&root, &archive, &task, request_url).unwrap();
+            assert_eq!(loaded.version, SINGLE_REPLY_MANIFEST_VERSION);
+            assert_eq!(loaded.url, request_url);
+            let original = &loaded.files[0];
+            let send_path = verified_reply_path(&root, &archive.join(&original.name)).unwrap();
+            send_verified_file_reply(
+                &config,
+                task.chat_id,
+                task.message_id,
+                reply_random_id(&task, 0, original),
+                &send_path,
+                &original.name,
+                &original.sha256,
+            )
+            .await
+            .unwrap();
+            assert_eq!(std::fs::read(&send_path).unwrap(), b"original video bytes");
+            let requests = std::fs::read_to_string(&captures).unwrap();
+            let request: serde_json::Value = serde_json::from_str(
+                requests
+                    .lines()
+                    .nth(index)
+                    .expect("sender should capture each request"),
+            )
+            .unwrap();
+            assert_eq!(request["file_name"], expected_name);
+            assert_eq!(request["file_path"], send_path.to_string_lossy().as_ref());
+            assert_eq!(request["expected_sha256"], original.sha256);
+        }
     }
 
     #[test]
