@@ -119,6 +119,11 @@ directory blocks only bundles whose primary or attachment paths are inside it, w
 individual media or sidecar path blocks only bundles containing that path. If the scan cannot
 localize the incomplete scope, selected migration fails closed. Missing optional metadata and
 low-confidence metadata do not by themselves make a scan incomplete.
+The preview captures source identities, sizes and access policies. If a conflict choice
+depends on NFO contents, it also saves a proof of the bounded sidecar read. Execution records a
+full source digest before copying each file. It verifies the copied chunks and checks the
+published file before source cleanup. When recovering a checkpoint, the saved identity and
+content proofs protect both sides of the move.
 Refreshing conflict choices durably supersedes the exact earlier preview. Reloading the Mini App
 cannot make that earlier revision executable again. A refreshed candidate is durable before the
 old revision is superseded; interrupted refreshes replay from those durable records after restart.

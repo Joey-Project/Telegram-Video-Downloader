@@ -6455,6 +6455,10 @@ async fn completed_file_confirmation_is_preserved_when_library_refresh_fails() {
             }],
         )
         .expect("move and NFO patch should produce a preview");
+    let revised_contents = b"updated-video";
+    assert_eq!(revised_contents.len(), b"fixture-video".len());
+    fs::write(&source_path, revised_contents)
+        .expect("media should accept a same-size update before confirmation");
     let mut expected_cached_snapshot = snapshot.clone();
     expected_cached_snapshot.revision = "last-successful-snapshot".to_string();
     expected_cached_snapshot.scanned_at = 1_792_407_600;
@@ -6554,12 +6558,10 @@ async fn completed_file_confirmation_is_preserved_when_library_refresh_fails() {
     assert_eq!(completed_preview.status, InboxStatus::Completed);
     assert!(!source_path.exists(), "the source media should have moved");
     assert!(!source_nfo.exists(), "the source NFO should have moved");
-    assert!(
-        config
-            .downloads
-            .video_dir
-            .join("organized/clip.mp4")
-            .exists()
+    assert_eq!(
+        fs::read(config.downloads.video_dir.join("organized/clip.mp4"))
+            .expect("confirmed media should be at the move destination"),
+        revised_contents
     );
     let target_nfo = fs::read_to_string(config.downloads.video_dir.join("organized/clip.nfo"))
         .expect("patched NFO should be at the move destination");

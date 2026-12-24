@@ -213,6 +213,14 @@ impl PreviewAnchorCollector {
         Ok(())
     }
 
+    fn replace_token(&mut self, old: &str, new: String, file: BoundFile) -> Result<()> {
+        if old != new {
+            self.anchors.remove(old);
+            self.mandatory_tokens.remove(old);
+        }
+        self.retain(new, file)
+    }
+
     fn into_anchors(self) -> HashMap<String, BoundFile> {
         self.anchors
     }
@@ -807,6 +815,25 @@ fn is_hfs_ignorable(character: char) -> bool {
 }
 
 #[cfg(target_os = "macos")]
+fn macos_filesystem_name(file: &File) -> Result<String> {
+    use std::mem::MaybeUninit;
+
+    let mut filesystem = MaybeUninit::<libc::statfs>::zeroed();
+    // SAFETY: `filesystem` points to writable storage for `libc::statfs`.
+    if unsafe { libc::fstatfs(file.as_raw_fd(), filesystem.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error())
+            .context("failed to identify bound file filesystem");
+    }
+    // SAFETY: fstatfs initialized the full structure on success.
+    let filesystem = unsafe { filesystem.assume_init() };
+    // SAFETY: f_fstypename is a fixed-size nul-terminated field from fstatfs.
+    unsafe { CStr::from_ptr(filesystem.f_fstypename.as_ptr()) }
+        .to_str()
+        .map(str::to_owned)
+        .context("filesystem name is not valid UTF-8")
+}
+
+#[cfg(target_os = "macos")]
 fn target_name_semantics(directory: &File) -> Result<TargetNameSemantics> {
     use std::ffi::c_void;
     use std::mem::MaybeUninit;
@@ -817,19 +844,8 @@ fn target_name_semantics(directory: &File) -> Result<TargetNameSemantics> {
         capabilities: libc::vol_capabilities_attr_t,
     }
 
-    let mut filesystem = MaybeUninit::<libc::statfs>::zeroed();
-    // SAFETY: `filesystem` points to writable storage for `libc::statfs`.
-    if unsafe { libc::fstatfs(directory.as_raw_fd(), filesystem.as_mut_ptr()) } != 0 {
-        return Err(std::io::Error::last_os_error())
-            .context("failed to identify target filesystem");
-    }
-    // SAFETY: fstatfs initialized the full structure on success.
-    let filesystem = unsafe { filesystem.assume_init() };
-    // SAFETY: f_fstypename is a fixed-size nul-terminated field from fstatfs.
-    let filesystem_name = unsafe { CStr::from_ptr(filesystem.f_fstypename.as_ptr()) }
-        .to_str()
-        .context("target filesystem name is not valid UTF-8")?;
-    if !matches!(filesystem_name, "apfs" | "hfs") {
+    let filesystem_name = macos_filesystem_name(directory)?;
+    if !matches!(filesystem_name.as_str(), "apfs" | "hfs") {
         bail!("target filesystem name semantics are unsupported: {filesystem_name}");
     }
 
@@ -1335,6 +1351,10 @@ struct ManifestFile {
     source_path: String,
     target_path: String,
     identity: String,
+    /// Source content proof captured immediately before a confirmed rename. Older manifests
+    /// omit this field and remain bound by their digest-bearing identity token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_sha256: Option<String>,
     state: ManifestFileState,
     error: Option<String>,
 }
@@ -1392,6 +1412,31 @@ struct BoundFileRead {
     contents: Vec<u8>,
     file: BoundFile,
 }
+
+struct BoundFileIdentityRead {
+    token: String,
+    file: BoundFile,
+}
+
+type FileContentStamp = (u64, i64, i64, i64, i64);
+
+#[derive(Debug, Clone)]
+struct MoveContentVerification {
+    digest: String,
+    stamp: FileContentStamp,
+}
+
+#[derive(Debug)]
+struct UnstableMoveVerification;
+
+impl std::fmt::Display for UnstableMoveVerification {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .write_str("selected file content metadata did not remain stable during verification")
+    }
+}
+
+impl std::error::Error for UnstableMoveVerification {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct UnobservedRecordStatus {
@@ -1462,7 +1507,10 @@ pub(crate) struct MigrationFileProof {
     pub(crate) link_count: u64,
     pub(crate) birth_seconds: Option<i64>,
     pub(crate) birth_nanoseconds: Option<i64>,
-    pub(crate) sha256: String,
+    /// Old persisted plans contain a string here. New previews leave it absent until a file
+    /// actually starts moving; bounded NFO content guards may still set it during planning.
+    #[serde(default)]
+    pub(crate) sha256: Option<String>,
 }
 
 impl MigrationFileProof {
@@ -1477,6 +1525,12 @@ impl MigrationFileProof {
             mode: self.mode,
             link_count: self.link_count,
         }
+    }
+
+    pub(crate) fn required_sha256(&self) -> Result<&str> {
+        self.sha256
+            .as_deref()
+            .ok_or_else(|| anyhow!("migration file has no persisted content proof yet"))
     }
 }
 
@@ -2535,7 +2589,27 @@ impl LibraryManager {
                 .root
                 .open_bound_file(coordinated)?
                 .ok_or_else(|| anyhow!("migration source file is missing: {relative_path}"))?;
-            migration_proof_for_bound_file(&file)
+            migration_identity_proof_for_bound_file(&file)
+        })
+    }
+
+    /// Captures a content proof for one exact planned source object. This is called only after
+    /// execution begins (or for a bounded NFO whose already-read bytes influence KeepBoth).
+    pub(crate) fn migration_file_content_proof(
+        &self,
+        relative_path: &str,
+        expected: &MigrationFileProof,
+    ) -> Result<MigrationFileProof> {
+        let absolute = self.absolute_path(relative_path)?;
+        self.coordinate_read(&absolute, |coordinated| {
+            if coordinated != absolute {
+                bail!("coordinated migration source path changed while capturing content proof");
+            }
+            let file = self
+                .root
+                .open_bound_file(coordinated)?
+                .ok_or_else(|| anyhow!("migration source file is missing: {relative_path}"))?;
+            migration_content_proof_for_bound_file(&file, expected)
         })
     }
 
@@ -2940,12 +3014,19 @@ impl LibraryManager {
 
             let mut files = Vec::with_capacity(planned_sources.len());
             for ((source_path, _, _), target_path) in planned_sources.iter().zip(&target_paths) {
-                let proof = self.migration_file_proof(source_path)?;
-                if checked_nfo_content_digests
-                    .get(source_path)
-                    .is_some_and(|digest| digest != &proof.sha256)
+                let mut proof = self.migration_file_proof(source_path)?;
+                if !skip_group
+                    && let Some(expected_digest) = checked_nfo_content_digests.get(source_path)
                 {
-                    skip_group = true;
+                    if proof.size > SIDE_CAR_LIMIT as u64 {
+                        skip_group = true;
+                    } else {
+                        let content_proof =
+                            self.migration_file_content_proof(source_path, &proof)?;
+                        skip_group =
+                            content_proof.sha256.as_deref() != Some(expected_digest.as_str());
+                        proof = content_proof;
+                    }
                 }
                 files.push(MigrationPlannedFile {
                     source_path: source_path.clone(),
@@ -3697,15 +3778,11 @@ impl LibraryManager {
                 bail!("migration source object was replaced before cleanup");
             }
             let file = self.root.open_bound_file_if_identity(&entry, identity)?;
-            if migration_proof_for_bound_file(&file)? != *expected {
-                bail!("migration source content or access policy changed before cleanup");
-            }
+            validate_migration_file_proof_metadata(&file, expected)?;
+            migration_file_content_matches_proof(&file, expected)?;
             self.root
                 .remove_bound_file_if_identity_with_validation(&entry, identity, || {
-                    if migration_proof_for_bound_file(&file)? != *expected {
-                        bail!("migration source changed while cleanup was quarantining it");
-                    }
-                    Ok(())
+                    migration_file_content_matches_proof(&file, expected)
                 })
         })
     }
@@ -4698,6 +4775,7 @@ impl LibraryManager {
         }
         let mut patch_target_owners: HashMap<TargetReservationKey, &str> = HashMap::new();
         let mut patch_previews = Vec::new();
+        let mut reviewed_move_nfo_tokens = HashMap::<String, String>::new();
         for patch in &operation_patches {
             if !patch_ids.insert(patch.item_id.as_str()) {
                 bail!("a media item has more than one metadata patch");
@@ -4724,12 +4802,11 @@ impl LibraryManager {
                 bail!("fill-only metadata patch cannot replace a stored collection");
             }
             let source_media = self.absolute_path(&item.relative_path)?;
-            let BoundFileRead {
+            let BoundFileIdentityRead {
                 token: media_identity,
                 file: media_file,
-                ..
             } = self
-                .read_file_with_token_and_handle(&source_media, None)?
+                .read_file_identity_and_handle(&source_media)?
                 .ok_or_else(|| anyhow!("selected media disappeared before metadata preview"))?;
             preview_anchors.retain(media_identity.clone(), media_file)?;
             let move_target = move_targets
@@ -4867,7 +4944,42 @@ impl LibraryManager {
                         file,
                     }) => {
                         let decoded = decode_identity_token(&token)?;
-                        preview_anchors.retain(token.clone(), file)?;
+                        let moving_nfo = source_nfo_relative.as_deref().and_then(|source| {
+                            move_target?.files.iter().find(|move_file| {
+                                move_file.source_path == source
+                                    && move_file.source_path != move_file.target_path
+                            })
+                        });
+                        if let Some(move_file) = moving_nfo {
+                            let old_token = &move_file.identity;
+                            let approved_token = reviewed_move_nfo_tokens
+                                .get(old_token)
+                                .map(String::as_str)
+                                .unwrap_or(old_token);
+                            if !identity_tokens_match_with_pinned_file(
+                                approved_token,
+                                &token,
+                                &file,
+                                Some(file.identity()),
+                                preview_anchors.anchors.get(approved_token),
+                            )? {
+                                bail!(
+                                    "reviewed NFO changed while the preview was being prepared; create a new preview"
+                                );
+                            }
+                            if let Some(previous_token) = reviewed_move_nfo_tokens.get(old_token) {
+                                if previous_token != &token {
+                                    bail!(
+                                        "reviewed NFO changed while the preview was being prepared; create a new preview"
+                                    );
+                                }
+                            } else {
+                                preview_anchors.replace_token(old_token, token.clone(), file)?;
+                                reviewed_move_nfo_tokens.insert(old_token.clone(), token.clone());
+                            }
+                        } else {
+                            preview_anchors.retain(token.clone(), file)?;
+                        }
                         (
                             Some(token),
                             Some(sha),
@@ -5010,6 +5122,17 @@ impl LibraryManager {
                     replacement_checkpoint: None,
                     state: ManifestPatchState::Pending,
                 });
+            }
+        }
+
+        for file in move_items.iter_mut().flat_map(|item| &mut item.files) {
+            if let Some(reviewed_token) = reviewed_move_nfo_tokens.get(&file.identity) {
+                file.identity.clone_from(reviewed_token);
+            }
+        }
+        for patch in &mut prepared_patches {
+            if let Some(reviewed_token) = reviewed_move_nfo_tokens.get(&patch.media_identity) {
+                patch.media_identity.clone_from(reviewed_token);
             }
         }
 
@@ -5228,8 +5351,8 @@ impl LibraryManager {
                     fingerprint.identity.device(),
                 )
             } else {
-                let BoundFileRead { token, file, .. } = self
-                    .read_file_with_token_and_handle(&source_abs, None)?
+                let BoundFileIdentityRead { token, file } = self
+                    .read_file_identity_and_handle(&source_abs)?
                     .ok_or_else(|| {
                         anyhow!("selected media or attachment disappeared: {source_rel}")
                     })?;
@@ -5367,6 +5490,7 @@ impl LibraryManager {
                             source_path: file.source_path.clone(),
                             target_path: file.target_path.clone(),
                             identity: file.identity.clone(),
+                            source_sha256: None,
                             state: ManifestFileState::Pending,
                             error: None,
                         })
@@ -5410,6 +5534,7 @@ impl LibraryManager {
         }
         self.write_batch_manifest(&batch_path, &manifest)?;
 
+        let mut moved_content = HashMap::new();
         for item_index in 0..manifest.items.len() {
             let item_id = manifest.items[item_index].item_id.clone();
             let item_files = manifest
@@ -5429,19 +5554,24 @@ impl LibraryManager {
                     let validation = match checkpoint_identity {
                         Ok(Some(identity)) => {
                             manifest.files[file_index].identity = identity;
-                            Ok(())
+                            manifest.files[file_index].source_sha256 = None;
+                            Ok(None)
                         }
                         Ok(None) => self
                             .validate_moved_file(&manifest.preview.id, &manifest.files[file_index]),
                         Err(error) => Err(error),
                     };
                     match validation {
-                        Ok(()) => {
+                        Ok(proof) => {
+                            if let Some(proof) = proof {
+                                moved_content
+                                    .insert(manifest.files[file_index].target_path.clone(), proof);
+                            }
                             manifest.files[file_index].error = None;
                             manifest.items[item_index].moved_files += 1;
                         }
                         Err(error) => {
-                            if is_file_provider_access_error(&error) {
+                            if is_retryable_move_verification(&error) {
                                 manifest.retryable_access_error = true;
                             }
                             let message = format!(
@@ -5458,14 +5588,26 @@ impl LibraryManager {
                 if failed {
                     continue;
                 }
-                match self.execute_file_move(&manifest.preview.id, &manifest.files[file_index]) {
-                    Ok(MoveFileAction::Moved | MoveFileAction::AlreadyMoved) => {
+                let preview_id = manifest.preview.id.clone();
+                let file = manifest.files[file_index].clone();
+                let mut persist_source_digest = |digest: String| {
+                    if !is_sha256_hex(&digest) {
+                        bail!("move source content digest is invalid");
+                    }
+                    manifest.files[file_index].source_sha256 = Some(digest);
+                    self.write_batch_manifest(&batch_path, &manifest)
+                };
+                match self.execute_file_move(&preview_id, &file, &mut persist_source_digest) {
+                    Ok(proof) => {
+                        if let Some(proof) = proof {
+                            moved_content.insert(file.target_path, proof);
+                        }
                         manifest.files[file_index].state = ManifestFileState::Moved;
                         manifest.files[file_index].error = None;
                         manifest.items[item_index].moved_files += 1;
                     }
                     Err(error) => {
-                        if is_file_provider_access_error(&error) {
+                        if is_retryable_move_verification(&error) {
                             manifest.retryable_access_error = true;
                         }
                         let message = format!("{error:#}");
@@ -5491,6 +5633,7 @@ impl LibraryManager {
             let patch_result = self.execute_nfo_patch_with_checkpoint(
                 &preview_id,
                 &patch,
+                moved_content.get(&patch.media_target_path),
                 &mut |replacement_checkpoint| {
                     manifest.patches[patch_index].replacement_checkpoint = replacement_checkpoint;
                     self.write_batch_manifest(&batch_path, &manifest)
@@ -5506,14 +5649,22 @@ impl LibraryManager {
                     ) && let Some(file) = manifest.files.iter_mut().find(|file| {
                         file.item_id == item_id && file.target_path == patch.target_path
                     }) {
-                        if file.identity != expected_identity
-                            && file.identity != checkpoint.after_identity
+                        if file.identity != checkpoint.after_identity
+                            && !manifest_file_matches_nfo_source(
+                                file,
+                                expected_identity,
+                                manifest.patches[patch_index]
+                                    .expected_sha256
+                                    .as_deref()
+                                    .unwrap_or_default(),
+                            )?
                         {
                             bail!(
                                 "moved NFO identity does not match its prepared replacement checkpoint"
                             );
                         }
                         file.identity = checkpoint.after_identity.clone();
+                        file.source_sha256 = None;
                     }
                     manifest.patches[patch_index].state = ManifestPatchState::Applied;
                     if let Some(result) = manifest
@@ -5534,7 +5685,7 @@ impl LibraryManager {
                     }
                 }
                 Err(error) => {
-                    if is_file_provider_access_error(&error) {
+                    if is_retryable_move_verification(&error) {
                         manifest.retryable_access_error = true;
                     }
                     let message = format!("{error:#}");
@@ -5596,13 +5747,31 @@ impl LibraryManager {
         Ok(batch_result(&manifest))
     }
 
-    fn execute_file_move(&self, preview_id: &str, file: &ManifestFile) -> Result<MoveFileAction> {
+    fn execute_file_move(
+        &self,
+        preview_id: &str,
+        file: &ManifestFile,
+        persist_source_digest: &mut dyn FnMut(String) -> Result<()>,
+    ) -> Result<Option<MoveContentVerification>> {
         if file.source_path == file.target_path {
-            return Ok(MoveFileAction::AlreadyMoved);
+            return Ok(None);
         }
         let source = self.absolute_path(&file.source_path)?;
         let target = self.absolute_path(&file.target_path)?;
         let expected = decode_identity_token(&file.identity)?;
+        if let Some(digest) = file.source_sha256.as_deref()
+            && !is_sha256_hex(digest)
+        {
+            bail!("move source content checkpoint is invalid");
+        }
+        if expected
+            .digest
+            .as_deref()
+            .zip(file.source_sha256.as_deref())
+            .is_some_and(|(expected, checkpoint)| expected != checkpoint)
+        {
+            bail!("move source content checkpoint does not match its legacy preview identity");
+        }
         let source_identity = self.root.entry_identity(&source)?;
         let target_identity = safe_entry_identity(&self.root, &target)?;
         match (source_identity, target_identity) {
@@ -5610,11 +5779,24 @@ impl LibraryManager {
                 "move target appeared after preview; source and destination were left untouched"
             ),
             (None, Some(target_identity)) => {
-                let Some(read) = self.read_file_with_token_and_handle(&target, None)? else {
+                let expected_digest = file
+                    .source_sha256
+                    .as_deref()
+                    .or(expected.digest.as_deref())
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "move source is missing and the identity-only preview has no durable content checkpoint"
+                        )
+                    })?;
+                let Some((read, stamp)) = self.read_file_digest_and_identity_with_stamp(&target)?
+                else {
                     bail!(
                         "move source is missing and destination does not match the approved object"
                     );
                 };
+                if target_identity != read.file.identity() {
+                    bail!("move destination was replaced during recovery verification");
+                }
                 let anchor = self.preview_anchor(preview_id, &file.identity)?;
                 if identity_tokens_match_with_pinned_file(
                     &file.identity,
@@ -5622,8 +5804,12 @@ impl LibraryManager {
                     &read.file,
                     Some(target_identity),
                     anchor.as_ref(),
-                )? {
-                    return Ok(MoveFileAction::AlreadyMoved);
+                )? && expected_digest == read.digest
+                {
+                    return Ok(Some(MoveContentVerification {
+                        digest: read.digest,
+                        stamp,
+                    }));
                 }
                 bail!("move source is missing and destination does not match the approved object")
             }
@@ -5635,8 +5821,8 @@ impl LibraryManager {
                 {
                     bail!("move source object was replaced after preview");
                 }
-                let read = self
-                    .read_file_with_token_and_handle(&source, None)?
+                let (read, source_content_stamp) = self
+                    .read_file_digest_and_identity_with_stamp(&source)?
                     .ok_or_else(|| anyhow!("move source disappeared during validation"))?;
                 if current != read.file.identity() {
                     bail!("move source object was replaced during validation");
@@ -5649,9 +5835,21 @@ impl LibraryManager {
                     Some(current),
                     anchor.as_ref(),
                 )? {
-                    bail!("move source content or access policy changed after preview");
+                    bail!("move source object or access policy changed after preview");
                 }
-                self.coordinate_move(&source, &target, |source_accessor, target_accessor| {
+                if file
+                    .source_sha256
+                    .as_deref()
+                    .is_some_and(|checkpoint| checkpoint != read.digest)
+                {
+                    bail!("move source content changed after its durable move checkpoint");
+                }
+                if file.source_sha256.is_none() {
+                    persist_source_digest(read.digest.clone())?;
+                }
+                let source_digest = read.digest.clone();
+                let source_token = read.token.clone();
+                let verification = self.coordinate_move(&source, &target, |source_accessor, target_accessor| {
                     if source_accessor != source || target_accessor != target {
                         bail!("coordinated move paths changed after preview");
                     }
@@ -5663,24 +5861,66 @@ impl LibraryManager {
                         bail!("move source object was replaced before rename");
                     }
                     let source_file = self.root.open_bound_file_if_identity(&source_entry, current)?;
-                    let (token, _) = token_for_bound_file(&source_file)?;
+                    let source_identity_token = identity_token_from_fingerprint(
+                        &fingerprint(&source_file)?,
+                        Some(&source_digest),
+                    );
+                    if !identity_token_metadata_matches_except_birth_time(
+                        &source_token,
+                        &source_identity_token,
+                    )? {
+                        bail!("move source object or access policy changed before rename");
+                    }
                     if !identity_tokens_match_with_pinned_file(
                         &file.identity,
-                        &token,
+                        &source_identity_token,
                         &source_file,
                         Some(current),
                         anchor.as_ref(),
                     )? {
-                        bail!("move source content or access policy changed before rename");
+                        bail!("move source birth identity or descriptor policy changed before rename");
+                    }
+                    let mut verified_content_stamp = source_file.content_stamp()?;
+                    if verified_content_stamp != source_content_stamp
+                        || !can_reuse_move_content_stamp(&source_file)
+                    {
+                        let (grant_digest, grant_token, stable_stamp) =
+                            sha256_bound_file_once_with_identity_and_stamp(&source_file)?;
+                        if !identity_token_metadata_matches_except_birth_time(
+                            &source_token,
+                            &grant_token,
+                        )? {
+                            bail!("move source object or access policy changed while waiting for the move grant; source was left untouched");
+                        }
+                        if grant_digest != source_digest {
+                            bail!("move source content changed while waiting for the move grant; source was left untouched");
+                        }
+                        if !identity_tokens_match_with_pinned_file(
+                            &file.identity,
+                            &grant_token,
+                            &source_file,
+                            Some(current),
+                            anchor.as_ref(),
+                        )? {
+                            bail!("move source birth identity or descriptor policy changed while waiting for the move grant; source was left untouched");
+                        }
+                        verified_content_stamp = stable_stamp;
                     }
                     let target_entry = self.root.bind_entry(&target, false)?;
+                    if source_file.content_stamp()? != verified_content_stamp {
+                        return Err(UnstableMoveVerification.into());
+                    }
                     self.root.rename_via_bound_parents_noreplace_if_identity(
                         &source_entry,
                         &target_entry,
                         current,
                     )?;
                     let moved = self.root.open_bound_file_if_identity(&target_entry, current)?;
-                    let (after, _) = token_for_bound_file(&moved)?;
+                    let (after_digest, after, after_stamp) =
+                        sha256_bound_file_once_with_identity_and_stamp(&moved)?;
+                    if after_digest != source_digest {
+                        bail!("moved file content differs from its pre-move content proof; destination retained for recovery");
+                    }
                     if !identity_tokens_match_with_pinned_file(
                         &file.identity,
                         &after,
@@ -5688,32 +5928,86 @@ impl LibraryManager {
                         Some(current),
                         anchor.as_ref(),
                     )? {
-                        bail!("moved file content or access policy changed during rename; destination retained for recovery");
+                        bail!("moved file identity or access policy changed during rename; destination retained for recovery");
                     }
-                    Ok(())
+                    Ok(MoveContentVerification {
+                        digest: after_digest,
+                        stamp: after_stamp,
+                    })
                 })?;
-                Ok(MoveFileAction::Moved)
+                Ok(Some(verification))
             }
         }
     }
 
-    fn validate_moved_file(&self, preview_id: &str, file: &ManifestFile) -> Result<()> {
+    fn validate_moved_file(
+        &self,
+        preview_id: &str,
+        file: &ManifestFile,
+    ) -> Result<Option<MoveContentVerification>> {
         let target = self.absolute_path(&file.target_path)?;
-        let read = self
-            .read_file_with_token_and_handle(&target, None)?
+        let anchor = self.preview_anchor(preview_id, &file.identity)?;
+        if file.source_path == file.target_path {
+            let expected = decode_identity_token(&file.identity)?;
+            if let Some(expected_digest) = expected.digest.as_deref() {
+                let read = self
+                    .read_file_digest_and_identity(&target)?
+                    .ok_or_else(|| anyhow!("previously selected file is missing"))?;
+                let path_identity = self.root.entry_identity(&target)?;
+                if !identity_tokens_match_with_pinned_file(
+                    &file.identity,
+                    &read.token,
+                    &read.file,
+                    path_identity,
+                    anchor.as_ref(),
+                )? || read.digest != expected_digest
+                {
+                    bail!("previously selected legacy file content or identity changed");
+                }
+                return Ok(None);
+            }
+            let read = self
+                .read_file_identity_and_handle(&target)?
+                .ok_or_else(|| anyhow!("previously selected file is missing"))?;
+            let path_identity = self.root.entry_identity(&target)?;
+            if !identity_tokens_match_with_pinned_file(
+                &file.identity,
+                &read.token,
+                &read.file,
+                path_identity,
+                anchor.as_ref(),
+            )? {
+                bail!("previously selected file identity or access policy changed");
+            }
+            return Ok(None);
+        }
+        let (read, stamp) = self
+            .read_file_digest_and_identity_with_stamp(&target)?
             .ok_or_else(|| anyhow!("previously moved target is missing"))?;
         let path_identity = self.root.entry_identity(&target)?;
-        let anchor = self.preview_anchor(preview_id, &file.identity)?;
+        let expected = decode_identity_token(&file.identity)?;
+        let expected_digest = file
+            .source_sha256
+            .as_deref()
+            .or(expected.digest.as_deref())
+            .ok_or_else(|| anyhow!("previously moved file has no durable content proof"))?;
+        if !is_sha256_hex(expected_digest) {
+            bail!("previously moved file content proof is invalid");
+        }
         if !identity_tokens_match_with_pinned_file(
             &file.identity,
             &read.token,
             &read.file,
             path_identity,
             anchor.as_ref(),
-        )? {
+        )? || read.digest != expected_digest
+        {
             bail!("previously moved target was replaced or its content/access policy changed");
         }
-        Ok(())
+        Ok(Some(MoveContentVerification {
+            digest: read.digest,
+            stamp,
+        }))
     }
 
     fn checkpointed_moved_nfo_identity(
@@ -5732,10 +6026,31 @@ impl LibraryManager {
         ) else {
             return Ok(None);
         };
-        if file.identity != expected_identity && file.identity != checkpoint.after_identity {
-            bail!(
-                "moved NFO identity matches neither its approved source nor replacement checkpoint"
-            );
+        if file.identity != checkpoint.after_identity {
+            let Some(expected_digest) = patch.expected_sha256.as_deref() else {
+                bail!(
+                    "moved NFO identity matches neither its approved source nor replacement checkpoint"
+                );
+            };
+            if !manifest_file_matches_nfo_source(file, expected_identity, expected_digest)? {
+                bail!(
+                    "moved NFO identity matches neither its approved source nor replacement checkpoint"
+                );
+            }
+        }
+        if file
+            .source_sha256
+            .as_deref()
+            .is_some_and(|digest| !is_sha256_hex(digest))
+        {
+            bail!("moved NFO source content checkpoint is invalid");
+        }
+        if file
+            .source_sha256
+            .as_deref()
+            .is_some_and(|digest| Some(digest) != patch.expected_sha256.as_deref())
+        {
+            bail!("moved NFO content checkpoint differs from its reviewed source NFO");
         }
 
         let target = self.absolute_path(&file.target_path)?;
@@ -5769,18 +6084,23 @@ impl LibraryManager {
 
     #[cfg(test)]
     fn execute_nfo_patch(&self, preview_id: &str, patch: &PreparedNfoPatch) -> Result<()> {
-        self.execute_nfo_patch_with_checkpoint(preview_id, patch, &mut |_| Ok(()))
+        self.execute_nfo_patch_with_checkpoint(preview_id, patch, None, &mut |_| Ok(()))
     }
 
     fn execute_nfo_patch_with_checkpoint(
         &self,
         preview_id: &str,
         patch: &PreparedNfoPatch,
+        moved_content: Option<&MoveContentVerification>,
         persist_checkpoint: &mut dyn FnMut(Option<NfoReplacementCheckpoint>) -> Result<()>,
     ) -> Result<()> {
         let media = self.absolute_path(&patch.media_target_path)?;
         let target = self.absolute_path(&patch.target_path)?;
         let media_anchor = self.preview_anchor(preview_id, &patch.media_identity)?;
+        let mut moved_content = moved_content.cloned();
+        let legacy_digest = decode_identity_token(&patch.media_identity)?
+            .digest
+            .is_some();
         let content_limit = SIDE_CAR_LIMIT.max(patch.replacement.len());
         let mut checkpoint_for_execution = patch.replacement_checkpoint.clone();
         let checkpoint_stage = patch
@@ -5794,7 +6114,8 @@ impl LibraryManager {
             }
             let media_file = self.root.open_bound_file(coordinated_media)?
                 .ok_or_else(|| anyhow!("selected media disappeared before its NFO patch"))?;
-            let (media_token, _) = token_for_bound_file(&media_file)?;
+            let media_token =
+                nfo_patch_media_token(&media_file, legacy_digest, moved_content.as_mut())?;
             let media_path_identity = self.root.entry_identity(&media)?;
             if !identity_tokens_match_with_pinned_file(
                 &patch.media_identity,
@@ -5803,7 +6124,7 @@ impl LibraryManager {
                 media_path_identity,
                 media_anchor.as_ref(),
             )? {
-                bail!("selected media object, content, or access policy changed after metadata preview");
+                bail!("selected media object or access policy changed after metadata preview");
             }
 
             if let Some(file) = self.root.open_bound_file(&target)? {
@@ -6005,7 +6326,8 @@ impl LibraryManager {
             )? {
                 bail!("created NFO does not match its expected access policy");
             }
-            let (media_after, _) = token_for_bound_file(&media_file)?;
+            let media_after =
+                nfo_patch_media_token(&media_file, legacy_digest, moved_content.as_mut())?;
             let media_path_identity = self.root.entry_identity(&media)?;
             if !identity_tokens_match_with_pinned_file(
                 &patch.media_identity,
@@ -8171,16 +8493,6 @@ impl LibraryManager {
         })
     }
 
-    #[cfg(test)]
-    fn read_file_with_token(
-        &self,
-        path: &Path,
-        content_limit: Option<usize>,
-    ) -> Result<Option<(String, String, Vec<u8>)>> {
-        self.read_file_with_token_and_handle(path, content_limit)
-            .map(|result| result.map(|read| (read.token, read.digest, read.contents)))
-    }
-
     fn read_file_with_token_and_handle(
         &self,
         path: &Path,
@@ -8193,6 +8505,11 @@ impl LibraryManager {
             let Some(file) = self.root.open_bound_file(coordinated)? else {
                 return Ok(None);
             };
+            if let Some(limit) = content_limit
+                && file.byte_len()? > limit as u64
+            {
+                bail!("sidecar exceeds its {limit}-byte read limit");
+            }
             let (token, digest) = token_for_bound_file(&file)?;
             #[cfg(test)]
             let token = if self
@@ -8225,6 +8542,74 @@ impl LibraryManager {
                 contents,
                 file,
             }))
+        })
+    }
+
+    fn read_file_identity_and_handle(&self, path: &Path) -> Result<Option<BoundFileIdentityRead>> {
+        self.coordinate_read(path, |coordinated| {
+            if coordinated != path {
+                bail!("coordinated file path changed during identity verification");
+            }
+            let Some(file) = self.root.open_bound_file(coordinated)? else {
+                return Ok(None);
+            };
+            let token = identity_token_for_bound_file(&file)?;
+            #[cfg(test)]
+            let token = if self
+                .preview_creation_time_unavailable
+                .load(Ordering::Relaxed)
+            {
+                identity_token_without_creation_time_for_test(&token)?
+            } else {
+                token
+            };
+            if self.root.entry_identity(coordinated)? != Some(file.identity()) {
+                bail!("selected file path was replaced during identity verification");
+            }
+            Ok(Some(BoundFileIdentityRead { token, file }))
+        })
+    }
+
+    fn read_file_digest_and_identity(&self, path: &Path) -> Result<Option<BoundFileRead>> {
+        Ok(self
+            .read_file_digest_and_identity_with_stamp(path)?
+            .map(|(read, _)| read))
+    }
+
+    fn read_file_digest_and_identity_with_stamp(
+        &self,
+        path: &Path,
+    ) -> Result<Option<(BoundFileRead, FileContentStamp)>> {
+        self.coordinate_read(path, |coordinated| {
+            if coordinated != path {
+                bail!("coordinated file path changed during content verification");
+            }
+            let Some(file) = self.root.open_bound_file(coordinated)? else {
+                return Ok(None);
+            };
+            let (digest, token, content_stamp) =
+                sha256_bound_file_once_with_identity_and_stamp(&file)?;
+            #[cfg(test)]
+            let token = if self
+                .preview_creation_time_unavailable
+                .load(Ordering::Relaxed)
+            {
+                identity_token_without_creation_time_for_test(&token)?
+            } else {
+                token
+            };
+            if self.root.entry_identity(coordinated)? != Some(file.identity()) {
+                bail!("selected file path was replaced during content verification");
+            }
+            Ok(Some((
+                BoundFileRead {
+                    token,
+                    digest,
+                    contents: Vec::new(),
+                    file,
+                },
+                content_stamp,
+            )))
         })
     }
 
@@ -8609,12 +8994,8 @@ struct IdentityToken {
     uid: u32,
     gid: u32,
     birth_seconds: Option<i64>,
-}
-
-#[derive(Debug, Clone, Copy)]
-enum MoveFileAction {
-    Moved,
-    AlreadyMoved,
+    birth_nanoseconds: Option<i64>,
+    digest: Option<String>,
 }
 
 fn ensure_private_directory(
@@ -9083,15 +9464,15 @@ fn safe_entry_identity(root: &RootedFs, path: &Path) -> Result<Option<EntryIdent
     root.entry_identity(path)
 }
 
-fn migration_proof_for_bound_file(file: &BoundFile) -> Result<MigrationFileProof> {
+fn migration_identity_proof_for_bound_file(file: &BoundFile) -> Result<MigrationFileProof> {
     let before = fingerprint(file)?;
     let access_before = file.access_policy()?;
-    let (_, sha256) = token_for_bound_file(file)?;
     let after = fingerprint(file)?;
     let access_after = file.access_policy()?;
-    if !same_protected_fingerprint(&before, &after) || access_before != access_after {
-        bail!("selected file identity, content length, or access policy changed while hashing");
-    }
+    ensure!(
+        same_protected_fingerprint(&before, &after) && access_before == access_after,
+        "selected file identity, content length, or access policy changed while capturing its migration plan"
+    );
     Ok(MigrationFileProof {
         device: before.identity.device(),
         inode: before.identity.inode(),
@@ -9102,8 +9483,65 @@ fn migration_proof_for_bound_file(file: &BoundFile) -> Result<MigrationFileProof
         link_count: access_before.link_count,
         birth_seconds: before.birth_seconds,
         birth_nanoseconds: before.birth_nanoseconds,
-        sha256,
+        sha256: None,
     })
+}
+
+fn validate_migration_file_proof_metadata(
+    file: &BoundFile,
+    expected: &MigrationFileProof,
+) -> Result<()> {
+    file.validate_identity()?;
+    let actual = fingerprint(file)?;
+    let access = file.access_policy()?;
+    ensure!(
+        actual.identity == expected.entry_identity()
+            && actual.size == expected.size
+            && actual.birth_seconds == expected.birth_seconds
+            && actual.birth_nanoseconds == expected.birth_nanoseconds
+            && access == expected.access_policy(),
+        "migration source identity, size, birth identity, or access policy changed"
+    );
+    Ok(())
+}
+
+fn migration_content_proof_for_bound_file(
+    file: &BoundFile,
+    expected: &MigrationFileProof,
+) -> Result<MigrationFileProof> {
+    validate_migration_file_proof_metadata(file, expected)?;
+    let stamp_before = file.content_stamp()?;
+    let sha256 = hex_digest(&file.sha256()?);
+    let stamp_after = file.content_stamp()?;
+    validate_migration_file_proof_metadata(file, expected)?;
+    ensure!(
+        stamp_before == stamp_after,
+        "migration source content metadata changed while its digest was captured"
+    );
+    let mut proof = expected.clone();
+    proof.sha256 = Some(sha256);
+    Ok(proof)
+}
+
+fn migration_file_content_matches_proof(
+    file: &BoundFile,
+    expected: &MigrationFileProof,
+) -> Result<()> {
+    validate_migration_file_proof_metadata(file, expected)?;
+    let expected_digest = parse_sha256(expected.required_sha256()?)?;
+    let stamp_before = file.content_stamp()?;
+    let actual_digest = file.sha256()?;
+    let stamp_after = file.content_stamp()?;
+    validate_migration_file_proof_metadata(file, expected)?;
+    ensure!(
+        stamp_before == stamp_after,
+        "migration source metadata changed while revalidating its content"
+    );
+    ensure!(
+        actual_digest == expected_digest,
+        "migration source content changed after its saved proof"
+    );
+    Ok(())
 }
 
 fn validate_migration_publication_staging_access(
@@ -9444,30 +9882,39 @@ fn token_for_bound_file(file: &BoundFile) -> Result<(String, String)> {
     if !same_protected_fingerprint(&before, &after) {
         bail!("selected file identity, content length, or access policy changed while hashing");
     }
-    let token = format!(
+    let token = identity_token_from_fingerprint(&before, Some(&digest));
+    Ok((token, digest))
+}
+
+fn identity_token_for_bound_file(file: &BoundFile) -> Result<String> {
+    let current = fingerprint(file)?;
+    Ok(identity_token_from_fingerprint(&current, None))
+}
+
+fn identity_token_from_fingerprint(fingerprint: &FileFingerprint, digest: Option<&str>) -> String {
+    format!(
         "{}:{}:f:{}:{}:{}:{}:{}:{}:{}",
-        before.identity.device(),
-        before.identity.inode(),
-        before.size,
-        before.mode,
-        before.uid,
-        before.gid,
-        before
+        fingerprint.identity.device(),
+        fingerprint.identity.inode(),
+        fingerprint.size,
+        fingerprint.mode,
+        fingerprint.uid,
+        fingerprint.gid,
+        fingerprint
             .birth_seconds
             .map(|value| value.to_string())
             .unwrap_or_else(|| "-".to_string()),
-        before
+        fingerprint
             .birth_nanoseconds
             .map(|value| value.to_string())
             .unwrap_or_else(|| "-".to_string()),
-        digest,
-    );
-    Ok((token, digest))
+        digest.unwrap_or("-"),
+    )
 }
 
 fn decode_identity_token(token: &str) -> Result<IdentityToken> {
     let fields = token.split(':').collect::<Vec<_>>();
-    if fields.len() != 10 || fields[2] != "f" || fields[9].len() != 64 {
+    if fields.len() != 10 || fields[2] != "f" || (fields[9] != "-" && !is_sha256_hex(fields[9])) {
         bail!("move preview file identity token is invalid");
     }
     let birth_seconds = parse_optional_i64(fields[7])?;
@@ -9489,6 +9936,8 @@ fn decode_identity_token(token: &str) -> Result<IdentityToken> {
         uid: fields[5].parse().context("invalid preview file owner")?,
         gid: fields[6].parse().context("invalid preview file group")?,
         birth_seconds,
+        birth_nanoseconds,
+        digest: (fields[9] != "-").then(|| fields[9].to_ascii_lowercase()),
     })
 }
 
@@ -9519,6 +9968,7 @@ fn identity_token_with_creation_time_for_test(
     Ok(fields.join(":"))
 }
 
+#[cfg(test)]
 fn identity_tokens_equal_except_birth_time(left: &str, right: &str) -> Result<bool> {
     if left == right {
         return Ok(true);
@@ -9536,6 +9986,98 @@ fn identity_tokens_equal_except_birth_time(left: &str, right: &str) -> Result<bo
         && left_fields[9] == right_fields[9])
 }
 
+fn identity_token_matches_except_birth_time(expected: &str, current: &str) -> Result<bool> {
+    if expected == current {
+        return Ok(true);
+    }
+    let expected_identity = decode_identity_token(expected)?;
+    let current_identity = decode_identity_token(current)?;
+    Ok(expected_identity.device == current_identity.device
+        && expected_identity.inode == current_identity.inode
+        && expected_identity.size == current_identity.size
+        && expected_identity.mode == current_identity.mode
+        && expected_identity.uid == current_identity.uid
+        && expected_identity.gid == current_identity.gid
+        && expected_identity
+            .digest
+            .as_ref()
+            .is_none_or(|expected_digest| {
+                current_identity.digest.as_ref() == Some(expected_digest)
+            }))
+}
+
+fn identity_token_metadata_matches_except_birth_time(
+    expected: &str,
+    current: &str,
+) -> Result<bool> {
+    let expected = decode_identity_token(expected)?;
+    let current = decode_identity_token(current)?;
+    Ok(expected.device == current.device
+        && expected.inode == current.inode
+        && expected.size == current.size
+        && expected.mode == current.mode
+        && expected.uid == current.uid
+        && expected.gid == current.gid)
+}
+
+fn nfo_patch_media_token(
+    file: &BoundFile,
+    legacy_digest: bool,
+    moved_content: Option<&mut MoveContentVerification>,
+) -> Result<String> {
+    if let Some(proof) = moved_content {
+        let current = fingerprint(file)?;
+        if file.content_stamp()? == proof.stamp && can_reuse_move_content_stamp(file) {
+            return Ok(identity_token_from_fingerprint(
+                &current,
+                Some(&proof.digest),
+            ));
+        }
+
+        let (digest, token, stamp) = sha256_bound_file_once_with_identity_and_stamp(file)?;
+        if digest != proof.digest {
+            bail!("moved media contents changed before its metadata update");
+        }
+        proof.stamp = stamp;
+        return Ok(token);
+    }
+    if legacy_digest {
+        return Ok(sha256_bound_file_once_with_identity(file)?.1);
+    }
+    identity_token_for_bound_file(file)
+}
+
+fn manifest_file_matches_nfo_source(
+    file: &ManifestFile,
+    expected_identity: &str,
+    expected_sha256: &str,
+) -> Result<bool> {
+    if !is_sha256_hex(expected_sha256) {
+        return Ok(false);
+    }
+    if file
+        .source_sha256
+        .as_deref()
+        .is_some_and(|digest| !is_sha256_hex(digest))
+    {
+        bail!("moved NFO source content checkpoint is invalid");
+    }
+    let expected = decode_identity_token(expected_identity)?;
+    let current = decode_identity_token(&file.identity)?;
+    if expected.digest.as_deref() != Some(expected_sha256)
+        || !identity_token_metadata_matches_except_birth_time(expected_identity, &file.identity)?
+        || expected.birth_seconds != current.birth_seconds
+        || expected.birth_nanoseconds != current.birth_nanoseconds
+    {
+        return Ok(false);
+    }
+    let linked_digest = file.source_sha256.as_deref().or(current.digest.as_deref());
+    if file.source_path != file.target_path && linked_digest.is_none() {
+        return Ok(false);
+    }
+    Ok(linked_digest.is_none_or(|digest| digest == expected_sha256))
+}
+
 fn identity_tokens_match_with_pinned_file(
     expected: &str,
     current: &str,
@@ -9546,15 +10088,26 @@ fn identity_tokens_match_with_pinned_file(
     if expected == current {
         return Ok(true);
     }
-    let Some(anchor) = anchor else {
-        return Ok(false);
-    };
-    if !identity_tokens_equal_except_birth_time(expected, current)? {
+    if !identity_token_matches_except_birth_time(expected, current)? {
         return Ok(false);
     }
 
     let expected_identity = decode_identity_token(expected)?;
     let current_identity = decode_identity_token(current)?;
+    let current_entry_identity = current_file.identity();
+    if expected_identity.birth_seconds.is_some()
+        && expected_identity.birth_seconds == current_identity.birth_seconds
+        && expected_identity.birth_nanoseconds == current_identity.birth_nanoseconds
+        && current_entry_identity.is_file()
+        && path_identity == Some(current_entry_identity)
+        && current_entry_identity.device() == expected_identity.device
+        && current_entry_identity.inode() == expected_identity.inode
+    {
+        return Ok(true);
+    }
+    let Some(anchor) = anchor else {
+        return Ok(false);
+    };
     let pinned_identity = anchor.identity();
     if !pinned_identity.is_file()
         || !current_file.identity().is_file()
@@ -9570,13 +10123,18 @@ fn identity_tokens_match_with_pinned_file(
 
     anchor.validate_identity()?;
     current_file.validate_identity()?;
-    let (anchor_current, _) = token_for_bound_file(anchor)?;
-    identity_tokens_equal_except_birth_time(current, &anchor_current)
+    let anchor_fingerprint = fingerprint(anchor)?;
+    let current_fingerprint = fingerprint(current_file)?;
+    Ok(anchor_fingerprint.identity == current_fingerprint.identity
+        && anchor_fingerprint.size == current_fingerprint.size
+        && anchor_fingerprint.mode == current_fingerprint.mode
+        && anchor_fingerprint.uid == current_fingerprint.uid
+        && anchor_fingerprint.gid == current_fingerprint.gid)
 }
 
 fn identity_requires_live_preview_anchor(identity: &IdentityToken) -> bool {
-    // Decoding rejects partial birth pairs. Full tokens bind content and access policy; only
-    // missing birth time needs a descriptor to disambiguate inode reuse.
+    // Decoding rejects partial birth pairs. Persistent creation time plus the current rooted path
+    // disambiguates inode reuse; missing creation time needs a live descriptor anchor.
     identity.birth_seconds.is_none()
 }
 
@@ -9606,8 +10164,10 @@ fn item_group_ready(manifest: &BatchManifest, item_id: &str) -> bool {
         .files
         .iter()
         .filter(|file| file.item_id == item_id)
-        .all(|file| {
-            file.state == ManifestFileState::Moved || file.state == ManifestFileState::Skipped
+        .all(|file| match file.state {
+            ManifestFileState::Moved => file.error.is_none(),
+            ManifestFileState::Skipped => true,
+            ManifestFileState::Pending => false,
         })
 }
 
@@ -9809,6 +10369,63 @@ fn sha256_bound_file(file: &BoundFile) -> Result<String> {
     }
     file.validate_identity()?;
     Ok(hex_digest(digest.finalize().as_slice()))
+}
+
+fn sha256_bound_file_once_with_identity(file: &BoundFile) -> Result<(String, String)> {
+    let (digest, token, _) = sha256_bound_file_once_with_identity_and_stamp(file)?;
+    Ok((digest, token))
+}
+
+fn sha256_bound_file_once_with_identity_and_stamp(
+    file: &BoundFile,
+) -> Result<(String, String, FileContentStamp)> {
+    match sha256_bound_file_with_stable_identity_attempt(file) {
+        Err(error) if error.downcast_ref::<UnstableMoveVerification>().is_some() => {}
+        result => return result,
+    }
+    sha256_bound_file_with_stable_identity_attempt(file)
+}
+
+/// Only rely on stamp equality on filesystems known to report precise write times.
+fn can_reuse_move_content_stamp(file: &BoundFile) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        file.duplicate_std_file()
+            .and_then(|descriptor| macos_filesystem_name(&descriptor))
+            .is_ok_and(|name| name == "apfs")
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = file;
+        false
+    }
+}
+
+fn sha256_bound_file_with_stable_identity_attempt(
+    file: &BoundFile,
+) -> Result<(String, String, FileContentStamp)> {
+    let before = fingerprint(file)?;
+    let content_stamp_before = file.content_stamp()?;
+    let digest = sha256_bound_file(file)?;
+    // Coarse timestamps can hide a same-size write to a prefix already read.
+    if !can_reuse_move_content_stamp(file) && sha256_bound_file(file)? != digest {
+        return Err(UnstableMoveVerification.into());
+    }
+    let content_stamp_after = file.content_stamp()?;
+    let after = fingerprint(file)?;
+    if !same_protected_fingerprint(&before, &after) {
+        bail!("selected file identity, content length, or access policy changed while hashing");
+    }
+    if content_stamp_before != content_stamp_after {
+        return Err(UnstableMoveVerification.into());
+    }
+    let token = identity_token_from_fingerprint(&after, Some(&digest));
+    Ok((digest, token, content_stamp_after))
+}
+
+fn is_retryable_move_verification(error: &anyhow::Error) -> bool {
+    is_file_provider_access_error(error)
+        || error.downcast_ref::<UnstableMoveVerification>().is_some()
 }
 
 fn sha256_bytes(bytes: &[u8]) -> String {
@@ -15002,6 +15619,136 @@ mod tests {
         }
     }
 
+    enum MoveGrantSourceChange {
+        Replace(Vec<u8>),
+        Touch,
+    }
+
+    struct ChangeSourceAtMoveGrantProvider {
+        source: PathBuf,
+        change: MoveGrantSourceChange,
+        changes: AtomicUsize,
+    }
+
+    impl QueueFileProvider for ChangeSourceAtMoveGrantProvider {
+        fn coordinate_read(
+            &self,
+            path: &Path,
+            accessor: &mut dyn FnMut(&Path) -> Result<()>,
+        ) -> Result<()> {
+            accessor(path)
+        }
+
+        fn coordinate_write(
+            &self,
+            path: &Path,
+            accessor: &mut dyn FnMut(&Path) -> Result<()>,
+        ) -> Result<()> {
+            accessor(path)
+        }
+
+        fn coordinate_move(
+            &self,
+            source: &Path,
+            destination: &Path,
+            accessor: &mut dyn FnMut(&Path, &Path) -> Result<()>,
+        ) -> Result<()> {
+            if source == self.source && self.changes.fetch_add(1, Ordering::SeqCst) == 0 {
+                match &self.change {
+                    MoveGrantSourceChange::Replace(contents) => {
+                        fs::write(source, contents)
+                            .expect("grant-time source replacement should write");
+                    }
+                    MoveGrantSourceChange::Touch => {
+                        fs::OpenOptions::new()
+                            .write(true)
+                            .open(source)
+                            .expect("grant-time source should open for mtime update")
+                            .set_modified(SystemTime::now() + Duration::from_secs(3_600))
+                            .expect("grant-time source mtime should update");
+                    }
+                }
+            }
+            accessor(source, destination)
+        }
+    }
+
+    #[test]
+    fn ordinary_move_rejects_same_size_source_edit_at_move_grant() {
+        let root = TemporaryRoot::new("move-grant-source-edit");
+        let source = root.path().join("clip.mp4");
+        let destination = root.path().join("Moved/clip.mp4");
+        let original = b"original-data";
+        let changed = b"changed-data!";
+        assert_eq!(original.len(), changed.len());
+        fs::write(&source, original).expect("media fixture should write");
+        let provider = ChangeSourceAtMoveGrantProvider {
+            source: source.clone(),
+            change: MoveGrantSourceChange::Replace(changed.to_vec()),
+            changes: AtomicUsize::new(0),
+        };
+        let manager = LibraryManager::open_with_provider(root.path(), Arc::new(provider))
+            .expect("library manager should open");
+        let snapshot = manager.scan(&[]).expect("fixture scan should complete");
+        let item_id = item_at(&snapshot, "clip.mp4").id.clone();
+        let preview = manager
+            .preview(&[item_id], "Moved", false, ConflictPolicy::KeepBoth)
+            .expect("source edit fixture should preview");
+
+        let result = manager
+            .execute_preview(&preview.id, &preview.revision)
+            .expect("grant-time source edit should be reported as a batch failure");
+        assert_eq!(result.status, BatchStatus::Failed);
+        assert!(result.items[0].error.as_deref().is_some_and(|error| {
+            error.contains("content changed while waiting for the move grant")
+        }));
+        assert_eq!(fs::read(&source).unwrap(), changed);
+        assert!(!destination.exists(), "changed source must not be renamed");
+
+        let manifest_bytes = manager
+            .read_private_file(&manager.batch_path(&preview.id), MANIFEST_LIMIT)
+            .expect("failed batch checkpoint should be readable")
+            .expect("failed batch checkpoint should persist");
+        let manifest: BatchManifest =
+            serde_json::from_slice(&manifest_bytes).expect("failed batch checkpoint should decode");
+        let original_digest = sha256_bytes(original);
+        assert_eq!(
+            manifest.files[0].source_sha256.as_deref(),
+            Some(original_digest.as_str()),
+            "persisted pre-move digest remains the comparison baseline"
+        );
+        release_preview_anchors(&preview.id);
+    }
+
+    #[test]
+    fn ordinary_move_allows_unchanged_content_after_mtime_drift_at_move_grant() {
+        let root = TemporaryRoot::new("move-grant-mtime-drift");
+        let source = root.path().join("clip.mp4");
+        let destination = root.path().join("Moved/clip.mp4");
+        let contents = b"unchanged-media-data";
+        fs::write(&source, contents).expect("media fixture should write");
+        let provider = ChangeSourceAtMoveGrantProvider {
+            source: source.clone(),
+            change: MoveGrantSourceChange::Touch,
+            changes: AtomicUsize::new(0),
+        };
+        let manager = LibraryManager::open_with_provider(root.path(), Arc::new(provider))
+            .expect("library manager should open");
+        let snapshot = manager.scan(&[]).expect("fixture scan should complete");
+        let item_id = item_at(&snapshot, "clip.mp4").id.clone();
+        let preview = manager
+            .preview(&[item_id], "Moved", false, ConflictPolicy::KeepBoth)
+            .expect("mtime drift fixture should preview");
+
+        let result = manager
+            .execute_preview(&preview.id, &preview.revision)
+            .expect("unchanged content after mtime drift should be verified and moved");
+        assert_eq!(result.status, BatchStatus::Complete);
+        assert!(!source.exists());
+        assert_eq!(fs::read(destination).unwrap(), contents);
+        release_preview_anchors(&preview.id);
+    }
+
     fn cleanup_preview(manager: &LibraryManager, item_id: &str) -> MovePreview {
         manager
             .preview(
@@ -15031,6 +15778,7 @@ mod tests {
                     source_path: "clip.mp4".to_string(),
                     target_path: "Cleanup archive/clip.mp4".to_string(),
                     identity: "fixture-identity".to_string(),
+                    source_sha256: None,
                     state: ManifestFileState::Pending,
                     error: Some("permanent fixture failure".to_string()),
                 }]
@@ -15121,6 +15869,7 @@ mod tests {
                     source_path: file.source_path.clone(),
                     target_path: file.target_path.clone(),
                     identity: file.identity.clone(),
+                    source_sha256: None,
                     state: ManifestFileState::Moved,
                     error: None,
                 })
@@ -20943,7 +21692,7 @@ mod tests {
                 .file_name()
                 .and_then(OsStr::to_str)
                 .is_some_and(|name| name.starts_with(BATCH_PREFIX));
-            if is_batch_manifest && self.batch_manifest_writes.fetch_add(1, Ordering::SeqCst) == 4 {
+            if is_batch_manifest && self.batch_manifest_writes.fetch_add(1, Ordering::SeqCst) == 6 {
                 let published = fs::read_to_string(&self.target_nfo).is_ok_and(|contents| {
                     contents.contains("<localfilename>clip.mp4</localfilename>")
                 });
@@ -21042,13 +21791,19 @@ mod tests {
             .find(|file| file.target_path == "Moved/clip.nfo")
             .expect("moved NFO should remain in the batch file manifest");
         assert_eq!(moved_nfo.state, ManifestFileState::Moved);
-        assert_eq!(
-            moved_nfo.identity,
-            patch
-                .expected_identity
-                .clone()
-                .expect("original NFO proof should remain in the patch"),
-            "the disk manifest should retain the pre-patch file identity in the crash window"
+        assert!(
+            manifest_file_matches_nfo_source(
+                moved_nfo,
+                patch
+                    .expected_identity
+                    .as_deref()
+                    .expect("original NFO proof should remain in the patch"),
+                patch
+                    .expected_sha256
+                    .as_deref()
+                    .expect("original NFO digest should remain in the patch"),
+            )
+            .expect("move proof should link to the reviewed NFO")
         );
         assert_ne!(moved_nfo.identity, checkpoint.after_identity);
 
@@ -21650,11 +22405,18 @@ mod tests {
             .read_persisted_preview(&preview.id)
             .expect("metadata preview should remain persisted");
         let expected_media = &persisted.patches[0].media_identity;
+        assert!(
+            decode_identity_token(expected_media)
+                .expect("metadata-only media identity should decode")
+                .digest
+                .is_none(),
+            "metadata-only previews should keep the media identity guard without hashing media"
+        );
         let current_media = manager
-            .read_file_with_token(&root.path().join("clip.mp4"), None)
+            .read_file_identity_and_handle(&root.path().join("clip.mp4"))
             .expect("touched media identity should be readable")
             .expect("touched media should remain present")
-            .0;
+            .token;
         assert!(
             identity_tokens_equal_except_birth_time(expected_media, &current_media)
                 .expect("both media tokens should be valid"),
@@ -21688,11 +22450,16 @@ mod tests {
         let replacement_preview = replaced_manager
             .preview_with_patches(&[], None, false, ConflictPolicy::Skip, &[replacement_patch])
             .expect("replacement fixture should preview");
-        fs::write(replaced.path().join("clip.mp4"), b"changed-media!")
-            .expect("same-size media content should change");
+        fs::rename(
+            replaced.path().join("clip.mp4"),
+            replaced.path().join("old-clip.mp4"),
+        )
+        .expect("the approved media object should move away from its selected path");
+        fs::write(replaced.path().join("clip.mp4"), b"replacement-media")
+            .expect("a replacement media object should be created at the selected path");
         let result = replaced_manager
             .execute_preview(&replacement_preview.id, &replacement_preview.revision)
-            .expect("stale metadata patch should be reported as a failed batch");
+            .expect("replaced media should be reported as a failed metadata patch");
         assert_eq!(result.status, BatchStatus::Failed);
         assert_eq!(
             fs::read_to_string(replaced.path().join("clip.nfo")).unwrap(),
@@ -22595,7 +23362,7 @@ mod tests {
     }
 
     #[test]
-    fn touch_only_preview_change_is_allowed_but_same_size_content_change_is_rejected() {
+    fn preview_is_identity_only_and_confirmation_binds_content_at_move_time() {
         let root = TemporaryRoot::new("touch-content");
         fs::write(root.path().join("touch.mp4"), b"same-content")
             .expect("touch fixture should write");
@@ -22605,6 +23372,13 @@ mod tests {
         let preview = initial
             .preview(&[item_id], "Moved", false, ConflictPolicy::KeepBoth)
             .expect("touch preview should build");
+        assert!(
+            decode_identity_token(&preview.items[0].files[0].identity)
+                .expect("preview identity should decode")
+                .digest
+                .is_none(),
+            "ordinary move preview must not bind media content with a digest"
+        );
         let file = fs::OpenOptions::new()
             .write(true)
             .open(root.path().join("touch.mp4"))
@@ -22613,10 +23387,10 @@ mod tests {
             .expect("source mtime should update");
         let expected_token = preview.items[0].files[0].identity.as_str();
         let current_token = initial
-            .read_file_with_token(&root.path().join("touch.mp4"), None)
+            .read_file_identity_and_handle(&root.path().join("touch.mp4"))
             .expect("touched source identity should be readable")
             .expect("touched source should remain present")
-            .0;
+            .token;
         assert!(
             identity_tokens_equal_except_birth_time(expected_token, &current_token)
                 .expect("both source tokens should be valid"),
@@ -22648,16 +23422,154 @@ mod tests {
             .unwrap();
         fs::write(changed.path().join("clip.mp4"), b"changedbyte")
             .expect("same-size content replacement should write");
-        let rejected = changed_manager
+        let accepted = changed_manager
             .execute_preview(&changed_preview.id, &changed_preview.revision)
-            .expect("stale selection should return a failed batch result");
-        assert_eq!(rejected.status, BatchStatus::Failed);
+            .expect("confirmation should bind the content present at execution time");
+        assert_eq!(accepted.status, BatchStatus::Complete);
         assert_eq!(
-            fs::read(changed.path().join("clip.mp4")).unwrap(),
+            fs::read(changed.path().join("Moved/clip.mp4")).unwrap(),
             b"changedbyte"
         );
-        assert!(!changed.path().join("Moved/clip.mp4").exists());
+        let saved_manifest: BatchManifest = serde_json::from_slice(
+            &changed_manager
+                .read_private_file(
+                    &changed_manager.batch_path(&changed_preview.id),
+                    MANIFEST_LIMIT,
+                )
+                .unwrap()
+                .expect("completed move manifest should persist"),
+        )
+        .expect("completed move manifest should decode");
+        assert_eq!(
+            saved_manifest.files[0].source_sha256.as_deref(),
+            Some(sha256_bytes(b"changedbyte").as_str()),
+            "the durable proof should describe the bytes present at confirmation"
+        );
         release_preview_anchors(&changed_preview.id);
+    }
+
+    #[test]
+    fn interrupted_move_reuses_durable_digest_and_retries_unreadable_destination() {
+        let root = TemporaryRoot::new("move-digest-recovery");
+        let source = root.path().join("clip.mp4");
+        let target = root.path().join("Moved/clip.mp4");
+        let contents = b"durable-source-content";
+        fs::write(&source, contents).expect("media fixture should write");
+        let provider_impl = Arc::new(FailOneMediaReadProvider::new(target.clone()));
+        let provider: Arc<dyn QueueFileProvider> = provider_impl.clone();
+        let manager = LibraryManager::open_with_provider(root.path(), provider)
+            .expect("library manager should open against the injected provider");
+        let snapshot = manager.scan(&[]).expect("move fixture should scan");
+        let item_id = item_at(&snapshot, "clip.mp4").id.clone();
+        let preview = manager
+            .preview(
+                std::slice::from_ref(&item_id),
+                "Moved",
+                false,
+                ConflictPolicy::KeepBoth,
+            )
+            .expect("identity-only move preview should persist");
+        let file_preview = &preview.items[0].files[0];
+        let source_digest = sha256_bytes(contents);
+        let manifest = BatchManifest {
+            version: 1,
+            preview: preview.clone(),
+            status: BatchStatus::Partial,
+            attempt_finished: false,
+            retryable_access_error: false,
+            files: vec![ManifestFile {
+                item_id: item_id.clone(),
+                source_path: file_preview.source_path.clone(),
+                target_path: file_preview.target_path.clone(),
+                identity: file_preview.identity.clone(),
+                source_sha256: Some(source_digest.clone()),
+                state: ManifestFileState::Pending,
+                error: None,
+            }],
+            patches: Vec::new(),
+            items: vec![MoveResultItem {
+                item_id,
+                outcome: MoveOutcome::Move,
+                moved_files: 0,
+                total_files: 1,
+                metadata_patched: false,
+                error: None,
+            }],
+            warnings: Vec::new(),
+        };
+        manager
+            .write_batch_manifest(&manager.batch_path(&preview.id), &manifest)
+            .expect("source digest checkpoint should be durable before rename");
+        fs::create_dir(target.parent().unwrap()).expect("destination directory should create");
+        fs::rename(&source, &target).expect("fixture should simulate a crash after rename");
+
+        provider_impl.fail_next_media_read_at(&target);
+        let first = manager
+            .execute_preview(&preview.id, &preview.revision)
+            .expect("transient target read failure should produce a retryable batch result");
+        assert_eq!(first.status, BatchStatus::Failed);
+        assert!(first.retryable_access_error);
+        assert!(!source.exists());
+        assert_eq!(fs::read(&target).unwrap(), contents);
+
+        let retried = manager
+            .execute_preview(&preview.id, &preview.revision)
+            .expect("retry should verify the existing destination against the saved digest");
+        assert_eq!(retried.status, BatchStatus::Complete);
+        assert!(!retried.retryable_access_error);
+        let saved: BatchManifest = serde_json::from_slice(
+            &manager
+                .read_private_file(&manager.batch_path(&preview.id), MANIFEST_LIMIT)
+                .unwrap()
+                .expect("recovered batch manifest should persist"),
+        )
+        .expect("recovered manifest should decode");
+        assert_eq!(
+            saved.files[0].source_sha256.as_deref(),
+            Some(source_digest.as_str())
+        );
+    }
+
+    #[test]
+    fn legacy_digest_preview_still_rejects_content_changed_before_confirmation() {
+        let root = TemporaryRoot::new("legacy-digest-preview");
+        let source = root.path().join("clip.mp4");
+        fs::write(&source, b"approved-data").expect("media fixture should write");
+        let manager = manager(&root);
+        let snapshot = manager.scan(&[]).expect("legacy fixture should scan");
+        let item_id = item_at(&snapshot, "clip.mp4").id.clone();
+        let preview = manager
+            .preview(&[item_id], "Moved", false, ConflictPolicy::KeepBoth)
+            .expect("identity-only preview should persist");
+        let legacy_identity = manager
+            .read_file_with_token_and_handle(&source, None)
+            .expect("legacy content identity should be readable")
+            .expect("legacy source should exist")
+            .token;
+        assert!(
+            decode_identity_token(&legacy_identity)
+                .expect("legacy identity token should decode")
+                .digest
+                .is_some(),
+            "legacy preview tokens retain their content digest"
+        );
+        fs::write(&source, b"changed-data!").expect("same-size source content should change");
+        let legacy_file = ManifestFile {
+            item_id: preview.items[0].item_id.clone(),
+            source_path: preview.items[0].files[0].source_path.clone(),
+            target_path: preview.items[0].files[0].target_path.clone(),
+            identity: legacy_identity,
+            source_sha256: None,
+            state: ManifestFileState::Pending,
+            error: None,
+        };
+        let error = manager
+            .execute_file_move(&preview.id, &legacy_file, &mut |_| Ok(()))
+            .expect_err("legacy digest-bound preview must reject a source edit");
+        assert!(format!("{error:#}").contains("object or access policy changed after preview"));
+        assert_eq!(fs::read(&source).unwrap(), b"changed-data!");
+        assert!(!root.path().join("Moved/clip.mp4").exists());
+        release_preview_anchors(&preview.id);
     }
 
     #[test]
@@ -22727,6 +23639,28 @@ mod tests {
             .expect("identity file should exist");
         let identity = file.file.identity();
         let fields = file.token.split(':').collect::<Vec<_>>();
+        if fields[7] != "-" && fields[8] != "-" {
+            let mut same_second_different_nanos = fields
+                .iter()
+                .map(|field| (*field).to_string())
+                .collect::<Vec<_>>();
+            same_second_different_nanos[8] = same_second_different_nanos[8]
+                .parse::<i64>()
+                .map(|value| ((value + 1) % 1_000_000_000).to_string())
+                .unwrap_or_else(|_| "1".to_string());
+            let same_second_different_nanos = same_second_different_nanos.join(":");
+            assert!(
+                !identity_tokens_match_with_pinned_file(
+                    &file.token,
+                    &same_second_different_nanos,
+                    &file.file,
+                    Some(identity),
+                    None,
+                )
+                .expect("same-second creation-time mismatch should be valid to compare"),
+                "a different creation nanosecond still requires the live descriptor anchor"
+            );
+        }
         let mut changed_birth = fields
             .iter()
             .map(|field| (*field).to_string())
@@ -25596,10 +26530,10 @@ mod tests {
             .set_modified(SystemTime::now() - Duration::from_secs(24 * 60 * 60))
             .expect("retained source mtime should update");
         let current_token = manager
-            .read_file_with_token(&touched_path, None)
+            .read_file_identity_and_handle(&touched_path)
             .expect("touched source identity should remain readable")
             .expect("touched source should remain present")
-            .0;
+            .token;
         assert!(
             identity_tokens_equal_except_birth_time(expected_token, &current_token)
                 .expect("touched source tokens should decode")
@@ -25906,7 +26840,7 @@ mod tests {
             .read_persisted_preview(&preview.id)
             .expect("persisted preview should read");
         let read = manager
-            .read_file_with_token_and_handle(&media_path, None)
+            .read_file_identity_and_handle(&media_path)
             .expect("same media object should remain readable")
             .expect("media fixture should remain present");
         let now = Instant::now();

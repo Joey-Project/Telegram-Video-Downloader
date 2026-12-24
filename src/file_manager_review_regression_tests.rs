@@ -1325,13 +1325,18 @@ fn review5629_max_component_nfo_checkpoint_recovers_with_identity_and_digest_gua
         .expect("moved NFO should remain in the batch file manifest")
         .clone();
     assert_eq!(moved_nfo.state, ManifestFileState::Moved);
-    assert_eq!(
-        moved_nfo.identity,
+    assert!(manifest_file_matches_nfo_source(
+        &moved_nfo,
         patch
             .expected_identity
-            .clone()
-            .expect("original NFO identity should remain in the manifest")
-    );
+            .as_deref()
+            .expect("original NFO identity should remain in the patch"),
+        patch
+            .expected_sha256
+            .as_deref()
+            .expect("original NFO digest should remain in the patch"),
+    )
+    .expect("move proof should link to the reviewed NFO"));
     let bound_target = manager
         .root
         .open_bound_file(&target_nfo)
@@ -1858,4 +1863,271 @@ fn review3f9_keep_both_disambiguates_custom_covers_with_trimmed_tails() {
             attachment.relative_path == *target && attachment.kind == "cover"
         }));
     }
+}
+
+#[test]
+fn legacy_digest_bound_media_can_finish_a_pending_nfo_patch() {
+    for edit_media in [false, true] {
+        let root = TemporaryRoot::new("legacy-nfo-patch-media-digest");
+        let media = root.path().join("clip.mp4");
+        let nfo = root.path().join("clip.nfo");
+        let original_nfo = "<movie><title>Old title</title></movie>";
+        fs::write(&media, b"stable-media").expect("media fixture should write");
+        fs::write(&nfo, original_nfo).expect("NFO fixture should write");
+
+        let manager = manager(&root);
+        let snapshot = manager.scan(&[]).expect("source media should scan");
+        let patch = MetadataPatch {
+            item_id: item_at(&snapshot, "clip.mp4").id.clone(),
+            title: Some("Approved title".to_string()),
+            source_ids: Vec::new(),
+            collection: None,
+            fill_missing_only: false,
+            organization_status: None,
+        };
+        let preview = manager
+            .preview_with_hints_and_patches(&[], None, false, ConflictPolicy::Skip, &[], &[patch])
+            .expect("metadata-only preview should build");
+        let mut persisted = manager
+            .read_persisted_preview(&preview.id)
+            .expect("persisted preview should load");
+        assert_eq!(persisted.patches.len(), 1);
+
+        let legacy_media_token = manager
+            .read_file_with_token_and_handle(&media, None)
+            .expect("legacy media proof should capture")
+            .expect("media should remain present")
+            .token;
+        persisted.patches[0].media_identity = legacy_media_token;
+        manager
+            .write_private_file(
+                &manager.preview_path(&preview.id),
+                &serde_json::to_vec(&persisted).expect("legacy preview should encode"),
+            )
+            .expect("legacy preview should persist");
+        if edit_media {
+            fs::write(&media, b"edited-media").expect("same-size media edit should write");
+        }
+
+        let result = manager
+            .execute_preview(&preview.id, &preview.revision)
+            .expect("legacy confirmation should return a batch result");
+        let actual_nfo = fs::read_to_string(&nfo).expect("NFO should remain readable");
+        if edit_media {
+            assert_eq!(result.status, BatchStatus::Failed);
+            assert_eq!(actual_nfo, original_nfo);
+        } else {
+            assert_eq!(result.status, BatchStatus::Complete);
+            assert!(actual_nfo.contains("<title>Approved title</title>"));
+        }
+    }
+}
+
+#[test]
+fn reviewed_nfo_edit_prevents_its_rename_and_the_primary_move() {
+    for secondary in [false, true] {
+        let root = TemporaryRoot::new("reviewed-nfo-digest-before-move");
+        let media_path = "clip.mp4";
+        let authoritative_path = "clip.nfo";
+        let edited_path = if secondary {
+            "clip.extra.nfo"
+        } else {
+            authoritative_path
+        };
+        fs::write(root.path().join(media_path), b"media fixture")
+            .expect("media fixture should write");
+        let original_nfo = "<movie><title>Original</title></movie>";
+        fs::write(root.path().join(authoritative_path), original_nfo)
+            .expect("authoritative NFO should write");
+        if secondary {
+            fs::write(root.path().join(edited_path), original_nfo)
+                .expect("secondary NFO should write");
+        }
+
+        let manager = manager(&root);
+        let snapshot = manager.scan(&[]).expect("source media should scan");
+        let item = item_at(&snapshot, media_path);
+        assert_eq!(item.authoritative_nfo_path.as_deref(), Some(authoritative_path));
+        let preview = manager
+            .preview(
+                std::slice::from_ref(&item.id),
+                "Moved",
+                false,
+                ConflictPolicy::Skip,
+            )
+            .expect("the move should be previewable");
+        let edited_nfo = preview.items[0]
+            .files
+            .iter()
+            .find(|file| file.source_path == edited_path)
+            .expect("the edited NFO should be in the move plan");
+        assert_eq!(
+            decode_identity_token(&edited_nfo.identity)
+                .expect("NFO move proof should decode")
+                .digest
+                .as_deref(),
+            Some(sha256_bytes(original_nfo.as_bytes()).as_str())
+        );
+        if secondary {
+            let persisted = manager
+                .read_persisted_preview(&preview.id)
+                .expect("persisted preview should load");
+            assert!(
+                persisted
+                    .patches
+                    .iter()
+                    .all(|patch| patch.target_path != edited_nfo.target_path),
+                "the unchanged secondary NFO should have no replacement patch"
+            );
+        }
+
+        let edited_nfo_bytes = "<movie><title>Replaced</title></movie>";
+        assert_eq!(original_nfo.len(), edited_nfo_bytes.len());
+        fs::write(root.path().join(edited_path), edited_nfo_bytes)
+            .expect("same-size NFO edit should write after preview");
+        let result = manager
+            .execute_preview(&preview.id, &preview.revision)
+            .expect("stale NFO confirmation should return a batch result");
+        assert_eq!(result.status, BatchStatus::Failed);
+        assert_eq!(
+            fs::read_to_string(root.path().join(edited_path)).expect("edited NFO should stay in place"),
+            edited_nfo_bytes
+        );
+        assert_eq!(
+            fs::read(root.path().join(media_path)).expect("primary should stay in place"),
+            b"media fixture"
+        );
+        assert!(!root.path().join(&edited_nfo.target_path).exists());
+        assert!(!root.path().join(&preview.items[0].target_path).exists());
+    }
+}
+
+#[test]
+fn pending_nfo_patch_stays_pending_when_a_moved_media_digest_no_longer_matches() {
+    let root = TemporaryRoot::new("moved-media-change-before-nfo-retry");
+    let source_media = root.path().join("clip.mp4");
+    let target_media = root.path().join("Moved/clip.mp4");
+    let target_nfo = root.path().join("Moved/clip.nfo");
+    let original_nfo = "<movie><title>Original</title></movie>";
+    fs::write(&source_media, b"stable-media").expect("media fixture should write");
+    fs::write(root.path().join("clip.nfo"), original_nfo).expect("NFO fixture should write");
+
+    let provider = Arc::new(FailOneMediaReadProvider::new(target_media.clone()));
+    let manager = LibraryManager::open_with_provider(root.path(), provider.clone())
+        .expect("fixture library should open");
+    let snapshot = manager.scan(&[]).expect("source media should scan");
+    let preview = manager
+        .preview(
+            std::slice::from_ref(&item_at(&snapshot, "clip.mp4").id),
+            "Moved",
+            false,
+            ConflictPolicy::Skip,
+        )
+        .expect("move with a pending NFO update should preview");
+
+    provider.fail_next_media_read();
+    let interrupted = manager
+        .execute_preview(&preview.id, &preview.revision)
+        .expect("interrupted move should retain a retryable result");
+    assert_eq!(interrupted.status, BatchStatus::Partial);
+    assert!(interrupted.retryable_access_error);
+    assert!(!source_media.exists());
+    assert_eq!(fs::read(&target_media).unwrap(), b"stable-media");
+    assert_eq!(fs::read_to_string(&target_nfo).unwrap(), original_nfo);
+
+    fs::write(&target_media, b"edited-media").expect("same-size target edit should write");
+    let retry = manager
+        .execute_preview(&preview.id, &preview.revision)
+        .expect("retry should detect the changed media contents");
+    assert_eq!(retry.status, BatchStatus::Partial);
+    assert!(!retry.items[0].metadata_patched);
+    assert_eq!(fs::read(&target_media).unwrap(), b"edited-media");
+    assert_eq!(fs::read_to_string(&target_nfo).unwrap(), original_nfo);
+    let manifest_bytes = manager
+        .read_private_file(&manager.batch_path(&preview.id), MANIFEST_LIMIT)
+        .expect("batch result should remain readable")
+        .expect("partial manifest should remain persisted");
+    let saved: BatchManifest =
+        serde_json::from_slice(&manifest_bytes).expect("batch result should decode");
+    assert_eq!(saved.patches[0].state, ManifestPatchState::Pending);
+}
+
+#[test]
+fn nfo_patch_rechecks_a_moved_media_file_edited_during_a_later_move() {
+    struct EditEarlierTargetProvider {
+        trigger_source: PathBuf,
+        earlier_target: PathBuf,
+    }
+
+    impl QueueFileProvider for EditEarlierTargetProvider {
+        fn coordinate_read(
+            &self,
+            path: &Path,
+            accessor: &mut dyn FnMut(&Path) -> Result<()>,
+        ) -> Result<()> {
+            accessor(path)
+        }
+
+        fn coordinate_write(
+            &self,
+            path: &Path,
+            accessor: &mut dyn FnMut(&Path) -> Result<()>,
+        ) -> Result<()> {
+            accessor(path)
+        }
+
+        fn coordinate_move(
+            &self,
+            source: &Path,
+            target: &Path,
+            accessor: &mut dyn FnMut(&Path, &Path) -> Result<()>,
+        ) -> Result<()> {
+            if source == self.trigger_source {
+                fs::write(&self.earlier_target, b"edited-media")
+                    .expect("the earlier target should still be the moved media object");
+            }
+            accessor(source, target)
+        }
+    }
+
+    let root = TemporaryRoot::new("moved-media-change-before-nfo-first-attempt");
+    let first_target = root.path().join("Moved/first.mp4");
+    let first_nfo = root.path().join("Moved/first.nfo");
+    let original_nfo = "<movie><title>Original</title></movie>";
+    let second_source = root.path().join("second.mp4");
+    fs::write(root.path().join("first.mp4"), b"stable-media").expect("first media should write");
+    fs::write(root.path().join("first.nfo"), original_nfo).expect("NFO fixture should write");
+    fs::write(&second_source, b"second-media").expect("second media should write");
+
+    let manager = LibraryManager::open_with_provider(
+        root.path(),
+        Arc::new(EditEarlierTargetProvider {
+            trigger_source: second_source,
+            earlier_target: first_target.clone(),
+        }),
+    )
+    .expect("fixture library should open");
+    let snapshot = manager.scan(&[]).expect("source media should scan");
+    let preview = manager
+        .preview(
+            &[
+                item_at(&snapshot, "first.mp4").id.clone(),
+                item_at(&snapshot, "second.mp4").id.clone(),
+            ],
+            "Moved",
+            false,
+            ConflictPolicy::Skip,
+        )
+        .expect("both moves should preview");
+    let result = manager
+        .execute_preview(&preview.id, &preview.revision)
+        .expect("a later edit should prevent only the stale patch");
+    assert_eq!(result.status, BatchStatus::Partial);
+    assert!(!result.items[0].metadata_patched);
+    assert_eq!(fs::read(&first_target).unwrap(), b"edited-media");
+    assert_eq!(fs::read_to_string(&first_nfo).unwrap(), original_nfo);
+    assert_eq!(
+        fs::read(root.path().join("Moved/second.mp4")).unwrap(),
+        b"second-media"
+    );
 }
