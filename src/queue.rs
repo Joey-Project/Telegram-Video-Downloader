@@ -2107,10 +2107,12 @@ impl QueueManager {
         if store.list_records()?.iter().any(|record| {
             !record.status.is_history()
                 && !record.job.is_document()
-                && record.destination.as_ref().map_or_else(
-                    || legacy_root_matches,
-                    |destination| destination.library_id == library_id,
-                )
+                && record
+                    .destination
+                    .as_ref()
+                    .map_or(legacy_root_matches, |destination| {
+                        destination.library_id == library_id
+                    })
         }) {
             bail!("media library still has video tasks that depend on it");
         }
@@ -2160,10 +2162,12 @@ impl QueueManager {
         if store.list_records()?.iter().any(|record| {
             !record.status.is_history()
                 && !record.job.is_document()
-                && record.destination.as_ref().map_or_else(
-                    || legacy_root_matches,
-                    |destination| destination.library_id == library_id,
-                )
+                && record
+                    .destination
+                    .as_ref()
+                    .map_or(legacy_root_matches, |destination| {
+                        destination.library_id == library_id
+                    })
         }) {
             bail!("media library still has video tasks that depend on it");
         }
