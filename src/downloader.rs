@@ -19714,15 +19714,13 @@ pub(crate) fn send_progress(progress: Option<&JobProgressSender>, message: Strin
             });
         }
         progress.send_modify(|current| {
-            let (resolved_summary, collection) = current.as_ref().map_or_else(
-                || (None, None),
-                |progress| {
+            let (resolved_summary, collection) =
+                current.as_ref().map_or((None, None), |progress| {
                     (
                         progress.resolved_summary.clone(),
                         progress.collection.clone(),
                     )
-                },
-            );
+                });
             *current = Some(JobProgress {
                 message: message.clone(),
                 resolved_summary,
@@ -21401,15 +21399,11 @@ impl ProgressTracker {
         min_interval: Duration,
         progress: Option<JobProgressSender>,
     ) -> Self {
-        let (resolved_summary, collection) = progress.as_ref().map_or_else(
-            || (None, None),
-            |progress| {
-                progress.borrow().as_ref().map_or_else(
-                    || (None, None),
-                    |current| (current.resolved_summary.clone(), current.collection.clone()),
-                )
-            },
-        );
+        let (resolved_summary, collection) = progress.as_ref().map_or((None, None), |progress| {
+            progress.borrow().as_ref().map_or((None, None), |current| {
+                (current.resolved_summary.clone(), current.collection.clone())
+            })
+        });
         Self {
             stage: ProgressStage::initial_for(&command_name),
             command_name,

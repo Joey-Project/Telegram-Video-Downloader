@@ -1546,22 +1546,56 @@ impl MigrationEngine {
             self.save_job(&job)?;
             return Ok(status_from_job(&job));
         }
-        if job.status == MigrationRunStatus::Queued {
+        let started = job.status == MigrationRunStatus::Queued;
+        if started {
             job.status = MigrationRunStatus::Running;
         }
 
         // Publish the selected media and every sidecar before queue destinations are changed.
         // Keep all sources until the queue has durably acknowledged its target record.
-        let selected_publish_group = job.groups.iter().position(|group| {
-            matches!(
-                group.status,
-                MigrationItemPhase::Copying
-                    | MigrationItemPhase::Verifying
-                    | MigrationItemPhase::Publishing
-            ) || (!job.request.include_incomplete_tasks
-                && group.status == MigrationItemPhase::CleaningSource)
-        });
+        let selected_publish_group = selected_media_publish_group_index(&job);
         if let Some(index) = selected_publish_group {
+            if let Some(file_index) = first_pending_media_proof_file(&job.groups[index]) {
+                let planned_file = job.groups[index].files[file_index].plan.clone();
+                if started {
+                    self.save_job(&job)?;
+                }
+                drop(_state_lock);
+                let proof_result = self
+                    .source
+                    .migration_file_content_proof(&planned_file.source_path, &planned_file.proof);
+
+                let _state_lock = self.source.migration_state_lock()?;
+                let mut current = self.load_job(migration_id)?;
+                self.validate_job_bindings(&current)?;
+                if is_job_held_or_terminal(current.status) {
+                    return Ok(status_from_job(&current));
+                }
+                let still_pending = selected_media_publish_group_index(&current) == Some(index)
+                    && current
+                        .groups
+                        .get(index)
+                        .and_then(first_pending_media_proof_file)
+                        == Some(file_index)
+                    && current.groups[index].files[file_index].plan == planned_file;
+                if !still_pending {
+                    return Ok(status_from_job(&current));
+                }
+
+                match proof_result {
+                    Ok(proof) => {
+                        current.groups[index].files[file_index].plan.proof = proof;
+                    }
+                    Err(error) => {
+                        let group = &mut current.groups[index];
+                        group.status = MigrationItemPhase::Failed;
+                        group.failure_kind = Some(classify_failure(&error));
+                        group.error = Some(format!("{error:#}"));
+                    }
+                }
+                self.save_job(&current)?;
+                return Ok(status_from_job(&current));
+            }
             let result = self.step_group(
                 &mut job.groups[index],
                 !job.request.include_incomplete_tasks,
@@ -1949,7 +1983,7 @@ impl MigrationEngine {
             .find_map(completed_primary_file_mut)
             .ok_or_else(|| anyhow!("completed migration primary file does not exist"))?;
         primary.plan.proof.sha256 =
-            "0000000000000000000000000000000000000000000000000000000000000000".into();
+            Some("0000000000000000000000000000000000000000000000000000000000000000".into());
         self.save_job(&job)
     }
 
@@ -3104,6 +3138,13 @@ impl MigrationEngine {
                 if file.published {
                     continue;
                 }
+                if file.plan.proof.sha256.is_none() {
+                    file.plan.proof = self
+                        .source
+                        .migration_file_content_proof(&file.plan.source_path, &file.plan.proof)?;
+                    group.status = MigrationItemPhase::Copying;
+                    return Ok(());
+                }
                 let staging_name = media_staging_name(file);
                 let Some(identity) = file.staging_identity else {
                     if self
@@ -3226,7 +3267,7 @@ impl MigrationEngine {
                                 target_identity,
                                 file.plan.proof.size,
                                 target_access,
-                                &file.plan.proof.sha256,
+                                file.plan.proof.required_sha256()?,
                             )?
                         {
                             bail!(
@@ -3247,7 +3288,7 @@ impl MigrationEngine {
                                 target_identity,
                                 file.plan.proof.size,
                                 target_access,
-                                &file.plan.proof.sha256,
+                                file.plan.proof.required_sha256()?,
                             )?
                         {
                             bail!(
@@ -3306,7 +3347,7 @@ impl MigrationEngine {
                         target_identity,
                         primary.plan.proof.size,
                         target_access,
-                        &primary.plan.proof.sha256,
+                        primary.plan.proof.required_sha256()?,
                     )? {
                         bail!("verified primary target changed before identity preflight");
                     }
@@ -3387,7 +3428,7 @@ impl MigrationEngine {
                     target_identity,
                     file_plan.proof.size,
                     target_access,
-                    &file_plan.proof.sha256,
+                    file_plan.proof.required_sha256()?,
                 )? {
                     bail!("verified target changed before source cleanup");
                 }
@@ -3519,7 +3560,7 @@ impl MigrationEngine {
             target_identity,
             primary.plan.proof.size,
             target_access,
-            &primary.plan.proof.sha256,
+            primary.plan.proof.required_sha256()?,
         )? {
             bail!("verified primary target changed before final copy-ID adoption");
         }
@@ -4875,11 +4916,30 @@ fn legacy_birth_candidate(
             target_identity,
             expected_size: primary.plan.proof.size,
             expected_access: target_access.to_bound_file_access_policy(),
-            expected_sha256: primary.plan.proof.sha256.clone(),
+            expected_sha256: primary.plan.proof.sha256.clone()?,
             current_identity,
         });
     }
     None
+}
+
+fn selected_media_publish_group_index(job: &JobDocument) -> Option<usize> {
+    job.groups.iter().position(|group| {
+        matches!(
+            group.status,
+            MigrationItemPhase::Copying
+                | MigrationItemPhase::Verifying
+                | MigrationItemPhase::Publishing
+        ) || (!job.request.include_incomplete_tasks
+            && group.status == MigrationItemPhase::CleaningSource)
+    })
+}
+
+fn first_pending_media_proof_file(group: &GroupCheckpoint) -> Option<usize> {
+    group
+        .files
+        .iter()
+        .position(|file| !file.published && file.plan.proof.sha256.is_none())
 }
 
 fn status_from_job(job: &JobDocument) -> MigrationStatus {
@@ -5378,7 +5438,7 @@ fn media_chunk_bounds(
         if chunk_index != 0 {
             bail!("empty migration file has no payload chunks");
         }
-        return Ok((0, 0, proof.sha256.clone()));
+        return Ok((0, 0, proof.required_sha256()?.to_string()));
     }
     let chunk_index = u64::try_from(chunk_index)
         .context("migration verification chunk index does not fit in a file offset")?;

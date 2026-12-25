@@ -1,7 +1,7 @@
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::file_provider::MockQueueFileProvider;
@@ -10,6 +10,81 @@ use sha2::{Digest, Sha256};
 use super::*;
 
 const MEDIA_BYTES: &[u8] = b"synthetic migration media payload";
+
+struct BlockedRead {
+    path: PathBuf,
+    entered: mpsc::Sender<()>,
+    release: mpsc::Receiver<()>,
+}
+
+#[derive(Default)]
+struct BlockingMigrationReadProvider {
+    next_read: Mutex<Option<BlockedRead>>,
+}
+
+impl BlockingMigrationReadProvider {
+    fn block_next_read(&self, path: &Path) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (entered_sender, entered_receiver) = mpsc::channel();
+        let (release_sender, release_receiver) = mpsc::channel();
+        *self
+            .next_read
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(BlockedRead {
+            path: path.to_path_buf(),
+            entered: entered_sender,
+            release: release_receiver,
+        });
+        (entered_receiver, release_sender)
+    }
+}
+
+impl crate::file_provider::QueueFileProvider for BlockingMigrationReadProvider {
+    fn coordinate_read(
+        &self,
+        path: &Path,
+        accessor: &mut dyn FnMut(&Path) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let blocked = {
+            let mut next_read = self
+                .next_read
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            next_read
+                .as_ref()
+                .is_some_and(|blocked| blocked.path == path)
+                .then(|| next_read.take())
+                .flatten()
+        };
+        if let Some(blocked) = blocked {
+            blocked
+                .entered
+                .send(())
+                .map_err(|_| anyhow::anyhow!("test read gate receiver disappeared"))?;
+            blocked
+                .release
+                .recv()
+                .map_err(|_| anyhow::anyhow!("test read gate was released without a signal"))?;
+        }
+        accessor(path)
+    }
+
+    fn coordinate_write(
+        &self,
+        path: &Path,
+        accessor: &mut dyn FnMut(&Path) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        accessor(path)
+    }
+
+    fn coordinate_move(
+        &self,
+        source: &Path,
+        destination: &Path,
+        accessor: &mut dyn FnMut(&Path, &Path) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        accessor(source, destination)
+    }
+}
 
 struct TestRoot(PathBuf);
 
@@ -832,6 +907,298 @@ fn unconfirmed_preview(label: &str) -> (TestRoot, TestRoot, MigrationEngine, Mig
     (source_root, target_root, engine, preview)
 }
 
+fn rewrite_file_with_same_size(path: &Path) {
+    let size = usize::try_from(fs::metadata(path).expect("file should stat").len())
+        .expect("fixture file size should fit in memory");
+    let replacement = vec![b'X'; size];
+    assert_ne!(fs::read(path).unwrap(), replacement);
+    fs::write(path, replacement).expect("same-size replacement should write");
+    assert_eq!(fs::metadata(path).unwrap().len(), size as u64);
+}
+
+#[test]
+fn migration_preview_defers_media_digest_until_execution_checkpoint() {
+    let (_source_root, _target_root, engine, preview) =
+        unconfirmed_preview("deferred-media-digest");
+    engine
+        .confirm(&preview.id, &preview.revision)
+        .expect("preview should confirm");
+    let mut job = engine
+        .load_job(&preview.id)
+        .expect("confirmed job should load");
+    assert_eq!(job.groups[0].files[0].plan.proof.sha256, None);
+
+    for _ in 0..4 {
+        let file = &job.groups[0].files[0];
+        if file.plan.proof.sha256.is_some() {
+            break;
+        }
+        assert_eq!(
+            file.copied_bytes, 0,
+            "bytes must not copy before the digest checkpoint"
+        );
+        assert!(
+            file.staging_identity.is_none(),
+            "staging must not start before the digest checkpoint"
+        );
+        engine
+            .step(&preview.id)
+            .expect("execution should capture the first content proof");
+        job = engine
+            .load_job(&preview.id)
+            .expect("saved execution checkpoint should load");
+    }
+
+    let proof = &job.groups[0].files[0].plan.proof;
+    let expected_digest_bytes: [u8; 32] = Sha256::digest(MEDIA_BYTES).into();
+    let expected_digest = super::format_sha256(&expected_digest_bytes);
+    assert_eq!(proof.sha256.as_deref(), Some(expected_digest.as_str()));
+    assert_eq!(job.groups[0].files[0].copied_bytes, 0);
+    assert!(job.groups[0].files[0].staging_identity.is_none());
+    assert_eq!(
+        drive_migration_to_completed(&engine, &preview.id).status,
+        MigrationRunStatus::Completed
+    );
+}
+
+#[test]
+fn pause_is_persisted_while_initial_source_digest_read_is_blocked() {
+    let source_root = TestRoot::new("pause-during-source-digest-source");
+    let target_root = TestRoot::new("pause-during-source-digest-target");
+    let source_path = source_root.path().join("clip.mp4");
+    fs::write(&source_path, MEDIA_BYTES).expect("source media should write");
+    let provider = Arc::new(BlockingMigrationReadProvider::default());
+    let source = Arc::new(
+        LibraryManager::open_with_provider(source_root.path(), provider.clone())
+            .expect("source library should open"),
+    );
+    let target = Arc::new(
+        LibraryManager::open_with_provider(
+            target_root.path(),
+            Arc::new(MockQueueFileProvider::default()),
+        )
+        .expect("target library should open"),
+    );
+    let engine = MigrationEngine::new("source-library", source, "target-library", target)
+        .expect("migration engine should open");
+    let item_id = engine
+        .source
+        .migration_scan()
+        .expect("source should scan")
+        .items
+        .into_iter()
+        .find(|item| item.relative_path == "clip.mp4" && item.presence == Presence::Present)
+        .expect("source media should be indexed")
+        .id;
+    let preview = engine
+        .preview(&MigrationRequest {
+            scope: MigrationScope::Selected,
+            item_ids: vec![item_id],
+            conflict: ConflictPolicy::Skip,
+            item_conflicts: BTreeMap::new(),
+            include_incomplete_tasks: false,
+            set_target_default_on_success: false,
+            task_impacts: Vec::new(),
+            warnings: Vec::new(),
+        })
+        .expect("preview should be created");
+    engine
+        .confirm(&preview.id, &preview.revision)
+        .expect("preview should confirm");
+    let mut job = engine
+        .load_job(&preview.id)
+        .expect("confirmed job should load");
+    // Model the durable post-revalidation state so the gate blocks the actual content proof.
+    job.execution_revalidated = true;
+    engine
+        .save_job(&job)
+        .expect("revalidated state should save");
+
+    let (read_entered, release_read) = provider.block_next_read(&source_path);
+    let engine = Arc::new(engine);
+    let step_engine = Arc::clone(&engine);
+    let migration_id = preview.id.clone();
+    let step_thread = std::thread::spawn(move || step_engine.step(&migration_id));
+    read_entered
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("source digest read should reach the test gate");
+
+    let (pause_sender, pause_receiver) = mpsc::channel();
+    let pause_source = Arc::clone(&engine.source);
+    let pause_id = preview.id.clone();
+    let pause_thread = std::thread::spawn(move || {
+        let result = MigrationEngine::pause_for_source(
+            &pause_source,
+            &pause_id,
+            "synthetic pause during source digest capture",
+        );
+        let _ = pause_sender.send(result);
+    });
+    let pause_result = pause_receiver.recv_timeout(std::time::Duration::from_secs(2));
+    release_read
+        .send(())
+        .expect("test should release the blocked source digest");
+    let step_status = step_thread
+        .join()
+        .expect("step worker should finish after the gate releases")
+        .expect("step should return its latest status");
+    pause_thread
+        .join()
+        .expect("pause worker should finish after the gate releases");
+    let (pause_status, _) = pause_result
+        .expect("pause should not wait for the source digest read")
+        .expect("pause should persist while digest capture is blocked");
+    assert_eq!(pause_status.status, MigrationRunStatus::Paused);
+    assert_eq!(step_status.status, MigrationRunStatus::Paused);
+    let paused_job = engine
+        .load_job(&preview.id)
+        .expect("paused job should load");
+    assert_eq!(paused_job.status, MigrationRunStatus::Paused);
+    assert!(paused_job.groups[0].files[0].plan.proof.sha256.is_none());
+    assert_eq!(paused_job.groups[0].files[0].copied_bytes, 0);
+    assert!(paused_job.groups[0].files[0].staging_identity.is_none());
+}
+
+#[test]
+fn skipped_conflict_group_keeps_media_digest_deferred() {
+    let source_root = TestRoot::new("deferred-skip-source");
+    let target_root = TestRoot::new("deferred-skip-target");
+    fs::write(source_root.path().join("clip.mp4"), MEDIA_BYTES).expect("source media should write");
+    fs::write(target_root.path().join("clip.mp4"), b"an existing target")
+        .expect("conflicting target should write");
+    let source = Arc::new(
+        LibraryManager::open_with_provider(
+            source_root.path(),
+            Arc::new(MockQueueFileProvider::default()),
+        )
+        .expect("source library should open"),
+    );
+    let target = Arc::new(
+        LibraryManager::open_with_provider(
+            target_root.path(),
+            Arc::new(MockQueueFileProvider::default()),
+        )
+        .expect("target library should open"),
+    );
+    let engine = MigrationEngine::new("source-library", source, "target-library", target)
+        .expect("migration engine should open");
+    let item_id = engine
+        .source
+        .migration_scan()
+        .expect("source library should scan")
+        .items
+        .into_iter()
+        .find(|item| item.relative_path == "clip.mp4" && item.presence == Presence::Present)
+        .expect("source media should be indexed")
+        .id;
+    let preview = engine
+        .preview(&MigrationRequest {
+            scope: MigrationScope::Selected,
+            item_ids: vec![item_id],
+            conflict: ConflictPolicy::Skip,
+            item_conflicts: BTreeMap::new(),
+            include_incomplete_tasks: false,
+            set_target_default_on_success: false,
+            task_impacts: Vec::new(),
+            warnings: Vec::new(),
+        })
+        .expect("conflicting item should preview as skipped");
+    assert_eq!(preview.items[0].status, MigrationItemPhase::Skipped);
+    engine
+        .confirm(&preview.id, &preview.revision)
+        .expect("skip preview should confirm");
+    let job = engine.load_job(&preview.id).expect("skip job should load");
+    assert_eq!(job.groups[0].plan.outcome, MigrationPlanOutcome::Skip);
+    assert!(
+        job.groups[0]
+            .files
+            .iter()
+            .all(|file| file.plan.proof.sha256.is_none())
+    );
+    assert_eq!(
+        drive_migration_to_completed(&engine, &preview.id).skipped_count,
+        1
+    );
+    let job = engine
+        .load_job(&preview.id)
+        .expect("completed skip job should load");
+    assert!(
+        job.groups[0]
+            .files
+            .iter()
+            .all(|file| file.plan.proof.sha256.is_none())
+    );
+    assert!(source_root.path().join("clip.mp4").exists());
+}
+
+#[test]
+fn legacy_migration_file_proof_json_keeps_its_saved_digest() {
+    let digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let encoded = serde_json::json!({
+        "device": 7,
+        "inode": 9,
+        "size": 11,
+        "mode": 0o600,
+        "owner": 1000,
+        "group": 1000,
+        "link_count": 1,
+        "birth_seconds": 10,
+        "birth_nanoseconds": 20,
+        "sha256": digest
+    });
+    let proof: crate::file_manager::MigrationFileProof = serde_json::from_value(encoded)
+        .expect("legacy string digest should decode into the optional proof field");
+    assert_eq!(proof.sha256.as_deref(), Some(digest));
+}
+
+#[test]
+fn same_size_source_edit_after_digest_checkpoint_keeps_source() {
+    let fixture = Fixture::new("same-size-source-after-digest");
+    for _ in 0..4 {
+        let job = fixture
+            .engine
+            .load_job(&fixture.migration_id)
+            .expect("migration job should load");
+        if job.groups[0].files[0].plan.proof.sha256.is_some() {
+            assert_eq!(job.groups[0].files[0].copied_bytes, 0);
+            break;
+        }
+        fixture
+            .engine
+            .step(&fixture.migration_id)
+            .expect("migration should advance to the durable digest checkpoint");
+    }
+    let checkpoint = fixture
+        .engine
+        .load_job(&fixture.migration_id)
+        .expect("digest checkpoint should load");
+    assert!(checkpoint.groups[0].files[0].plan.proof.sha256.is_some());
+    assert_eq!(checkpoint.groups[0].files[0].copied_bytes, 0);
+    rewrite_file_with_same_size(&fixture.source_path);
+    for _ in 0..12 {
+        fixture
+            .engine
+            .step(&fixture.migration_id)
+            .expect("failure should be saved as migration status");
+        let job = fixture
+            .engine
+            .load_job(&fixture.migration_id)
+            .expect("migration job should load");
+        if job.groups[0].status == MigrationItemPhase::Failed {
+            break;
+        }
+    }
+    let job = fixture
+        .engine
+        .load_job(&fixture.migration_id)
+        .expect("failed migration job should remain recoverable");
+    assert_eq!(job.groups[0].status, MigrationItemPhase::Failed);
+    assert!(
+        fixture.source_path.exists(),
+        "edited source must remain present"
+    );
+}
+
 #[test]
 fn inbox_preview_confirmability_detects_expiry_and_preserves_unknown_reads() {
     let (_source_root, _target_root, engine, preview) =
@@ -951,9 +1318,7 @@ fn published_target_inode_replacement_keeps_source() {
 #[test]
 fn published_target_content_or_mode_change_keeps_source() {
     let content_fixture = Fixture::new("target-content-change");
-    content_fixture.assert_source_retained_after_target_mutation(|path| {
-        fs::write(path, b"changed target content").expect("target content should change");
-    });
+    content_fixture.assert_source_retained_after_target_mutation(rewrite_file_with_same_size);
 
     let mode_fixture = Fixture::new("target-mode-change");
     mode_fixture.assert_source_retained_after_target_mutation(|path| {
@@ -968,9 +1333,7 @@ fn source_inode_content_or_access_change_keeps_source() {
     inode_fixture.assert_source_retained_after_source_mutation(replace_with_same_bytes);
 
     let content_fixture = Fixture::new("source-content-change");
-    content_fixture.assert_source_retained_after_source_mutation(|path| {
-        fs::write(path, b"changed source content").expect("source content should change");
-    });
+    content_fixture.assert_source_retained_after_source_mutation(rewrite_file_with_same_size);
 
     let access_fixture = Fixture::new("source-mode-change");
     access_fixture.assert_source_retained_after_source_mutation(|path| {
@@ -1027,6 +1390,18 @@ fn uncheckpointed_orphan_stage_is_preserved_and_retried_at_a_fresh_name() {
         .engine
         .load_job(&fixture.migration_id)
         .expect("migration state should load");
+    assert!(job.groups[0].files[0].plan.proof.sha256.is_some());
+    assert_eq!(job.groups[0].files[0].copied_bytes, 0);
+    assert_eq!(job.groups[0].files[0].staging_attempt, 0);
+
+    fixture
+        .engine
+        .step(&fixture.migration_id)
+        .expect("orphan detection should advance after the digest checkpoint");
+    let job = fixture
+        .engine
+        .load_job(&fixture.migration_id)
+        .expect("migration state should load after orphan detection");
     assert_eq!(job.groups[0].files[0].staging_attempt, 1);
     let status = fixture.drive_to_completion();
     assert_eq!(status.success_count, 1);
