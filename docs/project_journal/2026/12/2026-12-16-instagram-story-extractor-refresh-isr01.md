@@ -3,7 +3,7 @@ id: 20261216-isr01
 title: Instagram Story extractor refresh
 status: completed
 created: 2026-12-16
-updated: 2026-12-16
+updated: 2026-12-26
 branch: codex/instagram-story-500
 pr:
 supersedes: []
@@ -31,8 +31,13 @@ superseded_by:
 
 - Highlight share links without a media ID resolve locally to the equivalent
   whole-Highlight address. Single-item shares retain the explicit media ID.
+- Instagram share resolution and downloads retry identified transient failures
+  within bounded budgets. Download retries require empty staging. Failure
+  details preserve the available phase and status without including URLs,
+  response data, or session secrets.
 
 ## Evidence
 
 - [Upstream gallery-dl release](https://codeberg.org/mikf/gallery-dl/releases/tag/v1.32.22)
 - [Upstream Story HTTP 500 report](https://github.com/mikf/gallery-dl/issues/9765)
+- [Whole-Highlight support](https://github.com/Joey-Project/Telegram-Video-Downloader/pull/129)

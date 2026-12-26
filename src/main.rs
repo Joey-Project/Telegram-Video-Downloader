@@ -22343,8 +22343,13 @@ print(json.dumps({"ok": True}))
         for (ordinal, (id, detail, headline)) in [
             (
                 "instagram-rate-limit",
-                "gallery-dl exit status 1, primary profile, HTTP 429",
+                "gallery-dl exit status 1, primary profile, Instagram extractor/API, HTTP 429",
                 "Instagram has temporarily limited downloads",
+            ),
+            (
+                "instagram-share-error",
+                "[Share resolution: HTTP 400]",
+                "Instagram could not resolve this share link. It may be stale, unavailable, or require login.",
             ),
             (
                 "instagram-attachment-error",
@@ -22376,7 +22381,7 @@ print(json.dumps({"ok": True}))
                 .unwrap();
         }
 
-        for ordinal in 2..10 {
+        for ordinal in 3..10 {
             let mut task = TaskRecord::new(
                 format!("{ordinal}-{}", "bilibili-task".repeat(4)),
                 ordinal,
@@ -22420,12 +22425,17 @@ print(json.dumps({"ok": True}))
         )
         .unwrap();
         assert!(text.encode_utf16().count() <= QUEUE_PAGE_MAX_TEXT_UNITS);
-        assert!(text.contains("HTTP 429"), "{text}");
+        assert!(text.contains("Instagram extractor/API, HTTP 429"), "{text}");
+        assert!(text.contains("[Share resolution: HTTP 400]"), "{text}");
         assert!(text.contains("RPC 500"), "{text}");
-        assert_eq!(text.matches("Title: Collection").count(), 8);
+        assert_eq!(text.matches("Title: Collection").count(), 7);
         let rows = keyboard.unwrap().inline_keyboard;
         assert_eq!(rows.len(), 10);
-        for id in ["instagram-rate-limit", "instagram-attachment-error"] {
+        for id in [
+            "instagram-rate-limit",
+            "instagram-share-error",
+            "instagram-attachment-error",
+        ] {
             assert!(rows.iter().flatten().any(|button| {
                 matches!(
                     parse_queue_callback_data(&button.callback_data),
