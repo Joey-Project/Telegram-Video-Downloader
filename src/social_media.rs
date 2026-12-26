@@ -1491,21 +1491,24 @@ impl WorkerDiagnostics {
             let text = stderr.to_ascii_lowercase();
             let (reported_stage, payload) = instagram_worker_error(&text);
             stage = reported_stage;
-            if let Some(payload) = payload {
-                let status = match stage {
-                    InstagramWorkerStage::ExtractorApi => error_payload_http_status(payload),
-                    InstagramWorkerStage::MediaTransfer => {
-                        parse_status_digits(trim_status_quotes(payload))
-                    }
-                    InstagramWorkerStage::Unknown => None,
-                };
-                if let Some(status) = status {
-                    issue = WorkerIssue::HttpStatus(status);
-                    retry_reason = matches!(status, 500 | 502 | 503 | 504)
-                        .then_some(InstagramRetryReason::Http5xx(status));
-                } else {
-                    retry_reason = transient_transport_reason(payload);
+            let status = payload.and_then(|payload| match stage {
+                InstagramWorkerStage::ExtractorApi => error_payload_http_status(payload),
+                InstagramWorkerStage::MediaTransfer => {
+                    parse_status_digits(trim_status_quotes(payload))
                 }
+                InstagramWorkerStage::Unknown => None,
+            });
+            if let Some(status) = failed_media_terminal_status(&text)
+                .filter(|&media_status| media_status == 429 || status != Some(429))
+            {
+                stage = InstagramWorkerStage::MediaTransfer;
+                issue = WorkerIssue::HttpStatus(status);
+            } else if let Some(status) = status {
+                issue = WorkerIssue::HttpStatus(status);
+                retry_reason = matches!(status, 500 | 502 | 503 | 504)
+                    .then_some(InstagramRetryReason::Http5xx(status));
+            } else if let Some(payload) = payload {
+                retry_reason = transient_transport_reason(payload);
             }
             if issue == WorkerIssue::HttpStatus(429) {
                 failure = InstagramFailure::Rate;
@@ -1737,6 +1740,29 @@ fn http_warning_payload(line: &str) -> Option<&str> {
         .or_else(|| line.strip_prefix("[http][warning] "))
 }
 
+fn failed_media_terminal_status(stderr: &str) -> Option<u16> {
+    let mut transfer_status = None;
+    let mut failed_status = None;
+    for line in stderr.lines() {
+        let terminal_status = http_warning_payload(line)
+            .and_then(|payload| parse_status_digits(trim_status_quotes(payload)))
+            .filter(|status| !matches!(status, 500 | 502 | 503 | 504));
+        if let Some(status) = terminal_status {
+            if transfer_status != Some(429) {
+                transfer_status = Some(status);
+            }
+        } else if is_failed_download_line(line)
+            && let Some(status) = transfer_status.take()
+        {
+            if status == 429 {
+                return Some(429);
+            }
+            failed_status = Some(status);
+        }
+    }
+    failed_status
+}
+
 fn transient_transport_reason(payload: &str) -> Option<InstagramRetryReason> {
     let payload = payload.strip_prefix("httperror:").unwrap_or(payload);
     let mut payload = payload
@@ -1751,6 +1777,7 @@ fn transient_transport_reason(payload: &str) -> Option<InstagramRetryReason> {
     let payload = payload.trim_start();
     if payload.starts_with("connection reset")
         || payload.starts_with("connectionreseterror:")
+        || payload.starts_with("('connection aborted.', connectionreseterror(")
         || ((payload.starts_with("connectionerror:") || payload.starts_with("protocolerror:"))
             && payload.contains("connection reset"))
     {
@@ -3538,7 +3565,9 @@ for arg do
 done
 url_ok=0
 for arg do
-    [ "$arg" != 'https://www.instagram.com/reel/Example/' ] || url_ok=1
+    case "$arg" in
+        'https://www.instagram.com/reel/Example/'|'https://www.instagram.com/stories/creator/') url_ok=1 ;;
+    esac
 done
 [ "$url_ok" = 1 ] || exit 91
 case "$profile" in
@@ -3547,6 +3576,10 @@ case "$profile" in
     'chrome/instagram.com:/test/bad-request') key=bad-request ;;
     'chrome/instagram.com:/test/mixed-status') key=mixed-status ;;
     'chrome/instagram.com:/test/rate-limit') key=rate-limit ;;
+    'chrome/instagram.com:/test/aborted-instagram') key=aborted-instagram ;;
+    'chrome/instagram.com:/test/aborted-downloader') key=aborted-downloader ;;
+    'chrome/instagram.com:/test/collection-terminal') key=collection-terminal ;;
+    'chrome/instagram.com:/test/collection-rate') key=collection-rate ;;
     'chrome/instagram.com:/test/partial') key=partial ;;
     'chrome/instagram.com:/test/primary-shared') key=primary-shared ;;
     'chrome/instagram.com:/test/fallback-shared') key=fallback-shared ;;
@@ -3577,6 +3610,28 @@ case "$key" in
         exit 1 ;;
     rate-limit)
         printf '%s\n' '[instagram][error] HTTP 429: Too Many Requests' >&2
+        exit 1 ;;
+    aborted-instagram|aborted-downloader)
+        if [ "$attempt" -eq 1 ]; then
+            if [ "$key" = aborted-instagram ]; then
+                printf '%s\n' "[instagram][error] HttpError: ('Connection aborted.', ConnectionResetError(54, 'Connection reset by peer'))" >&2
+            else
+                printf '%s\n' "[downloader.http][warning] ('Connection aborted.', ConnectionResetError(54, 'Connection reset by peer'))" '[download][error] Failed to download fake-media.mp4' >&2
+            fi
+            exit 1
+        fi
+        printf 'complete' >001.mp4; exit 0 ;;
+    collection-terminal)
+        if [ "$attempt" -eq 1 ]; then
+            printf '%s\n' "[downloader.http][warning] '400 Bad Request' for 'https://private.example/media' (1/1)" '[download][error] Failed to download first-item.jpg' >&2
+            printf '%s\n' "[downloader.http][warning] '503 Service Unavailable' for 'https://private.example/media' (1/1)" '[download][error] Failed to download second-item.jpg' >&2
+        fi
+        exit 1 ;;
+    collection-rate)
+        if [ "$attempt" -eq 1 ]; then
+            printf '%s\n' "[downloader.http][warning] '429 ' for 'https://private.example/media' (1/1)" '[download][error] Failed to download first-item.jpg' >&2
+            printf '%s\n' "[downloader.http][warning] '503 Service Unavailable' for 'https://private.example/media' (1/1)" '[download][error] Failed to download second-item.jpg' >&2
+        fi
         exit 1 ;;
     partial)
         printf 'partial' >002.mp4.part; warn_503; exit 1 ;;
@@ -3722,6 +3777,48 @@ exit 2
             std::fs::read_to_string(counter_root.join("rate-limit")).unwrap(),
             "1"
         );
+
+        for profile in ["aborted-instagram", "aborted-downloader"] {
+            let staging = staging_for(profile);
+            assert_eq!(
+                download_instagram(&config, url, &staging, &profiles_for(profile, None), false,)
+                    .await
+                    .unwrap(),
+                [staging.join("001.mp4")]
+            );
+            assert_eq!(
+                std::fs::read_to_string(counter_root.join(profile)).unwrap(),
+                "2"
+            );
+        }
+
+        for (profile, expected) in [
+            ("collection-terminal", "HTTP 400"),
+            ("collection-rate", "HTTP 429"),
+        ] {
+            let staging = staging_for(profile);
+            let detail = download_instagram(
+                &config,
+                "https://www.instagram.com/stories/creator/",
+                &staging,
+                &profiles_for(profile, None),
+                true,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(detail.contains(expected), "{detail}");
+            if profile == "collection-rate" {
+                assert!(detail.contains("temporarily limited"), "{detail}");
+            }
+            assert_eq!(
+                std::fs::read_to_string(counter_root.join(profile)).unwrap(),
+                "1"
+            );
+            for secret in ["private.example", "first-item.jpg", "second-item.jpg"] {
+                assert!(!detail.contains(secret), "{detail}");
+            }
+        }
 
         let staging = staging_for("partial");
         let detail = download_instagram(
