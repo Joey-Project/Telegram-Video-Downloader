@@ -12,6 +12,7 @@ test-runtime = []
 
 [dependencies]
 anyhow = "1"
+base64 = "0.22.1"
 bbdown-core = { git = "https://github.com/Joey-Project/BBDown-rust", rev = "6d34a88c8e0a8758eeb861baafc81a9d2f52389b", package = "bbdown-core" }
 danmaku-renderer = "0.1.0"
 image = { version = "0.25.10", default-features = false, features = ["png"] }

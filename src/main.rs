@@ -20098,6 +20098,95 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn instagram_highlight_share_without_story_media_id_queues_canonical_social_job_e2e() {
+        let temp = tempfile::tempdir().expect("test directory");
+        let mut config = AppConfig::for_test();
+        config.downloads.video_dir = temp.path().join("video");
+        config.downloads.pdf_dir = temp.path().join("pdf");
+        fs::create_dir(&config.downloads.video_dir).expect("video directory should create");
+        fs::create_dir(&config.downloads.pdf_dir).expect("PDF directory should create");
+        let chat_id = 123_456_789;
+        let bot_id = 987_654;
+        config.telegram.token = format!("{bot_id}:{}", config.telegram.token);
+        config.telegram.allowed_chat_ids = vec![chat_id];
+        config.telegram.allow_all_chats = false;
+        let queue = Arc::new(QueueManager::open(&config).expect("queue should open"));
+        let (telegram, mut requests, updates, shutdown, server) = spawn_fake_telegram_api().await;
+        let context = BotContext {
+            telegram: telegram.clone(),
+            config: Arc::new(config),
+            job_dispatch: JobDispatch {
+                download_semaphore: Arc::new(Semaphore::new(0)),
+                duplicate_scan_semaphore: Arc::new(Semaphore::new(1)),
+            },
+            next_job_id: Arc::new(AtomicU64::new(1)),
+            queue: Arc::clone(&queue),
+            queue_start_retry_delay: QUEUE_START_FILE_PROVIDER_RETRY_DELAY,
+            music: None,
+            torrent: None,
+        };
+        let shared_url =
+            "https://www.instagram.com/s/aGlnaGxpZ2h0OjEyMzQ1Njc4OQ?hvrq=synthetic-fixture==";
+        updates
+            .send(vec![serde_json::json!({
+                "update_id": 2101,
+                "message": {
+                    "message_id": 35,
+                    "chat": {"id": chat_id, "type": "private"},
+                    "from": {"id": chat_id},
+                    "text": shared_url
+                }
+            })])
+            .expect("fake Telegram should accept scripted update");
+        let mut offset = None;
+        process_telegram_updates_with_context(
+            &context,
+            telegram
+                .get_updates(None, 0)
+                .await
+                .expect("updates should load"),
+            &mut offset,
+        )
+        .await
+        .expect("highlight share update should process");
+
+        tokio_timeout(Duration::from_secs(5), async {
+            loop {
+                let request = requests.recv().await.expect("fake Telegram API ended");
+                if request.body["text"]
+                    .as_str()
+                    .is_some_and(|text| text.starts_with("Queued job #1:"))
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the highlight share should be acknowledged as queued");
+        assert_eq!(offset, Some(2102));
+        let task = queue
+            .get("u2101-0")
+            .expect("queued task should load")
+            .expect("highlight share should create a queue entry");
+        let canonical_url = "https://www.instagram.com/stories/highlights/123456789/";
+        assert_eq!(task.original_url, canonical_url);
+        assert_eq!(
+            task.job,
+            JobRequest::Social {
+                url: canonical_url.into()
+            }
+        );
+        assert_eq!(task.message_id, 35);
+        assert_eq!(task.social_bot_id, Some(bot_id));
+        assert_eq!(task.status, TaskStatus::Queued);
+        queue
+            .cancel(&task.id, chat_id)
+            .expect("task cancellation should succeed")
+            .expect("queued task should cancel");
+        stop_fake_telegram_api(shutdown, server).await;
+    }
+
+    #[tokio::test]
     async fn social_media_original_reply_partial_send_and_queue_retry_e2e() {
         social_media_original_reply_partial_send_and_queue_retry_e2e_for_url(
             "https://x.com/creator/status/12345",

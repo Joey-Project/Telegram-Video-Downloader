@@ -2,6 +2,7 @@
 
 use crate::config::AppConfig;
 use anyhow::{Context, Result, bail, ensure};
+use base64::Engine as _;
 use serde::Deserialize;
 use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -26,6 +27,7 @@ const INSTAGRAM_SESSION_HELPER: &str = include_str!("../scripts/instagram_sessio
 const INSTAGRAM_POST_PREVIEW: &str = include_str!("../scripts/instagram_post_preview.py");
 const INSTAGRAM_CAROUSEL_CAPTIONS: &str = include_str!("../scripts/instagram_carousel_captions.py");
 
+const INSTAGRAM_HIGHLIGHT_PREFIX: &str = "https://www.instagram.com/stories/highlights/";
 const INSTAGRAM_SHARE_UNAVAILABLE: &str =
     "Instagram could not resolve this share link. It may be stale, unavailable, or require login.";
 
@@ -88,6 +90,10 @@ pub(crate) fn canonicalize_story_target(raw: &str) -> Option<String> {
 }
 
 fn canonical_story_collection_url(raw: &str) -> Option<&str> {
+    if let Some(path) = raw.strip_prefix(INSTAGRAM_HIGHLIGHT_PREFIX) {
+        let id = path.strip_suffix('/')?;
+        return numeric_id(id).then_some(raw);
+    }
     let owner = raw
         .strip_prefix("https://www.instagram.com/stories/")?
         .strip_suffix('/')?;
@@ -148,9 +154,12 @@ pub(crate) fn canonicalize_url(raw: &str) -> Option<String> {
                 }
                 ["s", link] if media_code(link) && link.starts_with("aGlnaGxpZ2h0") => {
                     let mut ids = url.query_pairs().filter(|(key, _)| key == "story_media_id");
-                    let (_, id) = ids.next()?;
-                    (numeric_id(&id) && ids.next().is_none())
-                        .then(|| format!("{base}/s/{link}?story_media_id={id}"))
+                    match ids.next() {
+                        Some((_, id)) => (numeric_id(&id) && ids.next().is_none())
+                            .then(|| format!("{base}/s/{link}?story_media_id={id}")),
+                        None => decode_instagram_highlight_id(link)
+                            .map(|id| format!("{INSTAGRAM_HIGHLIGHT_PREFIX}{id}/")),
+                    }
                 }
                 [owner] | [owner, "avatar"] if valid_instagram_homepage_owner(owner) => {
                     Some(format!("{base}/{owner}/avatar/"))
@@ -334,6 +343,18 @@ fn media_code(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
 }
 
+fn decode_instagram_highlight_id(token: &str) -> Option<String> {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+    let decoded = URL_SAFE_NO_PAD.decode(token).ok()?;
+    if URL_SAFE_NO_PAD.encode(&decoded) != token {
+        return None;
+    }
+    let decoded = std::str::from_utf8(&decoded).ok()?;
+    let id = decoded.strip_prefix("highlight:")?;
+    numeric_id(id).then(|| id.to_owned())
+}
+
 pub(crate) fn is_instagram_post(url: &str) -> bool {
     let Some(shortcode) = url
         .strip_prefix("https://www.instagram.com/p/")
@@ -482,10 +503,9 @@ pub(crate) async fn download(
     let (url, story_collection) = if let Some(story_url) = canonical_story_collection_url(raw) {
         (story_url.to_owned(), true)
     } else {
-        (
-            canonicalize_url(raw).context("Unsupported Instagram or X link")?,
-            false,
-        )
+        let url = canonicalize_url(raw).context("Unsupported Instagram or X link")?;
+        let story_collection = canonical_story_collection_url(&url).is_some();
+        (url, story_collection)
     };
     ensure!(
         std::fs::read_dir(staging)?.next().is_none(),
@@ -577,7 +597,7 @@ async fn download_instagram(
             "{}",
             instagram_failure_message(
                 fallback_outcome.diagnostics.failure,
-                story_collection,
+                story_collection.then_some(url),
                 &fallback_outcome,
                 staging_is_empty,
                 InstagramProfileRole::Fallback,
@@ -592,7 +612,7 @@ async fn download_instagram(
         "{}",
         instagram_failure_message(
             primary.diagnostics.failure,
-            story_collection,
+            story_collection.then_some(url),
             &primary,
             staging_is_empty,
             InstagramProfileRole::Primary,
@@ -1478,19 +1498,24 @@ fn worker_failure_detail(
 
 fn instagram_failure_message(
     failure: InstagramFailure,
-    story_collection: bool,
+    story_collection_url: Option<&str>,
     outcome: &WorkerOutcome,
     staging_is_empty: bool,
     profile: InstagramProfileRole,
     auth_summary: Option<InstagramAuthSummary>,
     primary_login_failed: bool,
 ) -> String {
-    if story_collection
+    if let Some(url) = story_collection_url
         && outcome.status.success()
         && staging_is_empty
         && !outcome.diagnostics.provider_login_rejected
     {
-        return "No active Instagram Stories were found for this account".into();
+        return if url.starts_with(INSTAGRAM_HIGHLIGHT_PREFIX) {
+            "No Instagram Stories were returned for this Highlight"
+        } else {
+            "No active Instagram Stories were found for this account"
+        }
+        .into();
     }
     let detail = worker_failure_detail("gallery-dl", outcome, Some(profile));
     let Some(auth_summary) = auth_summary else {
@@ -1715,7 +1740,7 @@ exit 39
     }
 
     #[test]
-    fn only_an_exact_story_id_and_supported_posts_are_routed() {
+    fn only_supported_instagram_and_x_links_are_routed() {
         assert_eq!(
             canonicalize_url("https://instagram.com/creator/"),
             Some("https://www.instagram.com/creator/avatar/".into())
@@ -1728,7 +1753,7 @@ exit 39
         );
         for unsupported in [
             "https://www.instagram.com/stories/creator/",
-            "https://www.instagram.com/s/aGlnaGxpZ2h0OjEy",
+            "https://www.instagram.com/s/aGlnaGxpZ2h0MTIz",
             "https://www.instagram.com/s/aGlnaGxpZ2h0OjEy?story_media_id=1&story_media_id=2",
             "https://www.instagram.com.example.com/reel/ABC/",
             "https://twitter.com/creator/",
@@ -2020,6 +2045,62 @@ exit 39
                 "{unsupported_internal}"
             );
         }
+    }
+
+    #[test]
+    fn instagram_highlight_shares_canonicalize_to_bounded_collections() {
+        let token = "aGlnaGxpZ2h0OjEyMzQ1";
+        let direct = format!("https://www.instagram.com/s/{token}?hvrq=tracking");
+        let canonical = "https://www.instagram.com/stories/highlights/12345/";
+        assert_eq!(canonicalize_url(&direct), Some(canonical.into()));
+        assert_eq!(canonical_story_collection_url(canonical), Some(canonical));
+        assert_eq!(max_files_for_url(canonical), MAX_STORY_FILES);
+        assert_eq!(
+            instagram_download_limits(true),
+            ("1-101".into(), "{num:0>3}-{media_id}.{extension}")
+        );
+        assert!(is_instagram_story(canonical));
+
+        assert_eq!(
+            canonicalize_url(&format!(
+                "https://www.instagram.com/s/{token}?hvrq=tracking&story_media_id=67890"
+            )),
+            Some(format!(
+                "https://www.instagram.com/s/{token}?story_media_id=67890"
+            )),
+            "individual Story links retain their exact story_media_id"
+        );
+        let legacy = "https://www.instagram.com/s/aGlnaGxpZ2h0MTIz?story_media_id=456";
+        assert_eq!(canonicalize_url(legacy), Some(legacy.into()));
+        assert!(is_instagram_story(legacy));
+
+        for malformed in [
+            "aGlnaGxpZ2h0Og",     // empty ID
+            "aGlnaGxpZ2h0OmFiYw", // nonnumeric ID
+            "aGlnaGxpZ2h0OjEy=",  // padding is not part of the compact token
+            "aGlnaGxpZ2h0OjEy!",  // invalid URL-safe alphabet
+            "aGlnaGxpZ2h0OjEyYQ", // extra decoded bytes
+        ] {
+            assert_eq!(
+                canonicalize_url(&format!(
+                    "https://www.instagram.com/s/{malformed}?hvrq=tracking"
+                )),
+                None,
+                "{malformed}"
+            );
+        }
+        for malformed in [
+            "https://www.instagram.com/s/aGlnaGxpZ2h0OjEy?story_media_id=",
+            "https://www.instagram.com/s/aGlnaGxpZ2h0OjEy?story_media_id=1&story_media_id=2",
+            "https://www.instagram.com/s/aGlnaGxpZ2h0OjEy?story_media_id=abc",
+            "https://www.instagram.com.evil.example/s/aGlnaGxpZ2h0OjEy?hvrq=tracking",
+        ] {
+            assert_eq!(canonicalize_url(malformed), None, "{malformed}");
+        }
+        assert_eq!(
+            canonicalize_url("http://www.instagram.com/s/aGlnaGxpZ2h0OjEy"),
+            Some("https://www.instagram.com/stories/highlights/12/".into())
+        );
     }
 
     #[test]
@@ -2695,6 +2776,20 @@ exit 2
         .await
         .unwrap_err();
         assert!(error.to_string().contains("No active Instagram Stories"));
+
+        let error = download_instagram(
+            &config,
+            "https://www.instagram.com/stories/highlights/123/",
+            &no_active_staging,
+            &no_active_profile,
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "No Instagram Stories were returned for this Highlight"
+        );
     }
 
     #[tokio::test]
