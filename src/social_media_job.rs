@@ -2032,18 +2032,18 @@ async fn send_album_reply(
 fn reply_runtime(_config: &AppConfig) -> Result<(PathBuf, PathBuf)> {
     #[cfg(not(test))]
     let (python, credentials_path) = (
-        crate::music_transfer::expected_python_path()?,
-        crate::music_transfer::expected_credentials_path()?,
+        crate::music_transfer::expected_python_path().with_context(reply_sender_unavailable)?,
+        crate::music_transfer::expected_credentials_path()
+            .with_context(reply_sender_unavailable)?,
     );
     #[cfg(test)]
     let (python, credentials_path) = (
         _config.music.helper_python.clone(),
         _config.music.credentials_path.clone(),
     );
-    ensure!(
-        python.is_file(),
-        "The private Telegram MTProto runtime is unavailable"
-    );
+    if !python.is_file() {
+        return Err(reply_sender_unavailable().into());
+    }
     Ok((python, credentials_path))
 }
 
@@ -2052,7 +2052,9 @@ async fn call_reply_helper(
     request: &impl Serialize,
     timeout: Duration,
 ) -> Result<()> {
-    let _reply_guard = REPLY_HELPER_LOCK.lock().await;
+    let _reply_guard = tokio::time::timeout(timeout.min(REPLY_TIMEOUT), REPLY_HELPER_LOCK.lock())
+        .await
+        .map_err(|_| reply_error_fields(Some("session_busy"), Some("auth"), None))?;
     let mut child = tokio::process::Command::new(python)
         .args(["-I", "-c", REPLY_HELPER])
         .stdin(Stdio::piped())
@@ -2060,7 +2062,7 @@ async fn call_reply_helper(
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()
-        .context("Could not start the Telegram MTProto sender")?;
+        .with_context(reply_sender_unavailable)?;
     let mut input = child
         .stdin
         .take()
@@ -2197,6 +2199,7 @@ impl ReplyFailureInfo {
             }
         }
         let category = match self.category {
+            "sender_unavailable" => "sender unavailable",
             "session_busy" => "session busy",
             "session_storage_unavailable" => "session storage unavailable",
             category => category,
@@ -2277,6 +2280,18 @@ pub(crate) fn safe_reply_rejection_message(error: &anyhow::Error) -> Option<Stri
     error
         .downcast_ref::<ReplyRejection>()
         .map(ToString::to_string)
+}
+
+fn reply_sender_unavailable() -> ReplyRejection {
+    ReplyRejection::Other(
+        "The private Telegram MTProto sender is unavailable",
+        ReplyFailureInfo {
+            category: "sender_unavailable",
+            phase: Some("startup"),
+            diagnostic: None,
+            rpc_code: None,
+        },
+    )
 }
 
 fn reply_error(response: &ReplyResponse) -> ReplyRejection {
@@ -3266,6 +3281,33 @@ print(json.dumps({"ok": True}))
             assert_eq!(request["file_path"], send_path.to_string_lossy().as_ref());
             assert_eq!(request["expected_sha256"], original.sha256);
         }
+    }
+
+    #[tokio::test]
+    async fn reply_helper_reports_busy_and_startup_failures_without_uploading() {
+        let directory = tempfile::tempdir().unwrap();
+        let missing_sender = directory.path().join("missing-sender");
+        let guard = REPLY_HELPER_LOCK.lock().await;
+        let busy = call_reply_helper(&missing_sender, &(), Duration::from_millis(5))
+            .await
+            .unwrap_err();
+        drop(guard);
+        assert_eq!(
+            safe_reply_rejection_message(&busy).as_deref(),
+            Some(
+                "Telegram MTProto attachment: authentication, session busy. Telegram session is busy"
+            )
+        );
+
+        let unavailable = call_reply_helper(&missing_sender, &(), Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            safe_reply_rejection_message(&unavailable).as_deref(),
+            Some(
+                "Telegram MTProto attachment: startup, sender unavailable. The private Telegram MTProto sender is unavailable"
+            )
+        );
     }
 
     #[test]
