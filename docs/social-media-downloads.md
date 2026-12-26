@@ -1,8 +1,10 @@
 # 社交媒体下载与原文件回复
 
-在 Bot 的所有者私聊中直接发送链接。Instagram 支持帖子和轮播、Reel、单条 Story、指向单条媒体的 Highlight 分享链接，以及用 https://www.instagram.com/USERNAME/ 取得头像。X 支持包含视频的 x.com 和 twitter.com 帖子。Bot 将下载到的文件以 Telegram 文档回复原消息。图片不做 Telegram 照片压缩。X 的视频和音频在需要时使用 FFmpeg 封装到同一个文件。
+在 Bot 的所有者私聊中直接发送链接。Instagram 支持帖子和轮播、Reel、单条 Story、单条或整组 Highlight 分享链接，以及用 https://www.instagram.com/USERNAME/ 取得头像。X 支持包含视频的 x.com 和 twitter.com 帖子。Bot 将下载到的文件以 Telegram 文档回复原消息。图片不做 Telegram 照片压缩。X 的视频和音频在需要时使用 FFmpeg 封装到同一个文件。
 
 也可直接发送 Instagram App 生成的 `/share/…`、`/share/p/…` 或 `/share/reel/…` 链接。Mac 会先解析到帖子或 Reel 的正规地址，再按该内容类型下载和归档。分享链接若要求登录才能解析，请发送帖子或 Reel 的直接链接。重试发送已归档的文件时可复用原任务记录。
+
+Instagram 的 `/s/…` Highlight 分享链接有两种形式。带 `story_media_id` 时只下载指定条目。没有该参数时下载当前账号能访问的整组 Highlight，每次最多处理 100 条。`hvrq` 等分享跟踪参数不会用于下载或写入任务。
 
 下载成功后 Bot 会回复原文件。预览渲染、素材处理或归档预览元数据实际失败时，才会附上 `instagram-preview.log`，记录失败阶段和错误类别。来源缺少可选配字或头像身份时会照常生成卡片。发送 `/preview <任务 ID>` 可用归档原件重新渲染并单独发送预览卡。任务 ID 可在诊断附件的说明或 `/queue history` 中找到。旧归档的预览文案可能限于文件名和任务记录中可恢复的信息。
 

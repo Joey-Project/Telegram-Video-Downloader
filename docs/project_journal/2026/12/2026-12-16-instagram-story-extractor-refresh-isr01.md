@@ -29,6 +29,9 @@ superseded_by:
   The existing bubble uses the native caption when present or the first saved
   comment otherwise. Each Story retains its own comment list and preview text.
 
+- Highlight share links without a media ID resolve locally to the equivalent
+  whole-Highlight address. Single-item shares retain the explicit media ID.
+
 ## Evidence
 
 - [Upstream gallery-dl release](https://codeberg.org/mikf/gallery-dl/releases/tag/v1.32.22)
