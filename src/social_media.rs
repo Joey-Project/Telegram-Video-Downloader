@@ -4,6 +4,7 @@ use crate::config::AppConfig;
 use anyhow::{Context, Result, bail, ensure};
 use base64::Engine as _;
 use serde::Deserialize;
+use std::error::Error as _;
 use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::ExitStatusExt;
@@ -19,7 +20,13 @@ const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const PREVIEW_RENDER_TIMEOUT: Duration = Duration::from_secs(120);
 const SESSION_STATUS_TIMEOUT: Duration = Duration::from_secs(4);
 const INSTAGRAM_SHARE_RESOLUTION_TIMEOUT: Duration = Duration::from_secs(12);
+const INSTAGRAM_SHARE_REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
+const INSTAGRAM_SHARE_RETRY_DELAYS: [Duration; 2] =
+    [Duration::from_millis(200), Duration::from_millis(400)];
 const MAX_INSTAGRAM_SHARE_REDIRECTS: usize = 5;
+const MAX_INSTAGRAM_SHARE_RETRIES: usize = INSTAGRAM_SHARE_RETRY_DELAYS.len();
+const INSTAGRAM_MAX_ORDINARY_RETRIES: u8 = 2;
+const INSTAGRAM_RETRY_WINDOW: Duration = Duration::from_secs(30);
 const GALLERY_VERSION_OUTPUT_LIMIT: u64 = 64;
 const DIAGNOSTIC_LIMIT: u64 = 128 * 1024;
 const INSTAGRAM_SHARE_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -178,25 +185,20 @@ pub(crate) fn is_instagram_share_url(url: &str) -> bool {
 }
 
 pub(crate) async fn resolve_instagram_share_url(raw: &str) -> Result<String> {
-    let Some(mut current) = canonical_instagram_share_url(raw) else {
-        bail!("{INSTAGRAM_SHARE_UNAVAILABLE}");
-    };
+    let deadline = tokio::time::Instant::now() + INSTAGRAM_SHARE_RESOLUTION_TIMEOUT;
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
         .timeout(INSTAGRAM_SHARE_RESOLUTION_TIMEOUT)
         .user_agent(INSTAGRAM_SHARE_USER_AGENT)
         .build()
-        .map_err(|_| anyhow::anyhow!("{INSTAGRAM_SHARE_UNAVAILABLE}"))?;
+        .map_err(|_| instagram_share_resolution_error("request", "request client setup failed"))?;
 
-    let deadline = tokio::time::Instant::now() + INSTAGRAM_SHARE_RESOLUTION_TIMEOUT;
-    for _ in 0..=MAX_INSTAGRAM_SHARE_REDIRECTS {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            bail!("{INSTAGRAM_SHARE_UNAVAILABLE}");
-        }
-        let request = client
-            .get(current.clone())
-            .timeout(remaining)
+    let client = &client;
+    resolve_instagram_share_url_with(raw, deadline, |current, timeout| async move {
+        let response = client
+            .get(current)
+            .timeout(timeout)
             .header(reqwest::header::ACCEPT, "text/html,application/xhtml+xml")
             .header(
                 reqwest::header::HeaderName::from_static("sec-fetch-dest"),
@@ -209,33 +211,278 @@ pub(crate) async fn resolve_instagram_share_url(raw: &str) -> Result<String> {
             .header(
                 reqwest::header::HeaderName::from_static("sec-fetch-site"),
                 "same-origin",
-            );
-        let response = request
+            )
             .send()
             .await
-            .map_err(|_| anyhow::anyhow!("{INSTAGRAM_SHARE_UNAVAILABLE}"))?;
-        if !is_instagram_redirect(response.status()) {
-            bail!("{INSTAGRAM_SHARE_UNAVAILABLE}");
-        }
+            .map_err(instagram_share_request_error)?;
+        let headers = response.headers();
+        let location = single_instagram_share_header(headers, reqwest::header::LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        let retry_after = instagram_share_retry_after(single_instagram_share_header(
+            headers,
+            reqwest::header::RETRY_AFTER,
+        ));
+        Ok(InstagramShareHttpResponse {
+            status: response.status(),
+            location,
+            retry_after,
+        })
+    })
+    .await
+}
 
-        let mut locations = response.headers().get_all(reqwest::header::LOCATION).iter();
-        let Some(location) = locations.next() else {
-            bail!("{INSTAGRAM_SHARE_UNAVAILABLE}");
-        };
-        if locations.next().is_some() {
-            bail!("{INSTAGRAM_SHARE_UNAVAILABLE}");
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InstagramShareRequestError {
+    Connection,
+    ConnectionUnverified,
+    Timeout,
+    Other,
+}
+
+struct InstagramShareAttemptFailure {
+    phase: &'static str,
+    reason: String,
+    retry_delay: Option<Duration>,
+}
+
+fn instagram_share_request_error(error: reqwest::Error) -> InstagramShareRequestError {
+    if error.is_timeout() {
+        return InstagramShareRequestError::Timeout;
+    }
+    if error.is_connect() {
+        let mut source = error.source();
+        while let Some(cause) = source {
+            if let Some(io_error) = cause.downcast_ref::<std::io::Error>()
+                && matches!(
+                    io_error.kind(),
+                    std::io::ErrorKind::ConnectionRefused
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::NotConnected
+                        | std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::Interrupted
+                )
+            {
+                return InstagramShareRequestError::Connection;
+            }
+            source = cause.source();
         }
-        let location = location
-            .to_str()
-            .map_err(|_| anyhow::anyhow!("{INSTAGRAM_SHARE_UNAVAILABLE}"))?;
-        match instagram_share_redirect_target(&current, location) {
-            Some(InstagramShareRedirect::Share(next)) => current = next,
+        return InstagramShareRequestError::ConnectionUnverified;
+    }
+    InstagramShareRequestError::Other
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct InstagramShareHttpResponse {
+    status: reqwest::StatusCode,
+    location: Option<String>,
+    retry_after: Option<Duration>,
+}
+
+fn single_instagram_share_header(
+    headers: &reqwest::header::HeaderMap,
+    name: reqwest::header::HeaderName,
+) -> Option<&reqwest::header::HeaderValue> {
+    let mut values = headers.get_all(name).iter();
+    let value = values.next()?;
+    values.next().is_none().then_some(value)
+}
+
+fn instagram_share_retry_after(value: Option<&reqwest::header::HeaderValue>) -> Option<Duration> {
+    value
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map(Duration::from_secs)
+}
+
+async fn resolve_instagram_share_url_with<F, Fut>(
+    raw: &str,
+    deadline: tokio::time::Instant,
+    mut request: F,
+) -> Result<String>
+where
+    F: FnMut(Url, Duration) -> Fut,
+    Fut: std::future::Future<
+            Output = std::result::Result<InstagramShareHttpResponse, InstagramShareRequestError>,
+        >,
+{
+    let Some(mut current) = canonical_instagram_share_url(raw) else {
+        return Err(instagram_share_resolution_error(
+            "validation",
+            "invalid share URL",
+        ));
+    };
+    let mut retries_used = 0;
+    let mut redirects_followed = 0;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(instagram_share_resolution_error(
+                "deadline",
+                "resolution deadline exceeded",
+            ));
+        }
+        let request_timeout = remaining.min(INSTAGRAM_SHARE_REQUEST_TIMEOUT);
+        let request_result =
+            tokio::time::timeout(request_timeout, request(current.clone(), request_timeout))
+                .await
+                .unwrap_or(Err(InstagramShareRequestError::Timeout));
+        let attempt_result = match request_result {
+            Err(failure) => Err(instagram_share_request_failure(failure, retries_used)),
+            Ok(response) if is_instagram_redirect(response.status) => Ok(response),
+            Ok(response) => Err(instagram_share_response_failure(&response, retries_used)),
+        };
+        let response = match attempt_result {
+            Ok(response) => response,
+            Err(failure) => {
+                let Some(delay) = failure.retry_delay else {
+                    return Err(instagram_share_resolution_error(
+                        failure.phase,
+                        &failure.reason,
+                    ));
+                };
+                if let Some(stop_reason) =
+                    schedule_instagram_share_retry(delay, &mut retries_used, deadline).await
+                {
+                    return Err(instagram_share_resolution_error(
+                        failure.phase,
+                        &format!("{} ({stop_reason})", failure.reason),
+                    ));
+                }
+                tracing::info!(
+                    phase = failure.phase,
+                    reason = failure.reason.as_str(),
+                    retry = retries_used,
+                    "Retrying Instagram share resolution"
+                );
+                continue;
+            }
+        };
+
+        let Some(location) = response.location else {
+            return Err(instagram_share_resolution_error(
+                "redirect",
+                "redirect has a missing or invalid Location value",
+            ));
+        };
+        match instagram_share_redirect_target(&current, &location) {
+            Some(InstagramShareRedirect::Share(next))
+                if redirects_followed < MAX_INSTAGRAM_SHARE_REDIRECTS =>
+            {
+                redirects_followed += 1;
+                current = next;
+            }
+            Some(InstagramShareRedirect::Share(_)) => {
+                return Err(instagram_share_resolution_error(
+                    "redirect",
+                    "redirect limit reached",
+                ));
+            }
             Some(InstagramShareRedirect::Content(canonical)) => return Ok(canonical),
-            None => bail!("{INSTAGRAM_SHARE_UNAVAILABLE}"),
+            None => {
+                return Err(instagram_share_resolution_error(
+                    "redirect",
+                    "redirect target is not allowed",
+                ));
+            }
         }
     }
+}
 
-    bail!("{INSTAGRAM_SHARE_UNAVAILABLE}");
+fn instagram_share_request_failure(
+    failure: InstagramShareRequestError,
+    retries_used: usize,
+) -> InstagramShareAttemptFailure {
+    let (reason, retry_delay) = match failure {
+        InstagramShareRequestError::Connection => (
+            "connection failed".to_owned(),
+            Some(instagram_share_retry_backoff(retries_used)),
+        ),
+        InstagramShareRequestError::ConnectionUnverified => (
+            "connection failed (cause could not be verified)".to_owned(),
+            None,
+        ),
+        InstagramShareRequestError::Timeout => (
+            "request timed out".to_owned(),
+            Some(instagram_share_retry_backoff(retries_used)),
+        ),
+        InstagramShareRequestError::Other => ("request failed".to_owned(), None),
+    };
+    InstagramShareAttemptFailure {
+        phase: "request",
+        reason,
+        retry_delay,
+    }
+}
+
+fn instagram_share_response_failure(
+    response: &InstagramShareHttpResponse,
+    retries_used: usize,
+) -> InstagramShareAttemptFailure {
+    let status = response.status.as_u16();
+    let (reason, retry_delay) = if is_instagram_share_retryable_status(response.status) {
+        (
+            format!("HTTP {status}"),
+            Some(instagram_share_retry_backoff(retries_used)),
+        )
+    } else if response.status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        match response.retry_after {
+            Some(delay) => ("HTTP 429 with Retry-After".to_owned(), Some(delay)),
+            None => ("HTTP 429 has no valid Retry-After".to_owned(), None),
+        }
+    } else {
+        (format!("HTTP {status}"), None)
+    };
+    InstagramShareAttemptFailure {
+        phase: "response",
+        reason,
+        retry_delay,
+    }
+}
+
+fn instagram_share_retry_backoff(retries_used: usize) -> Duration {
+    INSTAGRAM_SHARE_RETRY_DELAYS[retries_used.min(MAX_INSTAGRAM_SHARE_RETRIES - 1)]
+}
+
+async fn schedule_instagram_share_retry(
+    delay: Duration,
+    retries_used: &mut usize,
+    deadline: tokio::time::Instant,
+) -> Option<&'static str> {
+    if *retries_used >= MAX_INSTAGRAM_SHARE_RETRIES {
+        return Some("retry limit reached");
+    }
+    if delay >= deadline.saturating_duration_since(tokio::time::Instant::now()) {
+        return Some("retry window exceeds deadline");
+    }
+    *retries_used += 1;
+    tokio::time::sleep(delay).await;
+    if tokio::time::Instant::now() >= deadline {
+        Some("retry window exceeds deadline")
+    } else {
+        None
+    }
+}
+
+fn is_instagram_share_retryable_status(status: reqwest::StatusCode) -> bool {
+    matches!(
+        status,
+        reqwest::StatusCode::INTERNAL_SERVER_ERROR
+            | reqwest::StatusCode::BAD_GATEWAY
+            | reqwest::StatusCode::SERVICE_UNAVAILABLE
+            | reqwest::StatusCode::GATEWAY_TIMEOUT
+    )
+}
+
+fn instagram_share_resolution_error(phase: &str, reason: &str) -> anyhow::Error {
+    tracing::warn!(
+        phase = phase,
+        reason = reason,
+        "Instagram share resolution failed"
+    );
+    anyhow::anyhow!("[Share resolution: {reason}] {INSTAGRAM_SHARE_UNAVAILABLE}")
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -557,7 +804,7 @@ async fn download_instagram(
     profiles: &InstagramProfiles,
     story_collection: bool,
 ) -> Result<Vec<PathBuf>> {
-    let mut recovery_attempted = false;
+    let mut retry_budget = InstagramRetryBudget::default();
     let primary = run_instagram_with_recovery(
         config,
         url,
@@ -565,7 +812,7 @@ async fn download_instagram(
         &profiles.primary,
         story_collection,
         InstagramProfileRole::Primary,
-        &mut recovery_attempted,
+        &mut retry_budget,
     )
     .await?;
     let staging_is_empty = std::fs::read_dir(staging)?.next().is_none();
@@ -583,7 +830,7 @@ async fn download_instagram(
             fallback,
             story_collection,
             InstagramProfileRole::Fallback,
-            &mut recovery_attempted,
+            &mut retry_budget,
         )
         .await?;
         let staging_is_empty = std::fs::read_dir(staging)?.next().is_none();
@@ -629,7 +876,7 @@ async fn run_instagram_with_recovery(
     profile: &BrowserProfile,
     story_collection: bool,
     role: InstagramProfileRole,
-    recovery_attempted: &mut bool,
+    retry_budget: &mut InstagramRetryBudget,
 ) -> Result<WorkerOutcome> {
     let configured_path = profile.chrome_path()?;
     // Use the same selected path for both the download and any later recovery.
@@ -661,15 +908,43 @@ async fn run_instagram_with_recovery(
         }
         _ => None,
     };
-    let mut outcome = run_instagram(
-        config,
-        url,
-        staging,
-        &selected_path,
-        story_collection,
-        direct_extractors,
-    )
-    .await?;
+    let mut outcome = loop {
+        let outcome = run_instagram(
+            config,
+            url,
+            staging,
+            &selected_path,
+            story_collection,
+            direct_extractors,
+        )
+        .await?;
+        if outcome.status.success()
+            || std::fs::read_dir(staging)?.next().is_some()
+            || outcome.diagnostics.failure != InstagramFailure::Download
+            || outcome.diagnostics.retry_reason.is_none()
+        {
+            break outcome;
+        }
+        let Some((retry_number, delay)) = retry_budget.next_retry() else {
+            break outcome;
+        };
+        tokio::time::sleep(delay).await;
+        if std::fs::read_dir(staging)?.next().is_some() || !retry_budget.start_retry() {
+            break outcome;
+        }
+        let Some(retry_reason) = outcome.diagnostics.retry_reason else {
+            break outcome;
+        };
+        tracing::warn!(
+            profile = role.label(),
+            stage = outcome.diagnostics.stage.label(),
+            status = worker_status_label(&outcome.status),
+            reason = retry_reason.label(),
+            retry = retry_number,
+            retry_limit = INSTAGRAM_MAX_ORDINARY_RETRIES,
+            "Retrying transient Instagram gallery-dl failure"
+        );
+    };
     let staging_is_empty = std::fs::read_dir(staging)?.next().is_none();
     let provider_login_rejected = outcome.diagnostics.provider_login_rejected;
 
@@ -704,7 +979,7 @@ async fn run_instagram_with_recovery(
     }
 
     let recovery_is_safe = staging_is_empty
-        && !*recovery_attempted
+        && !retry_budget.recovery_attempted
         && known_logout
         && outcome.diagnostics.failure != InstagramFailure::Rate;
     let Some(python) = config.tools.instagram_session_python.as_deref() else {
@@ -714,7 +989,7 @@ async fn run_instagram_with_recovery(
         return Ok(outcome);
     }
 
-    *recovery_attempted = true;
+    retry_budget.recovery_attempted = true;
     let (range, filename) = instagram_download_limits(story_collection);
     let mut command = tokio::process::Command::new(python);
     command.args([
@@ -738,7 +1013,7 @@ async fn run_instagram_with_recovery(
     let restored = match tempfile::tempdir() {
         Ok(scratch) => {
             command.env("TMPDIR", scratch.path());
-            run_worker(command, staging).await
+            run_worker_with_diagnostics(command, staging, WorkerDiagnosticKind::Instagram).await
         }
         Err(error) => Err(error.into()),
     };
@@ -861,7 +1136,7 @@ async fn run_instagram(
     command.arg("--cookies-from-browser");
     command.arg(format!("chrome/instagram.com:{}", profile.display()));
     command.arg("--").arg(url);
-    run_worker(command, staging).await
+    run_worker_with_diagnostics(command, staging, WorkerDiagnosticKind::Instagram).await
 }
 
 async fn gallery_dl_supports_carousel_extractors(executable: &Path, staging: &Path) -> bool {
@@ -1103,6 +1378,77 @@ enum WorkerIssue {
     Unclassified,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InstagramWorkerStage {
+    ExtractorApi,
+    MediaTransfer,
+    Unknown,
+}
+
+impl InstagramWorkerStage {
+    fn label(self) -> &'static str {
+        match self {
+            Self::ExtractorApi => "Instagram extractor/API",
+            Self::MediaTransfer => "media transfer",
+            Self::Unknown => "origin unknown",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InstagramRetryReason {
+    ConnectionReset,
+    Timeout,
+    Http5xx(u16),
+}
+
+impl InstagramRetryReason {
+    fn label(self) -> String {
+        match self {
+            Self::ConnectionReset => "connection reset".into(),
+            Self::Timeout => "timeout".into(),
+            Self::Http5xx(status) => format!("HTTP {status}"),
+        }
+    }
+}
+
+#[derive(Default)]
+struct InstagramRetryBudget {
+    retries_used: u8,
+    window_started: Option<tokio::time::Instant>,
+    recovery_attempted: bool,
+}
+
+impl InstagramRetryBudget {
+    fn next_retry(&mut self) -> Option<(u8, Duration)> {
+        if self.retries_used >= INSTAGRAM_MAX_ORDINARY_RETRIES {
+            return None;
+        }
+        let now = tokio::time::Instant::now();
+        let window_started = *self.window_started.get_or_insert(now);
+        if now.saturating_duration_since(window_started) >= INSTAGRAM_RETRY_WINDOW {
+            return None;
+        }
+        let retry_number = self.retries_used + 1;
+        let delay = Duration::from_millis(250 * u64::from(retry_number));
+        (now + delay <= window_started + INSTAGRAM_RETRY_WINDOW).then_some((retry_number, delay))
+    }
+
+    fn start_retry(&mut self) -> bool {
+        let Some(window_started) = self.window_started else {
+            return false;
+        };
+        if self.retries_used >= INSTAGRAM_MAX_ORDINARY_RETRIES
+            || tokio::time::Instant::now().saturating_duration_since(window_started)
+                >= INSTAGRAM_RETRY_WINDOW
+        {
+            return false;
+        }
+        self.retries_used += 1;
+        true
+    }
+}
+
 impl WorkerIssue {
     fn label(self) -> String {
         match self {
@@ -1122,18 +1468,60 @@ impl WorkerIssue {
 struct WorkerDiagnostics {
     failure: InstagramFailure,
     issue: WorkerIssue,
+    stage: InstagramWorkerStage,
+    retry_reason: Option<InstagramRetryReason>,
     provider_login_rejected: bool,
     recovery_issue: Option<InstagramRecoveryIssue>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WorkerDiagnosticKind {
+    General,
+    Instagram,
+}
+
 impl WorkerDiagnostics {
-    fn parse(stderr: &str) -> Self {
-        let failure = instagram_failure(stderr);
-        let issue = worker_issue(stderr, failure);
+    fn parse(stderr: &str, kind: WorkerDiagnosticKind) -> Self {
+        let mut failure = instagram_failure(stderr);
+        let provider_login_rejected = provider_login_rejection(stderr);
+        let mut issue = worker_issue(stderr, failure);
+        let mut stage = InstagramWorkerStage::Unknown;
+        let mut retry_reason = None;
+        if kind == WorkerDiagnosticKind::Instagram {
+            let text = stderr.to_ascii_lowercase();
+            let (reported_stage, payload) = instagram_worker_error(&text);
+            stage = reported_stage;
+            if let Some(payload) = payload {
+                let status = match stage {
+                    InstagramWorkerStage::ExtractorApi => error_payload_http_status(payload),
+                    InstagramWorkerStage::MediaTransfer => {
+                        parse_status_digits(trim_status_quotes(payload))
+                    }
+                    InstagramWorkerStage::Unknown => None,
+                };
+                if let Some(status) = status {
+                    issue = WorkerIssue::HttpStatus(status);
+                    retry_reason = matches!(status, 500 | 502 | 503 | 504)
+                        .then_some(InstagramRetryReason::Http5xx(status));
+                } else {
+                    retry_reason = transient_transport_reason(payload);
+                }
+            }
+            if issue == WorkerIssue::HttpStatus(429) {
+                failure = InstagramFailure::Rate;
+            }
+        }
+        let retry_reason = if failure == InstagramFailure::Download && !provider_login_rejected {
+            retry_reason
+        } else {
+            None
+        };
         Self {
             failure,
             issue,
-            provider_login_rejected: provider_login_rejection(stderr),
+            stage,
+            retry_reason,
+            provider_login_rejected,
             recovery_issue: instagram_recovery_issue(stderr),
         }
     }
@@ -1324,6 +1712,73 @@ fn instagram_failure(stderr: &str) -> InstagramFailure {
     InstagramFailure::Download
 }
 
+fn instagram_worker_error(stderr: &str) -> (InstagramWorkerStage, Option<&str>) {
+    let media_failed = stderr.lines().any(is_failed_download_line);
+    for line in stderr.lines().rev() {
+        if let Some(payload) = line.strip_prefix("[instagram][error] ") {
+            return (InstagramWorkerStage::ExtractorApi, Some(payload));
+        }
+        if media_failed && let Some(payload) = http_warning_payload(line) {
+            return (InstagramWorkerStage::MediaTransfer, Some(payload));
+        }
+    }
+    if media_failed {
+        return (InstagramWorkerStage::MediaTransfer, None);
+    }
+    (InstagramWorkerStage::Unknown, None)
+}
+
+fn is_failed_download_line(line: &str) -> bool {
+    downloader_error_payload(line).is_some_and(|payload| payload.starts_with("failed to download "))
+}
+
+fn http_warning_payload(line: &str) -> Option<&str> {
+    line.strip_prefix("[downloader.http][warning] ")
+        .or_else(|| line.strip_prefix("[http][warning] "))
+}
+
+fn transient_transport_reason(payload: &str) -> Option<InstagramRetryReason> {
+    let payload = payload.strip_prefix("httperror:").unwrap_or(payload);
+    let mut payload = payload
+        .split_once(" for '")
+        .map_or(payload, |(reason, _)| reason);
+    if let Some(index) = payload
+        .find(" https://")
+        .or_else(|| payload.find(" http://"))
+    {
+        payload = &payload[..index];
+    }
+    let payload = payload.trim_start();
+    if payload.starts_with("connection reset")
+        || payload.starts_with("connectionreseterror:")
+        || ((payload.starts_with("connectionerror:") || payload.starts_with("protocolerror:"))
+            && payload.contains("connection reset"))
+    {
+        return Some(InstagramRetryReason::ConnectionReset);
+    }
+    if [
+        "timeout:",
+        "timeouterror:",
+        "readtimeout:",
+        "readtimeouterror:",
+        "connecttimeout:",
+        "connecttimeouterror:",
+        "socket.timeout",
+        "read timed out",
+        "connect timed out",
+    ]
+    .iter()
+    .any(|prefix| payload.starts_with(prefix))
+        || ((payload.starts_with("httpsconnectionpool(")
+            || payload.starts_with("httpconnectionpool("))
+            && payload.contains("read timed out"))
+        || (payload.starts_with("connectionerror:") && payload.contains("timed out"))
+    {
+        return Some(InstagramRetryReason::Timeout);
+    }
+    None
+}
+
 fn worker_issue(stderr: &str, failure: InstagramFailure) -> WorkerIssue {
     let text = stderr.to_ascii_lowercase();
     if text.lines().any(|line| {
@@ -1393,30 +1848,31 @@ fn http_status(stderr: &str) -> Option<u16> {
         let Some(payload) = downloader_error_payload(line) else {
             continue;
         };
-        for marker in [
-            "httperror:",
-            "http error ",
-            "http status code ",
-            "http status ",
-            "status code ",
-            "http ",
-        ] {
-            if let Some(value) = payload.strip_prefix(marker) {
-                if let Some(status) = parse_status_digits(trim_status_quotes(value)) {
-                    return Some(status);
-                }
-                break;
-            }
-        }
-        if line.starts_with('[')
-            && let Some((code, _reason)) = payload.split_once(' ')
-            && code.len() == 3
-            && let Some(status) = parse_status_digits(code)
-        {
+        if let Some(status) = error_payload_http_status(payload) {
             return Some(status);
         }
     }
     None
+}
+
+fn error_payload_http_status(payload: &str) -> Option<u16> {
+    for marker in [
+        "httperror:",
+        "http error ",
+        "http status code ",
+        "http status ",
+        "status code ",
+        "http ",
+    ] {
+        if let Some(value) = payload.strip_prefix(marker) {
+            return parse_status_digits(trim_status_quotes(value));
+        }
+    }
+    let (code, _) = payload.split_once(' ')?;
+    if code.len() != 3 {
+        return None;
+    }
+    parse_status_digits(code)
 }
 
 fn downloader_error_payload(line: &str) -> Option<&str> {
@@ -1473,27 +1929,43 @@ fn parse_status_digits(value: &str) -> Option<u16> {
     (100..=599).contains(&status).then_some(status)
 }
 
-fn worker_failure_detail(
-    tool: &str,
-    outcome: &WorkerOutcome,
-    profile: Option<InstagramProfileRole>,
-) -> String {
-    let status = outcome.status.code().map_or_else(
+fn worker_status_label(status: &ExitStatus) -> String {
+    status.code().map_or_else(
         || {
-            outcome.status.signal().map_or_else(
+            status.signal().map_or_else(
                 || "unknown process status".into(),
                 |signal| format!("signal {signal}"),
             )
         },
         |code| format!("exit status {code}"),
-    );
-    let profile = profile.map_or_else(String::new, |role| format!(", {}", role.label()));
+    )
+}
+
+fn worker_failure_detail(
+    tool: &str,
+    outcome: &WorkerOutcome,
+    profile: Option<InstagramProfileRole>,
+) -> String {
+    let status = worker_status_label(&outcome.status);
     let issue = outcome
         .diagnostics
-        .recovery_issue
-        .map(|issue| issue.message().to_owned())
+        .retry_reason
+        .map(InstagramRetryReason::label)
+        .or_else(|| {
+            outcome
+                .diagnostics
+                .recovery_issue
+                .map(|issue| issue.message().to_owned())
+        })
         .unwrap_or_else(|| outcome.diagnostics.issue.label());
-    format!("{tool} {status}{profile}, {issue}")
+    match profile {
+        Some(role) => format!(
+            "{tool} {status}, {}, {}, {issue}",
+            role.label(),
+            outcome.diagnostics.stage.label()
+        ),
+        None => format!("{tool} {status}, {issue}"),
+    }
 }
 
 fn instagram_failure_message(
@@ -1538,7 +2010,15 @@ impl Drop for ProcessGroup {
     }
 }
 
-async fn run_worker(mut command: tokio::process::Command, staging: &Path) -> Result<WorkerOutcome> {
+async fn run_worker(command: tokio::process::Command, staging: &Path) -> Result<WorkerOutcome> {
+    run_worker_with_diagnostics(command, staging, WorkerDiagnosticKind::General).await
+}
+
+async fn run_worker_with_diagnostics(
+    mut command: tokio::process::Command,
+    staging: &Path,
+    kind: WorkerDiagnosticKind,
+) -> Result<WorkerOutcome> {
     command
         .current_dir(staging)
         .stdin(Stdio::null())
@@ -1573,7 +2053,7 @@ async fn run_worker(mut command: tokio::process::Command, staging: &Path) -> Res
     let stderr = String::from_utf8_lossy(&diagnostic);
     Ok(WorkerOutcome {
         status,
-        diagnostics: WorkerDiagnostics::parse(&stderr),
+        diagnostics: WorkerDiagnostics::parse(&stderr, kind),
         preview_diagnostics: parse_instagram_preview_diagnostics(&stderr),
         auth_summary: None,
     })
@@ -1969,6 +2449,240 @@ exit 39
             instagram_share_redirect_target(&not_share, "/share/NextShareSynthetic/"),
             None,
             "only an intermediate share route may be followed"
+        );
+    }
+
+    fn fake_share_response(
+        status: reqwest::StatusCode,
+        location: Option<&str>,
+        retry_after: Option<Duration>,
+    ) -> InstagramShareHttpResponse {
+        InstagramShareHttpResponse {
+            status,
+            location: location.map(str::to_owned),
+            retry_after,
+        }
+    }
+
+    #[tokio::test]
+    async fn instagram_share_resolution_retries_transient_connection_and_timeout() {
+        let mut responses = std::collections::VecDeque::from([
+            Err(InstagramShareRequestError::Connection),
+            Err(InstagramShareRequestError::Timeout),
+            Ok(fake_share_response(
+                reqwest::StatusCode::FOUND,
+                Some("/reel/RecoveredShareSynthetic/"),
+                None,
+            )),
+        ]);
+        let mut requests = Vec::new();
+        let resolved = resolve_instagram_share_url_with(
+            "https://www.instagram.com/share/TransientShareSynthetic/?igsh=source-tracking",
+            tokio::time::Instant::now() + Duration::from_secs(3),
+            |url, timeout| {
+                requests.push((url, timeout));
+                std::future::ready(responses.pop_front().expect("fake response is available"))
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            resolved,
+            "https://www.instagram.com/reel/RecoveredShareSynthetic/"
+        );
+        assert_eq!(requests.len(), 3);
+        assert!(requests.iter().all(|(_, timeout)| {
+            !timeout.is_zero() && *timeout <= INSTAGRAM_SHARE_REQUEST_TIMEOUT
+        }));
+        assert!(
+            requests.iter().all(|(url, _)| url.as_str()
+                == "https://www.instagram.com/share/TransientShareSynthetic/")
+        );
+    }
+
+    #[tokio::test]
+    async fn instagram_share_resolution_keeps_http_400_terminal_and_sanitized() {
+        let tracked =
+            "https://www.instagram.com/share/SafeShareSynthetic/?igsh=private-source-marker";
+        let mut requests = 0;
+        let error = resolve_instagram_share_url_with(
+            tracked,
+            tokio::time::Instant::now() + Duration::from_secs(1),
+            |url, _| {
+                requests += 1;
+                assert_eq!(
+                    url.as_str(),
+                    "https://www.instagram.com/share/SafeShareSynthetic/"
+                );
+                std::future::ready(Ok(fake_share_response(
+                    reqwest::StatusCode::BAD_REQUEST,
+                    None,
+                    None,
+                )))
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+
+        assert_eq!(requests, 1, "ordinary 4xx responses are terminal");
+        assert!(error.starts_with("[Share resolution: HTTP 400]"));
+        assert!(error.ends_with(INSTAGRAM_SHARE_UNAVAILABLE));
+        assert!(!error.contains("instagram.com"));
+        assert!(!error.contains("SafeShareSynthetic"));
+        assert!(!error.contains("private-source-marker"));
+    }
+
+    #[tokio::test]
+    async fn instagram_share_retry_budget_is_shared_across_redirect_hops() {
+        let mut responses = std::collections::VecDeque::from([
+            Ok(fake_share_response(
+                reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+                None,
+                None,
+            )),
+            Ok(fake_share_response(
+                reqwest::StatusCode::FOUND,
+                Some("/share/NextShareSynthetic/"),
+                None,
+            )),
+            Ok(fake_share_response(
+                reqwest::StatusCode::SERVICE_UNAVAILABLE,
+                None,
+                None,
+            )),
+            Ok(fake_share_response(
+                reqwest::StatusCode::GATEWAY_TIMEOUT,
+                None,
+                None,
+            )),
+        ]);
+        let mut requested_urls = Vec::new();
+        let error = resolve_instagram_share_url_with(
+            "https://www.instagram.com/share/FirstShareSynthetic/",
+            tokio::time::Instant::now() + Duration::from_secs(3),
+            |url, _| {
+                requested_urls.push(url);
+                std::future::ready(responses.pop_front().expect("fake response is available"))
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+
+        assert_eq!(requested_urls.len(), MAX_INSTAGRAM_SHARE_RETRIES + 2);
+        assert_eq!(
+            requested_urls[0].as_str(),
+            "https://www.instagram.com/share/FirstShareSynthetic/"
+        );
+        assert_eq!(requested_urls[1], requested_urls[0]);
+        assert_eq!(
+            requested_urls[2].as_str(),
+            "https://www.instagram.com/share/NextShareSynthetic/"
+        );
+        assert_eq!(requested_urls[3], requested_urls[2]);
+        assert!(
+            error.contains("[Share resolution: HTTP 504 (retry limit reached)]"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn instagram_share_request_timeout_and_retry_after_obey_deadline() {
+        let calls = std::cell::Cell::new(0);
+        let error = resolve_instagram_share_url_with(
+            "https://www.instagram.com/share/TimeoutShareSynthetic/",
+            tokio::time::Instant::now() + Duration::from_millis(100),
+            |_, timeout| {
+                calls.set(calls.get() + 1);
+                assert!(timeout <= INSTAGRAM_SHARE_REQUEST_TIMEOUT);
+                std::future::pending()
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert_eq!(calls.get(), 1);
+        assert!(
+            error.contains("[Share resolution: request timed out (retry window exceeds deadline)]"),
+            "{error}"
+        );
+
+        let raw_retry_after = reqwest::header::HeaderValue::from_static("2");
+        assert_eq!(
+            instagram_share_retry_after(Some(&raw_retry_after)),
+            Some(Duration::from_secs(2))
+        );
+        let invalid_retry_after = reqwest::header::HeaderValue::from_static("tomorrow");
+        assert_eq!(
+            instagram_share_retry_after(Some(&invalid_retry_after)),
+            None
+        );
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.append(reqwest::header::RETRY_AFTER, raw_retry_after);
+        headers.append(
+            reqwest::header::RETRY_AFTER,
+            reqwest::header::HeaderValue::from_static("7"),
+        );
+        assert!(single_instagram_share_header(&headers, reqwest::header::RETRY_AFTER).is_none());
+
+        let mut retry_then_redirect = std::collections::VecDeque::from([
+            Ok(fake_share_response(
+                reqwest::StatusCode::TOO_MANY_REQUESTS,
+                None,
+                Some(Duration::ZERO),
+            )),
+            Ok(fake_share_response(
+                reqwest::StatusCode::FOUND,
+                Some("/p/AfterRateLimitSynthetic/"),
+                None,
+            )),
+        ]);
+        let mut retry_requests = 0;
+        let resolved = resolve_instagram_share_url_with(
+            "https://www.instagram.com/share/RateLimitRecoverySynthetic/",
+            tokio::time::Instant::now() + Duration::from_secs(1),
+            |_, _| {
+                retry_requests += 1;
+                std::future::ready(
+                    retry_then_redirect
+                        .pop_front()
+                        .expect("fake response is available"),
+                )
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(retry_requests, 2);
+        assert_eq!(
+            resolved,
+            "https://www.instagram.com/p/AfterRateLimitSynthetic/"
+        );
+
+        let mut responses = std::collections::VecDeque::from([Ok(fake_share_response(
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            None,
+            Some(Duration::from_secs(1)),
+        ))]);
+        let mut requests = 0;
+        let error = resolve_instagram_share_url_with(
+            "https://www.instagram.com/share/RateLimitedSynthetic/",
+            tokio::time::Instant::now() + Duration::from_millis(30),
+            |_, _| {
+                requests += 1;
+                std::future::ready(responses.pop_front().expect("fake response is available"))
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert_eq!(requests, 1);
+        assert!(
+            error.contains(
+                "[Share resolution: HTTP 429 with Retry-After (retry window exceeds deadline)]"
+            ),
+            "{error}"
         );
     }
 
@@ -2675,10 +3389,9 @@ exit 2
                 );
                 if case == "http-error" {
                     assert!(detail.contains("Could not download the Instagram media"));
-                    assert!(
-                        detail
-                            .starts_with("gallery-dl exit status 22, primary profile, HTTP 403 — ")
-                    );
+                    assert!(detail.starts_with(
+                        "gallery-dl exit status 22, primary profile, origin unknown, HTTP 403 — "
+                    ));
                     for secret in [
                         "secret_token_123",
                         "private.example",
@@ -2689,7 +3402,7 @@ exit 2
                     }
                 } else if case == "key-error" {
                     assert!(detail.starts_with(
-                        "gallery-dl exit status 7, primary profile, extractor KeyError — "
+                        "gallery-dl exit status 7, primary profile, Instagram extractor/API, extractor KeyError — "
                     ));
                     assert!(detail.contains("extractor KeyError"));
                     assert!(!detail.contains("query"));
@@ -2709,23 +3422,23 @@ exit 2
                 } else if case == "rate" {
                     assert!(
                         detail
-                            .starts_with("gallery-dl exit status 1, primary profile, HTTP 429 — ")
+                            .starts_with("gallery-dl exit status 1, primary profile, Instagram extractor/API, HTTP 429 — ")
                     );
                 } else if case == "fallback-error" {
                     assert!(detail.starts_with(
                         "Instagram rejected the saved login; fallback also failed — "
                     ));
-                    assert!(
-                        detail.contains("gallery-dl exit status 17, fallback profile, HTTP 503 — ")
-                    );
+                    assert!(detail.contains(
+                        "gallery-dl exit status 17, fallback profile, origin unknown, HTTP 503 — "
+                    ));
                 } else if case == "http-503" {
                     assert!(
                         detail
-                            .starts_with("gallery-dl exit status 25, primary profile, HTTP 503 — ")
+                            .starts_with("gallery-dl exit status 25, primary profile, Instagram extractor/API, HTTP 503 — ")
                     );
                 } else if case == "query-status" {
                     assert!(detail.starts_with(
-                        "gallery-dl exit status 24, primary profile, no recognized stderr category — "
+                        "gallery-dl exit status 24, primary profile, origin unknown, no recognized stderr category — "
                     ));
                     assert!(!detail.contains("HTTP 427"));
                     assert!(!detail.contains("private.example"));
@@ -2793,6 +3506,272 @@ exit 2
     }
 
     #[tokio::test]
+    async fn instagram_gallery_retries_only_bounded_empty_transient_failures() {
+        use std::os::unix::fs::PermissionsExt;
+
+        assert_eq!(
+            transient_transport_reason("httperror: readtimeout: request timed out"),
+            Some(InstagramRetryReason::Timeout)
+        );
+        assert_eq!(
+            transient_transport_reason("httperror: protocolerror: connection reset by peer"),
+            Some(InstagramRetryReason::ConnectionReset)
+        );
+
+        let fixture = tempfile::tempdir().unwrap();
+        let temp = fixture.path();
+        let counter_root = temp.join("counters");
+        std::fs::create_dir(&counter_root).unwrap();
+        let quoted_counter_root = format!(
+            "'{}'",
+            counter_root.to_string_lossy().replace('\'', "'\\''")
+        );
+        let worker = temp.join("gallery-retry-fixture");
+        let script = format!(
+            r#"#!/bin/sh
+counter_root={counter_root}
+profile=""
+for arg do
+    case "$arg" in
+        'chrome/instagram.com:/test/'*) profile="$arg" ;;
+    esac
+done
+url_ok=0
+for arg do
+    [ "$arg" != 'https://www.instagram.com/reel/Example/' ] || url_ok=1
+done
+[ "$url_ok" = 1 ] || exit 91
+case "$profile" in
+    'chrome/instagram.com:/test/transient-success') key=transient-success ;;
+    'chrome/instagram.com:/test/exhausted') key=exhausted ;;
+    'chrome/instagram.com:/test/bad-request') key=bad-request ;;
+    'chrome/instagram.com:/test/mixed-status') key=mixed-status ;;
+    'chrome/instagram.com:/test/rate-limit') key=rate-limit ;;
+    'chrome/instagram.com:/test/partial') key=partial ;;
+    'chrome/instagram.com:/test/primary-shared') key=primary-shared ;;
+    'chrome/instagram.com:/test/fallback-shared') key=fallback-shared ;;
+    *) exit 92 ;;
+esac
+counter="$counter_root/$key"
+attempt=0
+[ ! -f "$counter" ] || attempt=$(cat "$counter")
+attempt=$((attempt + 1))
+printf '%s' "$attempt" >"$counter"
+warn_503() {{
+    printf '%s\n' "[downloader.http][warning] '503 Service Unavailable' for 'https://private.example/media?token=secret_token_123' (1/1)" >&2
+    printf '%s\n' '[download][error] Failed to download fake-media.mp4' >&2
+}}
+case "$key" in
+    transient-success)
+        if [ "$attempt" -eq 1 ]; then warn_503; exit 1; fi
+        printf 'complete' >001.mp4; exit 0 ;;
+    exhausted) warn_503; exit 1 ;;
+    bad-request)
+        printf '%s\n' "[downloader.http][warning] '400 Bad Request' for 'https://private.example/media?timeout=secret_token_123' (1/1)" >&2
+        printf '%s\n' '[download][error] Failed to download fake-media.mp4' >&2
+        exit 1 ;;
+    mixed-status)
+        printf '%s\n' "[downloader.http][warning] '503 Service Unavailable' for 'https://private.example/media?token=secret_token_123' (1/1)" >&2
+        printf '%s\n' "[downloader.http][warning] '400 Bad Request' for 'https://private.example/media?timeout=secret_token_123' (1/1)" >&2
+        printf '%s\n' '[download][error] Failed to download fake-media.mp4' >&2
+        exit 1 ;;
+    rate-limit)
+        printf '%s\n' '[instagram][error] HTTP 429: Too Many Requests' >&2
+        exit 1 ;;
+    partial)
+        printf 'partial' >002.mp4.part; warn_503; exit 1 ;;
+    primary-shared)
+        if [ "$attempt" -eq 1 ]; then
+            printf '%s\n' "[instagram][error] HttpError: ConnectTimeoutError: Connection to private.example timed out." >&2
+        else
+            printf '%s\n' '[instagram][error] Login required' >&2
+        fi
+        exit 1 ;;
+    fallback-shared)
+        if [ "$attempt" -eq 1 ]; then
+            printf '%s\n' '[downloader.http][warning] ConnectTimeoutError: Connection to private.example timed out.' '[download][error] Failed to download fake-media.mp4' >&2
+            exit 1
+        fi
+        printf 'complete' >001.mp4; exit 0 ;;
+esac
+exit 2
+"#,
+            counter_root = quoted_counter_root
+        );
+        std::fs::write(&worker, script).unwrap();
+        std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut config = AppConfig::for_test();
+        config.tools.gallery_dl = worker;
+        let url = "https://www.instagram.com/reel/Example/";
+        let profiles_for = |primary: &str, fallback: Option<&str>| InstagramProfiles {
+            primary: BrowserProfile {
+                cookies_from_browser: format!("chrome:/test/{primary}"),
+            },
+            fallback: fallback.map(|profile| BrowserProfile {
+                cookies_from_browser: format!("chrome:/test/{profile}"),
+            }),
+        };
+        let staging_for = |name: &str| {
+            let staging = temp.join(name);
+            std::fs::create_dir(&staging).unwrap();
+            staging
+        };
+
+        let staging = staging_for("transient-success");
+        assert_eq!(
+            download_instagram(
+                &config,
+                url,
+                &staging,
+                &profiles_for("transient-success", None),
+                false,
+            )
+            .await
+            .unwrap(),
+            [staging.join("001.mp4")]
+        );
+        assert_eq!(
+            std::fs::read_to_string(counter_root.join("transient-success")).unwrap(),
+            "2"
+        );
+
+        let staging = staging_for("exhausted");
+        let detail = download_instagram(
+            &config,
+            url,
+            &staging,
+            &profiles_for("exhausted", None),
+            false,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            detail.starts_with(
+                "gallery-dl exit status 1, primary profile, media transfer, HTTP 503 — "
+            )
+        );
+        assert_eq!(
+            std::fs::read_to_string(counter_root.join("exhausted")).unwrap(),
+            "3"
+        );
+        for secret in ["private.example", "secret_token_123", "fake-media.mp4"] {
+            assert!(!detail.contains(secret));
+        }
+
+        let staging = staging_for("bad-request");
+        let detail = download_instagram(
+            &config,
+            url,
+            &staging,
+            &profiles_for("bad-request", None),
+            false,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            detail.starts_with(
+                "gallery-dl exit status 1, primary profile, media transfer, HTTP 400 — "
+            )
+        );
+        assert_eq!(
+            std::fs::read_to_string(counter_root.join("bad-request")).unwrap(),
+            "1"
+        );
+        assert!(!detail.contains("secret_token_123"));
+        assert!(!detail.contains("timeout"));
+
+        let staging = staging_for("mixed-status");
+        let detail = download_instagram(
+            &config,
+            url,
+            &staging,
+            &profiles_for("mixed-status", None),
+            false,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            detail.starts_with(
+                "gallery-dl exit status 1, primary profile, media transfer, HTTP 400 — "
+            )
+        );
+        assert_eq!(
+            std::fs::read_to_string(counter_root.join("mixed-status")).unwrap(),
+            "1"
+        );
+        assert!(!detail.contains("timeout"));
+
+        let staging = staging_for("rate-limit");
+        let detail = download_instagram(
+            &config,
+            url,
+            &staging,
+            &profiles_for("rate-limit", None),
+            false,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(detail.starts_with(
+            "gallery-dl exit status 1, primary profile, Instagram extractor/API, HTTP 429 — "
+        ));
+        assert_eq!(
+            std::fs::read_to_string(counter_root.join("rate-limit")).unwrap(),
+            "1"
+        );
+
+        let staging = staging_for("partial");
+        let detail = download_instagram(
+            &config,
+            url,
+            &staging,
+            &profiles_for("partial", None),
+            false,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            detail.starts_with(
+                "gallery-dl exit status 1, primary profile, media transfer, HTTP 503 — "
+            )
+        );
+        assert_eq!(
+            std::fs::read_to_string(counter_root.join("partial")).unwrap(),
+            "1"
+        );
+        assert_eq!(
+            std::fs::read(staging.join("002.mp4.part")).unwrap(),
+            b"partial"
+        );
+
+        let staging = staging_for("shared-budget");
+        assert_eq!(
+            download_instagram(
+                &config,
+                url,
+                &staging,
+                &profiles_for("primary-shared", Some("fallback-shared")),
+                false,
+            )
+            .await
+            .unwrap(),
+            [staging.join("001.mp4")]
+        );
+        assert_eq!(
+            std::fs::read_to_string(counter_root.join("primary-shared")).unwrap(),
+            "2"
+        );
+        assert_eq!(
+            std::fs::read_to_string(counter_root.join("fallback-shared")).unwrap(),
+            "2"
+        );
+    }
+
+    #[tokio::test]
     async fn instagram_session_recovery_uses_mock_python_and_stops_after_one_attempt() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -2813,6 +3792,7 @@ for arg do
         'chrome/instagram.com:/test/keyerror') echo "[instagram][error] An unexpected error occurred: KeyError - 'query'" >&2; exit 7 ;;
         'chrome/instagram.com:/test/authorization') echo '[instagram][error] AuthorizationError: insufficient privileges for private content' >&2; exit 1 ;;
         'chrome/instagram.com:/test/rate') echo '[instagram][error] HTTP 429: Too Many Requests' >&2; exit 1 ;;
+        'chrome/instagram.com:/test/cdn-rate') printf '%s\n' "[downloader.http][warning] '429 ' for 'https://private.example/media' (1/1)" '[download][error] Failed to download synthetic.jpg' >&2; exit 4 ;;
         'chrome/instagram.com:/test/empty') exit 0 ;;
         'chrome/instagram.com:/test/story-login') echo '[instagram][error] Login required' >&2; exit 0 ;;
         'chrome/instagram.com:/test/login-rejected') echo '[instagram][error] Login required' >&2; exit 1 ;;
@@ -2954,25 +3934,54 @@ exit 2
             20,
             "printf 'unexpected restore' >\"$8/001.jpg\"; exit 0",
         );
-        let rate_staging = temp.join("rate");
-        std::fs::create_dir(&rate_staging).unwrap();
+        for profile in ["rate", "cdn-rate"] {
+            let rate_staging = temp.join(profile);
+            std::fs::create_dir(&rate_staging).unwrap();
+            let error = download_instagram(
+                &config_with(rate_python.0.clone()),
+                url,
+                &rate_staging,
+                &InstagramProfiles {
+                    primary: primary(profile),
+                    fallback: Some(primary("fallback-ok")),
+                },
+                false,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains("HTTP 429"), "{error}");
+            assert!(error.contains("temporarily limited"), "{error}");
+        }
+        assert!(
+            !rate_python.1.exists(),
+            "rate limiting must not probe or restore"
+        );
+
+        let cdn_python = mock_instagram_session_python(
+            temp,
+            "python-cdn-failure",
+            20,
+            r#"printf '%s\n' "[downloader.http][warning] '503 Service Unavailable' for 'https://private.example/media?token=synthetic-secret' (1/1)" '[download][error] Failed to download synthetic.jpg' >&2; exit 4"#,
+        );
+        let cdn_staging = temp.join("cdn-recovery-failure");
+        std::fs::create_dir(&cdn_staging).unwrap();
         let error = download_instagram(
-            &config_with(rate_python.0),
+            &config_with(cdn_python.0),
             url,
-            &rate_staging,
-            &InstagramProfiles {
-                primary: primary("rate"),
-                fallback: None,
-            },
+            &cdn_staging,
+            &recovered_profiles,
             false,
         )
         .await
         .unwrap_err()
         .to_string();
-        assert!(error.contains("temporarily limited"), "{error}");
-        assert!(
-            !rate_python.1.exists(),
-            "rate limiting must not probe or restore"
+        assert!(error.contains("media transfer, HTTP 503"), "{error}");
+        assert!(!error.contains("private.example"), "{error}");
+        assert!(!error.contains("synthetic-secret"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(cdn_python.1).unwrap(),
+            "status:primary\nrestore:primary\n"
         );
 
         let story_python = mock_instagram_session_python(
@@ -3149,7 +4158,7 @@ exit 2
         );
         let bad_certificate = "ERROR: [twitter] 123456789: Unable to download JSON metadata: [SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed";
         assert_eq!(
-            WorkerDiagnostics::parse(bad_certificate).issue,
+            WorkerDiagnostics::parse(bad_certificate, WorkerDiagnosticKind::General).issue,
             WorkerIssue::ConnectionError
         );
     }

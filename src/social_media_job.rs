@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tracing::Instrument;
 use url::Url;
 
 mod preview_retry;
@@ -188,6 +189,11 @@ pub(crate) async fn run(
             crate::social_media::resolve_instagram_share_url,
             crate::social_media::download,
         )
+        .instrument(tracing::info_span!(
+            "social_download",
+            task_id = %task.id,
+            generation = task.generation
+        ))
         .await?
     };
 
