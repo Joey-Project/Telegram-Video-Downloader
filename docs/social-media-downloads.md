@@ -16,6 +16,7 @@ Instagram 的 `/s/…` Highlight 分享链接有两种形式。带 `story_media_
 - 配置 `[tools]` 中的 `yt_dlp` 和 `gallery_dl`。建议按下文从本仓库的 gallery-dl subtree 安装 Instagram 提取器。LaunchAgent 可使用这两个工具及 FFmpeg 的绝对路径。
 - Instagram 会话从 ~/.config/telegram-video-downloader/instagram-profiles.json 读取。文件权限为 0600，父目录为 0700。配置 primary 和可选 fallback 各自的 cookies_from_browser，值的格式为 chrome:/absolute/path/to/Chrome/Profile。使用独立浏览器目录完成登录。Bot 优先使用 primary。遇到账号访问或登录问题时试 fallback。下载器报告的限流会直接通知用户。
 - 回传复用当前 Bot 的 token，以及 ~/.config/telegram-video-downloader/mtproto.json 中的应用凭据和固定安装目录中的私有 Music Python Runtime。参见 [运行时安装](macos-music-automation.md)。Music 自动导入开关可以保持关闭。Cloudflare 接收原始 Telegram 更新，下载和发送文件均在 Mac 执行。
+- 首次回传验证 Bot 身份后，将 MTProto 授权会话保存在同一个 `0700` 配置目录内，文件权限为 `0600`。单文件、相册和 PDF 回传共用该会话，重启 Bot 后也可继续使用。会话按 Bot 和 Telegram 应用隔离，同一会话的回传串行连接。原件归档后会释放下载名额。更换 Bot token 或 Telegram 报告授权失效时会重新认证。把授权会话文件当作登录凭据保管。
 - 上传最多使用 4000 个 512 KiB 分片，即 2,097,152,000 字节，约 2 GB。超过上限时仍可在 Mac 取用原文件。见 [Telegram 文件上传文档](https://core.telegram.org/api/files)。
 
 ## 安装固定版本的 gallery-dl
@@ -72,7 +73,7 @@ ig_python="$HOME/.local/lib/telegram-video-downloader/libexec/gallery-dl-1.32.22
 
 Instagram 分享地址解析和媒体下载遇到短暂的连接故障、网络超时或部分服务器错误时，会在同一任务内自动退避重试，每个阶段最多两次。下载端只在暂存目录仍为空时再次启动提取器。已有的原件、片段和发送回执会保留。遇到普通 HTTP 400、无效的分享地址和访问权限问题时，Bot 会报告失败阶段和可识别的错误类别。收到限流时，分享地址解析只在服务端给出可在原解析时限内等待的秒数形式 `Retry-After` 时重试。
 
-失败回复、`/queue` 和本机日志会记录可识别的阶段，例如解析分享地址、查询 Instagram 内容、下载媒体或上传到 Telegram。可以在本机日志里按任务 ID 对照自动重试与最终结果。诊断仅使用 HTTP 状态和错误类别等信息，不包含签名链接、Cookie 或响应正文。
+失败回复、`/queue` 和本机日志会标明可识别的组件和阶段。Instagram API 的 HTTP 状态、gallery-dl 的本地错误和 Telegram MTProto 的 RPC 码分开记录。可以在本机日志里按任务 ID 对照自动重试与最终结果。诊断只使用固定标签和数字状态码。Telegram 发送结果不明确时继续遵循原有回执与防重复处理。
 
 可在生产配置的 `[downloads]` 中指定独立的 Instagram 和 X 归档目录：
 

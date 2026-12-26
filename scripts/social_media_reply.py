@@ -5,12 +5,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import fcntl
 import hashlib
 import json
 import logging
 import os
 import pwd
 import re
+import secrets
 import select
 import stat
 import sys
@@ -31,6 +33,8 @@ MAX_DEADLINE_SECONDS = 30 * 60
 MAX_ALBUM_FILES = 10
 RPC_TIMEOUT_SECONDS = 45
 DISCONNECT_TIMEOUT_SECONDS = 5
+SESSION_LOCK_WAIT_SECONDS = 30
+MAX_SESSION_RECORD_BYTES = 8 * 1024
 UPLOAD_CONCURRENCY = 4
 REPLY_CATEGORIES = frozenset(
     {
@@ -47,6 +51,8 @@ REPLY_CATEGORIES = frozenset(
         "invalid_request",
         "rate_limited",
         "request_timeout",
+        "session_busy",
+        "session_storage_unavailable",
         "storage_unavailable",
         "telegram_error",
     }
@@ -90,12 +96,14 @@ class ReplyError(Exception):
         diagnostic_kind: str | None = None,
         rpc_code: int | None = None,
         file_index: int | None = None,
+        auth_lost: bool = False,
     ):
         self.category = category
         self.phase = phase
         self.diagnostic_kind = diagnostic_kind
         self.rpc_code = rpc_code
         self.file_index = file_index
+        self.auth_lost = auth_lost
         super().__init__(category)
 
 
@@ -132,7 +140,8 @@ class ReplyAlbumRequest:
 @dataclass(frozen=True)
 class TelegramBindings:
     client_type: type
-    memory_session_type: type
+    string_session_type: type
+    auth_loss_error_types: tuple[type[Exception], ...]
     user_migrate_error_type: type[Exception]
     input_peer_user_type: type
     input_media_uploaded_document_type: type
@@ -153,8 +162,17 @@ class TelegramBindings:
 def _load_telethon() -> TelegramBindings:
     try:
         from telethon import TelegramClient
-        from telethon.errors import UserMigrateError
-        from telethon.sessions import MemorySession
+        from telethon.errors import (
+            AuthKeyDuplicatedError,
+            AuthKeyInvalidError,
+            AuthKeyNotFound,
+            AuthKeyUnregisteredError,
+            SessionExpiredError,
+            SessionRevokedError,
+            UnauthorizedError,
+            UserMigrateError,
+        )
+        from telethon.sessions import StringSession
         from telethon.tl.functions.messages import (
             SendMediaRequest,
             SendMultiMediaRequest,
@@ -179,7 +197,16 @@ def _load_telethon() -> TelegramBindings:
         raise ReplyError("dependency_unavailable") from None
     return TelegramBindings(
         client_type=TelegramClient,
-        memory_session_type=MemorySession,
+        string_session_type=StringSession,
+        auth_loss_error_types=(
+            AuthKeyDuplicatedError,
+            AuthKeyInvalidError,
+            AuthKeyNotFound,
+            AuthKeyUnregisteredError,
+            SessionExpiredError,
+            SessionRevokedError,
+            UnauthorizedError,
+        ),
         user_migrate_error_type=UserMigrateError,
         input_peer_user_type=InputPeerUser,
         input_media_uploaded_document_type=InputMediaUploadedDocument,
@@ -452,7 +479,12 @@ def _open_source_file(path: Path) -> tuple[int, int]:
             os.close(directory_fd)
 
 
-def _safe_rpc_error(error: BaseException, phase: str) -> ReplyError:
+def _safe_rpc_error(
+    error: BaseException,
+    phase: str,
+    *,
+    auth_lost: bool = False,
+) -> ReplyError:
     if isinstance(error, ReplyError):
         return error
     name = type(error).__name__.casefold()
@@ -486,6 +518,7 @@ def _safe_rpc_error(error: BaseException, phase: str) -> ReplyError:
         phase=phase if phase in REPLY_PHASES else None,
         diagnostic_kind=diagnostic_kind,
         rpc_code=rpc_code,
+        auth_lost=auth_lost,
     )
 
 
@@ -530,7 +563,354 @@ def _bot_id_from_token(token: str) -> int | None:
     return bot_id if 0 < bot_id <= (1 << 63) - 1 else None
 
 
-async def _invoke(client: Any, request: Any, deadline: float, phase: str) -> Any:
+def _session_storage_failure() -> ReplyError:
+    return ReplyError("session_storage_unavailable", phase="auth")
+
+
+def _session_lock_failure() -> ReplyError:
+    return ReplyError("session_busy", phase="auth")
+
+
+def _session_identity_key(token_bot_id: int, credentials: dict[str, Any]) -> str:
+    identity = json.dumps(
+        [token_bot_id, credentials["api_id"], credentials["api_hash"]],
+        separators=(",", ":"),
+        ensure_ascii=True,
+    ).encode("ascii")
+    return hashlib.sha256(identity).hexdigest()
+
+
+def _session_names(identity_key: str) -> tuple[str, str]:
+    return (
+        f"mtproto-reply-{identity_key}.json",
+        f"mtproto-reply-{identity_key}.lock",
+    )
+
+
+def _checked_session_file(descriptor: int) -> os.stat_result:
+    info = os.fstat(descriptor)
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or info.st_uid != os.getuid()
+        or stat.S_IMODE(info.st_mode) != 0o600
+        or info.st_nlink != 1
+        or info.st_size > MAX_SESSION_RECORD_BYTES
+    ):
+        raise _session_storage_failure()
+    return info
+
+
+def _read_session_record(directory_fd: int, name: str) -> dict[str, str] | None:
+    descriptor = None
+    try:
+        descriptor = os.open(
+            name,
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+            | getattr(os, "O_NONBLOCK", 0),
+            dir_fd=directory_fd,
+        )
+        _checked_session_file(descriptor)
+        raw = _read_bounded(descriptor, MAX_SESSION_RECORD_BYTES)
+        record = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object)
+    except FileNotFoundError:
+        return None
+    except ReplyError:
+        raise _session_storage_failure() from None
+    except Exception:
+        raise _session_storage_failure() from None
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+    if (
+        not isinstance(record, dict)
+        or set(record) != {"version", "token_sha256", "session"}
+        or type(record.get("version")) is not int
+        or record["version"] != 1
+        or not isinstance(record.get("token_sha256"), str)
+        or not SHA256.fullmatch(record["token_sha256"])
+        or not isinstance(record.get("session"), str)
+        or not record["session"]
+    ):
+        raise _session_storage_failure()
+    try:
+        session_size = len(record["session"].encode("ascii"))
+    except UnicodeError:
+        raise _session_storage_failure() from None
+    if session_size > 4096:
+        raise _session_storage_failure()
+    return {"token_sha256": record["token_sha256"], "session": record["session"]}
+
+
+def _open_session_lock(directory_fd: int, name: str) -> int:
+    descriptor = None
+    created = False
+    flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        try:
+            descriptor = os.open(
+                name,
+                flags | os.O_CREAT | os.O_EXCL | getattr(os, "O_NONBLOCK", 0),
+                0o600,
+                dir_fd=directory_fd,
+            )
+            created = True
+        except FileExistsError:
+            descriptor = os.open(
+                name,
+                flags | getattr(os, "O_NONBLOCK", 0),
+                dir_fd=directory_fd,
+            )
+        if created:
+            os.fchmod(descriptor, 0o600)
+        _checked_session_file(descriptor)
+        return descriptor
+    except Exception:
+        if descriptor is not None:
+            os.close(descriptor)
+        raise _session_storage_failure() from None
+
+
+def _atomic_save_session(
+    directory_fd: int,
+    name: str,
+    token_fingerprint: str,
+    session_value: str,
+) -> dict[str, str]:
+    try:
+        session_bytes = session_value.encode("ascii")
+    except UnicodeError:
+        raise _session_storage_failure() from None
+    if not session_bytes or len(session_bytes) > 4096:
+        raise _session_storage_failure()
+    record = {
+        "version": 1,
+        "token_sha256": token_fingerprint,
+        "session": session_value,
+    }
+    raw = json.dumps(record, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    if len(raw) > MAX_SESSION_RECORD_BYTES:
+        raise _session_storage_failure()
+
+    temporary_name = f".{name}.{secrets.token_hex(16)}.tmp"
+    descriptor = None
+    try:
+        _read_session_record(directory_fd, name)
+        descriptor = os.open(
+            temporary_name,
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_EXCL
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0),
+            0o600,
+            dir_fd=directory_fd,
+        )
+        os.fchmod(descriptor, 0o600)
+        offset = 0
+        while offset < len(raw):
+            written = os.write(descriptor, raw[offset:])
+            if written <= 0:
+                raise OSError("short session write")
+            offset += written
+        os.fsync(descriptor)
+        _checked_session_file(descriptor)
+        os.close(descriptor)
+        descriptor = None
+        os.replace(
+            temporary_name,
+            name,
+            src_dir_fd=directory_fd,
+            dst_dir_fd=directory_fd,
+        )
+        os.fsync(directory_fd)
+    except ReplyError:
+        raise
+    except Exception:
+        raise _session_storage_failure() from None
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+        with contextlib.suppress(OSError):
+            os.unlink(temporary_name, dir_fd=directory_fd)
+    saved = _read_session_record(directory_fd, name)
+    if saved != {"token_sha256": token_fingerprint, "session": session_value}:
+        raise _session_storage_failure()
+    return saved
+
+
+def _remove_matching_session(
+    directory_fd: int,
+    name: str,
+    expected: dict[str, str],
+) -> None:
+    current = _read_session_record(directory_fd, name)
+    if current is None:
+        return
+    if current != expected:
+        raise _session_storage_failure()
+    try:
+        os.unlink(name, dir_fd=directory_fd)
+        os.fsync(directory_fd)
+    except FileNotFoundError:
+        return
+    except Exception:
+        raise _session_storage_failure() from None
+
+
+def _is_auth_loss(error: BaseException, bindings: TelegramBindings) -> bool:
+    return bool(bindings.auth_loss_error_types) and isinstance(
+        error, bindings.auth_loss_error_types
+    )
+
+
+async def _disconnect_reply_client(client: Any) -> None:
+    with contextlib.suppress(BaseException):
+        await asyncio.wait_for(client.disconnect(), DISCONNECT_TIMEOUT_SECONDS)
+
+
+def _client_session_value(client: Any) -> str:
+    try:
+        session_value = client.session.save()
+        if not isinstance(session_value, str):
+            raise ValueError("invalid session")
+        session_bytes = session_value.encode("ascii")
+        if not session_bytes or len(session_bytes) > 4096:
+            raise ValueError("invalid session")
+        return session_value
+    except Exception:
+        raise _session_storage_failure() from None
+
+
+async def _cached_session_identity(
+    client: Any,
+    token_bot_id: int,
+    deadline: float,
+) -> bool:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise ReplyError("deadline_exceeded")
+    await asyncio.wait_for(client.connect(), min(RPC_TIMEOUT_SECONDS, remaining))
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise ReplyError("deadline_exceeded")
+    bot = await asyncio.wait_for(
+        client.get_me(input_peer=True), min(RPC_TIMEOUT_SECONDS, remaining)
+    )
+    if bot is None:
+        return False
+    cached_id = getattr(bot, "user_id", None)
+    if type(cached_id) is int and cached_id == token_bot_id:
+        return True
+    raise ReplyError("bot_identity_invalid")
+
+
+@contextlib.asynccontextmanager
+async def _authenticated_reply_client(
+    request: ReplyRequest | ReplyAlbumRequest,
+    credentials: dict[str, Any],
+    bindings: TelegramBindings,
+    deadline: float,
+):
+    token_bot_id = _bot_id_from_token(request.bot_token)
+    if token_bot_id is None:
+        raise ReplyError("invalid_request")
+    identity_key = _session_identity_key(token_bot_id, credentials)
+    session_name, lock_name = _session_names(identity_key)
+    directory_fd = None
+    lock_fd = None
+    client = None
+    current_record = None
+    invalidate_after_disconnect = False
+    lock_deadline = min(deadline, time.monotonic() + SESSION_LOCK_WAIT_SECONDS)
+    try:
+        try:
+            directory_fd = _open_directory_path(request.credentials_path.parent)
+            try:
+                _check_private_directory(directory_fd)
+            except ReplyError:
+                raise _session_storage_failure() from None
+            lock_fd = _open_session_lock(directory_fd, lock_name)
+        except ReplyError:
+            raise
+        except Exception:
+            raise _session_storage_failure() from None
+
+        while True:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= lock_deadline:
+                    raise _session_lock_failure() from None
+                await asyncio.sleep(min(0.025, lock_deadline - time.monotonic()))
+            except OSError:
+                raise _session_storage_failure() from None
+
+        token_fingerprint = hashlib.sha256(request.bot_token.encode("utf-8")).hexdigest()
+        cached_record = _read_session_record(directory_fd, session_name)
+        if cached_record is not None and cached_record["token_sha256"] == token_fingerprint:
+            try:
+                client = _create_reply_client(credentials, bindings, cached_record["session"])
+                authorized = await _cached_session_identity(client, token_bot_id, deadline)
+            except asyncio.CancelledError:
+                raise
+            except BaseException as error:
+                if not _is_auth_loss(error, bindings):
+                    if isinstance(error, ReplyError):
+                        raise
+                    raise _safe_rpc_error(error, "auth") from None
+                authorized = False
+
+            if authorized:
+                current_record = cached_record
+            else:
+                await _disconnect_reply_client(client)
+                client = None
+                _remove_matching_session(directory_fd, session_name, cached_record)
+
+        if client is None:
+            client = _create_reply_client(credentials, bindings)
+            await _authenticate_reply_client(
+                client, request.bot_token, token_bot_id, bindings, deadline
+            )
+            session_value = _client_session_value(client)
+            current_record = _atomic_save_session(
+                directory_fd,
+                session_name,
+                token_fingerprint,
+                session_value,
+            )
+
+        try:
+            yield client
+        except ReplyError as error:
+            invalidate_after_disconnect = error.auth_lost
+            raise
+    finally:
+        if client is not None:
+            await _disconnect_reply_client(client)
+        if (
+            invalidate_after_disconnect
+            and directory_fd is not None
+            and current_record is not None
+        ):
+            with contextlib.suppress(ReplyError):
+                _remove_matching_session(directory_fd, session_name, current_record)
+        if lock_fd is not None:
+            os.close(lock_fd)
+        if directory_fd is not None:
+            os.close(directory_fd)
+
+
+async def _invoke(
+    client: Any,
+    request: Any,
+    deadline: float,
+    phase: str,
+    bindings: TelegramBindings,
+) -> Any:
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise ReplyError("deadline_exceeded")
@@ -539,7 +919,11 @@ async def _invoke(client: Any, request: Any, deadline: float, phase: str) -> Any
     except asyncio.CancelledError:
         raise
     except BaseException as error:
-        raise _safe_rpc_error(error, phase) from None
+        raise _safe_rpc_error(
+            error,
+            phase,
+            auth_lost=_is_auth_loss(error, bindings),
+        ) from None
 
 
 async def _flush_uploads(pending: list[asyncio.Task[Any]]) -> None:
@@ -598,7 +982,9 @@ async def _upload_parts(
             )
         else:
             request = request_type(file_id=file_id, file_part=part_index, bytes=part)
-        pending.append(asyncio.create_task(_invoke(client, request, deadline, "upload_part")))
+        pending.append(
+            asyncio.create_task(_invoke(client, request, deadline, "upload_part", bindings))
+        )
         if len(pending) >= UPLOAD_CONCURRENCY:
             await _flush_uploads(pending)
     await _flush_uploads(pending)
@@ -621,16 +1007,17 @@ async def _authenticate_bot(client: Any, token: str, bindings: TelegramBindings)
 
 
 def _create_reply_client(
-    token: str,
     credentials: dict[str, Any],
     bindings: TelegramBindings,
-) -> tuple[Any, int]:
-    token_bot_id = _bot_id_from_token(token)
-    if token_bot_id is None:
-        raise ReplyError("invalid_request")
+    session_value: str | None = None,
+) -> Any:
     logging.getLogger("telethon").disabled = True
-    client = bindings.client_type(
-        bindings.memory_session_type(),
+    try:
+        session = bindings.string_session_type(session_value or "")
+    except Exception:
+        raise _session_storage_failure() from None
+    return bindings.client_type(
+        session,
         credentials["api_id"],
         credentials["api_hash"],
         timeout=RPC_TIMEOUT_SECONDS,
@@ -643,7 +1030,6 @@ def _create_reply_client(
         receive_updates=False,
         catch_up=False,
     )
-    return client, token_bot_id
 
 
 async def _authenticate_reply_client(
@@ -664,7 +1050,11 @@ async def _authenticate_reply_client(
     except asyncio.CancelledError:
         raise
     except BaseException as error:
-        raise _safe_rpc_error(error, "auth") from None
+        raise _safe_rpc_error(
+            error,
+            "auth",
+            auth_lost=_is_auth_loss(error, bindings),
+        ) from None
     if bot is None or getattr(bot, "bot", None) is not True:
         raise ReplyError("bot_identity_invalid")
     if getattr(bot, "id", None) != token_bot_id:
@@ -678,51 +1068,43 @@ async def _send_reply(
 ) -> None:
     bindings = bindings or _load_telethon()
     descriptor, size = _open_source_file(request.file_path)
-    client = None
     deadline = time.monotonic() + MAX_DEADLINE_SECONDS
     try:
-        client, token_bot_id = _create_reply_client(
-            request.bot_token, credentials, bindings
-        )
-        await _authenticate_reply_client(
-            client, request.bot_token, token_bot_id, bindings, deadline
-        )
-
-        uploaded_id, part_count, digest, md5_hex = await _upload_parts(
-            client,
-            descriptor,
-            size,
-            request.expected_sha256,
-            bindings,
-            deadline,
-        )
-        if digest != request.expected_sha256:
-            raise ReplyError("file_integrity_error")
-        input_file = _uploaded_file(
-            request,
-            size,
-            uploaded_id,
-            part_count,
-            md5_hex,
-            bindings,
-        )
-        peer = bindings.input_peer_user_type(user_id=request.chat_id, access_hash=0)
-        media = _uploaded_document_media(request, input_file, bindings)
-        reply_to = bindings.input_reply_to_message_type(
-            reply_to_msg_id=request.reply_to_message_id
-        )
-        send_request = bindings.send_media_request_type(
-            peer=peer,
-            reply_to=reply_to,
-            media=media,
-            message="",
-            random_id=request.random_id,
-        )
-        await _invoke(client, send_request, deadline, "final_send")
+        async with _authenticated_reply_client(
+            request, credentials, bindings, deadline
+        ) as client:
+            uploaded_id, part_count, digest, md5_hex = await _upload_parts(
+                client,
+                descriptor,
+                size,
+                request.expected_sha256,
+                bindings,
+                deadline,
+            )
+            if digest != request.expected_sha256:
+                raise ReplyError("file_integrity_error")
+            input_file = _uploaded_file(
+                request,
+                size,
+                uploaded_id,
+                part_count,
+                md5_hex,
+                bindings,
+            )
+            peer = bindings.input_peer_user_type(user_id=request.chat_id, access_hash=0)
+            media = _uploaded_document_media(request, input_file, bindings)
+            reply_to = bindings.input_reply_to_message_type(
+                reply_to_msg_id=request.reply_to_message_id
+            )
+            send_request = bindings.send_media_request_type(
+                peer=peer,
+                reply_to=reply_to,
+                media=media,
+                message="",
+                random_id=request.random_id,
+            )
+            await _invoke(client, send_request, deadline, "final_send", bindings)
     finally:
-        if client is not None:
-            with contextlib.suppress(BaseException):
-                await asyncio.wait_for(client.disconnect(), DISCONNECT_TIMEOUT_SECONDS)
         os.close(descriptor)
 
 
@@ -825,7 +1207,6 @@ async def _send_album(
 ) -> None:
     bindings = bindings or _load_telethon()
     opened: list[tuple[int, int]] = []
-    client = None
     try:
         for file_index, file_request in enumerate(request.files):
             try:
@@ -834,67 +1215,60 @@ async def _send_album(
                 raise _album_file_error(error, file_index) from None
 
         deadline = time.monotonic() + _album_work_budget_seconds(len(request.files))
-        client, token_bot_id = _create_reply_client(
-            request.bot_token, credentials, bindings
-        )
-        await _authenticate_reply_client(
-            client, request.bot_token, token_bot_id, bindings, deadline
-        )
-
-        peer = bindings.input_peer_user_type(user_id=request.chat_id, access_hash=0)
-        uploaded_media_items = []
-        for file_index, (file_request, (descriptor, size)) in enumerate(
-            zip(request.files, opened, strict=True)
-        ):
-            try:
-                file_deadline = min(deadline, time.monotonic() + MAX_DEADLINE_SECONDS)
-                uploaded_id, part_count, digest, md5_hex = await _upload_parts(
-                    client,
-                    descriptor,
-                    size,
-                    file_request.expected_sha256,
-                    bindings,
-                    file_deadline,
-                )
-                if digest != file_request.expected_sha256:
-                    raise ReplyError("file_integrity_error")
-                input_file = _uploaded_file(
-                    file_request,
-                    size,
-                    uploaded_id,
-                    part_count,
-                    md5_hex,
-                    bindings,
-                )
-                media = _uploaded_document_media(file_request, input_file, bindings)
-                upload_request = bindings.upload_media_request_type(peer=peer, media=media)
-                uploaded_media = await _invoke(
-                    client, upload_request, file_deadline, "upload_part"
-                )
-                document_media = _document_reference(uploaded_media, bindings)
-                uploaded_media_items.append(
-                    bindings.input_single_media_type(
-                        media=document_media,
-                        random_id=file_request.random_id,
-                        message="",
+        async with _authenticated_reply_client(
+            request, credentials, bindings, deadline
+        ) as client:
+            peer = bindings.input_peer_user_type(user_id=request.chat_id, access_hash=0)
+            uploaded_media_items = []
+            for file_index, (file_request, (descriptor, size)) in enumerate(
+                zip(request.files, opened, strict=True)
+            ):
+                try:
+                    file_deadline = min(deadline, time.monotonic() + MAX_DEADLINE_SECONDS)
+                    uploaded_id, part_count, digest, md5_hex = await _upload_parts(
+                        client,
+                        descriptor,
+                        size,
+                        file_request.expected_sha256,
+                        bindings,
+                        file_deadline,
                     )
-                )
-            except ReplyError as error:
-                raise _album_file_error(error, file_index) from None
+                    if digest != file_request.expected_sha256:
+                        raise ReplyError("file_integrity_error")
+                    input_file = _uploaded_file(
+                        file_request,
+                        size,
+                        uploaded_id,
+                        part_count,
+                        md5_hex,
+                        bindings,
+                    )
+                    media = _uploaded_document_media(file_request, input_file, bindings)
+                    upload_request = bindings.upload_media_request_type(peer=peer, media=media)
+                    uploaded_media = await _invoke(
+                        client, upload_request, file_deadline, "upload_part", bindings
+                    )
+                    document_media = _document_reference(uploaded_media, bindings)
+                    uploaded_media_items.append(
+                        bindings.input_single_media_type(
+                            media=document_media,
+                            random_id=file_request.random_id,
+                            message="",
+                        )
+                    )
+                except ReplyError as error:
+                    raise _album_file_error(error, file_index) from None
 
-        reply_to = bindings.input_reply_to_message_type(
-            reply_to_msg_id=request.reply_to_message_id
-        )
-        send_request = bindings.send_multi_media_request_type(
-            peer=peer,
-            reply_to=reply_to,
-            multi_media=uploaded_media_items,
-        )
-        await _invoke(client, send_request, deadline, "final_send")
+            reply_to = bindings.input_reply_to_message_type(
+                reply_to_msg_id=request.reply_to_message_id
+            )
+            send_request = bindings.send_multi_media_request_type(
+                peer=peer,
+                reply_to=reply_to,
+                multi_media=uploaded_media_items,
+            )
+            await _invoke(client, send_request, deadline, "final_send", bindings)
     finally:
-        if client is not None:
-            with contextlib.suppress(BaseException):
-                await asyncio.wait_for(client.disconnect(), DISCONNECT_TIMEOUT_SECONDS)
         for descriptor, _ in opened:
             os.close(descriptor)
 

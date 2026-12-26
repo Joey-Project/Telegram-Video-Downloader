@@ -1,3 +1,5 @@
+import asyncio
+import fcntl
 import hashlib
 import io
 import json
@@ -18,6 +20,8 @@ from scripts import social_media_reply as reply
 
 # Synthetic catalog fixture: active api-key-a, used only by mocked TelegramClient.
 SYNTHETIC_BOT_TOKEN = "codex_synth_v1_api_key_a"
+# Synthetic catalog fixture: active api-key-b, representing a rotated token for the same mock bot.
+ROTATED_SYNTHETIC_BOT_TOKEN = "JoeyPrivateV3ApiKeySlotB7Q9M3X5"
 
 
 def _tl_class(name):
@@ -42,6 +46,30 @@ class UserMigrateError(Exception):
         self.new_dc = new_dc
 
 
+class AuthKeyUnregisteredError(Exception):
+    pass
+
+
+class AuthKeyNotFound(Exception):
+    pass
+
+
+class FakeFloodWaitError(Exception):
+    def __init__(self):
+        self.code = 420
+        self.seconds = 600
+        super().__init__("synthetic flood wait")
+
+
+class FakeStringSession:
+    def __init__(self, session=""):
+        self.session = session
+        self.dc_id = 2
+
+    def save(self):
+        return self.session
+
+
 class FakeClient:
     instances = []
     bindings = None
@@ -50,6 +78,7 @@ class FakeClient:
     upload_error = None
     upload_media_error = None
     start_error = None
+    connect_error = None
     migrations = []
     bot_id = 123456
 
@@ -61,6 +90,7 @@ class FakeClient:
         self.calls = []
         self.started = False
         self.start_attempts = 0
+        self.connect_attempts = 0
         self.disconnected = False
         self.upload_media_count = 0
         type(self).instances.append(self)
@@ -76,8 +106,21 @@ class FakeClient:
             raise UserMigrateError(destination)
         self.started = True
         self.bot_token = bot_token
+        self.session.session = "synthetic-authenticated-session"
 
-    async def get_me(self):
+    async def connect(self):
+        self.connect_attempts += 1
+        if type(self).connect_error is not None:
+            error = type(self).connect_error
+            type(self).connect_error = None
+            raise error
+        self.started = bool(self.session.session)
+
+    async def get_me(self, *, input_peer=False):
+        if input_peer:
+            if not self.started:
+                return None
+            return SimpleNamespace(user_id=type(self).bot_id)
         return SimpleNamespace(id=type(self).bot_id, bot=True)
 
     async def __call__(self, request):
@@ -122,7 +165,6 @@ class FakeClient:
 
 class FakeBindings:
     def __init__(self):
-        self.memory_session_type = type("MemorySession", (), {"dc_id": 2})
         self.input_peer_user_type = _tl_class("InputPeerUser")
         self.input_media_uploaded_document_type = _tl_class("InputMediaUploadedDocument")
         self.document_attribute_filename_type = _tl_class("DocumentAttributeFilename")
@@ -145,12 +187,14 @@ class FakeBindings:
         FakeClient.upload_error = None
         FakeClient.upload_media_error = None
         FakeClient.start_error = None
+        FakeClient.connect_error = None
         FakeClient.migrations = []
 
     def as_bindings(self):
         return reply.TelegramBindings(
             client_type=self.client_type,
-            memory_session_type=self.memory_session_type,
+            string_session_type=FakeStringSession,
+            auth_loss_error_types=(AuthKeyUnregisteredError, AuthKeyNotFound),
             user_migrate_error_type=UserMigrateError,
             input_peer_user_type=self.input_peer_user_type,
             input_media_uploaded_document_type=self.input_media_uploaded_document_type,
@@ -250,7 +294,7 @@ class SocialMediaReplyTests(unittest.IsolatedAsyncioTestCase):
         client = FakeClient.instances[-1]
         self.assertTrue(client.started)
         self.assertTrue(client.disconnected)
-        self.assertIsInstance(client.session, self.bindings.memory_session_type)
+        self.assertIsInstance(client.session, FakeStringSession)
         self.assertIs(client.options["receive_updates"], False)
         self.assertIs(client.options["catch_up"], False)
         send = client.calls[-1]
@@ -265,6 +309,268 @@ class SocialMediaReplyTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(type(send.media.file), self.bindings.input_file_type)
         self.assertEqual(
             sum(type(call) is self.bindings.save_file_part_request_type for call in client.calls),
+            1,
+        )
+
+    async def test_single_then_album_reuses_private_authenticated_session(self):
+        single, _ = self._request(payload=b"single media")
+        album, _ = self._album_request((b"album first", b"album second"))
+
+        await reply.send_reply(
+            single, {"api_id": 123, "api_hash": "test"}, self.bindings.as_bindings()
+        )
+        await reply.send_reply(
+            album, {"api_id": 123, "api_hash": "test"}, self.bindings.as_bindings()
+        )
+
+        first_client, second_client = FakeClient.instances
+        self.assertEqual(first_client.start_attempts, 1)
+        self.assertEqual(second_client.start_attempts, 0)
+        self.assertEqual(second_client.connect_attempts, 1)
+        self.assertEqual(
+            sum(type(call) is self.bindings.send_media_request_type for call in first_client.calls),
+            1,
+        )
+        self.assertEqual(
+            sum(
+                type(call) is self.bindings.send_multi_media_request_type
+                for call in second_client.calls
+            ),
+            1,
+        )
+
+        identity_key = reply._session_identity_key(
+            FakeClient.bot_id, {"api_id": 123, "api_hash": "test"}
+        )
+        session_path = self.credentials_dir / reply._session_names(identity_key)[0]
+        info = session_path.stat()
+        self.assertEqual(info.st_mode & 0o777, 0o600)
+        self.assertEqual(info.st_nlink, 1)
+        saved = json.loads(session_path.read_text(encoding="utf-8"))
+        self.assertEqual(
+            saved["token_sha256"], hashlib.sha256(SYNTHETIC_BOT_TOKEN.encode()).hexdigest()
+        )
+        self.assertNotIn(SYNTHETIC_BOT_TOKEN, session_path.read_text(encoding="utf-8"))
+
+    async def test_rotated_token_does_not_reuse_previous_authenticated_session(self):
+        first_request, _ = self._request(payload=b"first token media")
+        await reply.send_reply(
+            first_request, {"api_id": 123, "api_hash": "test"}, self.bindings.as_bindings()
+        )
+
+        _, rotated_value = self._request(payload=b"rotated token media")
+        rotated_value["bot_token"] = ROTATED_SYNTHETIC_BOT_TOKEN
+        rotated_request = reply.validate_request(rotated_value, self.home)
+        await reply.send_reply(
+            rotated_request, {"api_id": 123, "api_hash": "test"}, self.bindings.as_bindings()
+        )
+        await reply.send_reply(
+            rotated_request, {"api_id": 123, "api_hash": "test"}, self.bindings.as_bindings()
+        )
+
+        first_client, rotated_client, reused_client = FakeClient.instances
+        self.assertEqual(first_client.start_attempts, 1)
+        self.assertEqual(rotated_client.start_attempts, 1)
+        self.assertEqual(reused_client.start_attempts, 0)
+
+    async def test_expired_cached_session_is_repaired_once_before_sending(self):
+        request, _ = self._request()
+        credentials = {"api_id": 123, "api_hash": "test"}
+        bindings = self.bindings.as_bindings()
+        await reply.send_reply(request, credentials, bindings)
+        for lost_key in (AuthKeyUnregisteredError, AuthKeyNotFound):
+            with self.subTest(error=lost_key.__name__):
+                client_count = len(FakeClient.instances)
+                FakeClient.connect_error = lost_key()
+                await reply.send_reply(request, credentials, bindings)
+
+                self.assertEqual(len(FakeClient.instances), client_count + 2)
+                expired_client, repaired_client = FakeClient.instances[-2:]
+                self.assertTrue(expired_client.disconnected)
+                self.assertEqual(expired_client.calls, [])
+                self.assertEqual(repaired_client.start_attempts, 1)
+                self.assertEqual(
+                    sum(
+                        type(call) is self.bindings.send_media_request_type
+                        for call in repaired_client.calls
+                    ),
+                    1,
+                )
+
+    async def test_cached_flood_wait_is_not_reauthenticated_or_invalidated(self):
+        request, _ = self._request()
+        credentials = {"api_id": 123, "api_hash": "test"}
+        bindings = self.bindings.as_bindings()
+        await reply.send_reply(request, credentials, bindings)
+        identity_key = reply._session_identity_key(FakeClient.bot_id, credentials)
+        session_path = self.credentials_dir / reply._session_names(identity_key)[0]
+        saved_before = session_path.read_bytes()
+        FakeClient.connect_error = FakeFloodWaitError()
+
+        with self.assertRaises(reply.ReplyError) as raised:
+            await reply.send_reply(request, credentials, bindings)
+
+        self.assertEqual(raised.exception.category, "rate_limited")
+        self.assertEqual(raised.exception.phase, "auth")
+        self.assertEqual(raised.exception.diagnostic_kind, "rate_limited")
+        self.assertEqual(raised.exception.rpc_code, 420)
+        self.assertEqual(len(FakeClient.instances), 2)
+        reconnect_client = FakeClient.instances[-1]
+        self.assertEqual(reconnect_client.start_attempts, 0)
+        self.assertTrue(reconnect_client.disconnected)
+        self.assertEqual(session_path.read_bytes(), saved_before)
+
+    async def test_concurrent_calls_share_one_stable_lock_without_duplicate_sends(self):
+        first_request, first_value = self._request(payload=b"first concurrent media")
+        second_path = self.job_dir / "second-concurrent.mp4"
+        second_payload = b"second concurrent media"
+        second_path.write_bytes(second_payload)
+        second_path.chmod(0o600)
+        second_value = dict(first_value)
+        second_value.update(
+            {
+                "bot_token": ROTATED_SYNTHETIC_BOT_TOKEN,
+                "file_path": str(second_path),
+                "random_id": -987654322,
+                "expected_sha256": hashlib.sha256(second_payload).hexdigest(),
+            }
+        )
+        second_request = reply.validate_request(second_value, self.home)
+        entered_send = asyncio.Event()
+        release_send = asyncio.Event()
+        original_call = FakeClient.__call__
+
+        async def block_first_final_send(client, telegram_request):
+            if type(telegram_request) is self.bindings.send_media_request_type:
+                entered_send.set()
+                await release_send.wait()
+            return await original_call(client, telegram_request)
+
+        with mock.patch.object(FakeClient, "__call__", block_first_final_send):
+            first_task = asyncio.create_task(
+                reply.send_reply(
+                    first_request,
+                    {"api_id": 123, "api_hash": "test"},
+                    self.bindings.as_bindings(),
+                )
+            )
+            await asyncio.wait_for(entered_send.wait(), 1)
+            second_task = asyncio.create_task(
+                reply.send_reply(
+                    second_request,
+                    {"api_id": 123, "api_hash": "test"},
+                    self.bindings.as_bindings(),
+                )
+            )
+            await asyncio.sleep(0.05)
+            self.assertEqual(len(FakeClient.instances), 1)
+            release_send.set()
+            await asyncio.gather(first_task, second_task)
+
+        self.assertEqual(len(FakeClient.instances), 2)
+        self.assertEqual(FakeClient.instances[0].start_attempts, 1)
+        self.assertEqual(FakeClient.instances[1].start_attempts, 1)
+        for client in FakeClient.instances:
+            self.assertEqual(
+                sum(
+                    type(call) is self.bindings.send_media_request_type
+                    for call in client.calls
+                ),
+                1,
+            )
+
+    async def test_session_cache_rejects_symlink_and_hard_link_storage(self):
+        request, _ = self._request()
+        identity_key = reply._session_identity_key(
+            FakeClient.bot_id, {"api_id": 123, "api_hash": "test"}
+        )
+        session_path = self.credentials_dir / reply._session_names(identity_key)[0]
+        target = self.credentials_dir / "session-target"
+        target.write_text("private synthetic session", encoding="utf-8")
+        target.chmod(0o600)
+
+        session_path.symlink_to(target.name)
+        with self.assertRaises(reply.ReplyError) as symlink_failure:
+            await reply.send_reply(
+                request, {"api_id": 123, "api_hash": "test"}, self.bindings.as_bindings()
+            )
+        self.assertEqual(symlink_failure.exception.category, "session_storage_unavailable")
+
+        session_path.unlink()
+        session_path.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "token_sha256": hashlib.sha256(SYNTHETIC_BOT_TOKEN.encode()).hexdigest(),
+                    "session": "synthetic-authenticated-session",
+                }
+            ),
+            encoding="utf-8",
+        )
+        session_path.chmod(0o600)
+        linked_copy = self.credentials_dir / "linked-copy"
+        os.link(session_path, linked_copy)
+        with self.assertRaises(reply.ReplyError) as hardlink_failure:
+            await reply.send_reply(
+                request, {"api_id": 123, "api_hash": "test"}, self.bindings.as_bindings()
+            )
+        self.assertEqual(hardlink_failure.exception.category, "session_storage_unavailable")
+        self.assertEqual(FakeClient.instances, [])
+
+    async def test_session_lock_timeout_is_bounded_and_pre_send(self):
+        request, _ = self._request()
+        identity_key = reply._session_identity_key(
+            FakeClient.bot_id, {"api_id": 123, "api_hash": "test"}
+        )
+        lock_path = self.credentials_dir / reply._session_names(identity_key)[1]
+        lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        os.fchmod(lock_fd, 0o600)
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            with (
+                mock.patch.object(reply, "SESSION_LOCK_WAIT_SECONDS", 0.02),
+                self.assertRaises(reply.ReplyError) as raised,
+            ):
+                await reply.send_reply(
+                    request,
+                    {"api_id": 123, "api_hash": "test"},
+                    self.bindings.as_bindings(),
+                )
+        finally:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            os.close(lock_fd)
+
+        self.assertEqual(raised.exception.category, "session_busy")
+        self.assertEqual(raised.exception.phase, "auth")
+        self.assertEqual(FakeClient.instances, [])
+
+    async def test_auth_loss_during_final_send_is_unknown_and_invalidates_without_retry(self):
+        request, _ = self._request()
+        FakeClient.send_error = AuthKeyNotFound()
+
+        with self.assertRaises(reply.ReplyError) as raised:
+            await reply.send_reply(
+                request, {"api_id": 123, "api_hash": "test"}, self.bindings.as_bindings()
+            )
+
+        self.assertEqual(raised.exception.category, "delivery_unknown")
+        self.assertEqual(raised.exception.phase, "final_send")
+        first_client = FakeClient.instances[-1]
+        self.assertEqual(
+            sum(type(call) is self.bindings.send_media_request_type for call in first_client.calls),
+            1,
+        )
+        FakeClient.send_error = None
+        await reply.send_reply(
+            request, {"api_id": 123, "api_hash": "test"}, self.bindings.as_bindings()
+        )
+        second_client = FakeClient.instances[-1]
+        self.assertEqual(second_client.start_attempts, 1)
+        self.assertEqual(
+            sum(
+                type(call) is self.bindings.send_media_request_type
+                for call in second_client.calls
+            ),
             1,
         )
 
