@@ -41,6 +41,8 @@ const MAX_ALBUM_RECEIPT: usize = 512;
 const REPLY_TIMEOUT: Duration = Duration::from_secs(31 * 60);
 const REPLY_HELPER: &str = include_str!("../scripts/social_media_reply.py");
 const INSTAGRAM_AVATAR_TIMEOUT: Duration = Duration::from_secs(15);
+// Queue this process's senders before spawning the helper. Its file lock covers other processes.
+static REPLY_HELPER_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[derive(Debug, Deserialize, Serialize)]
 struct Originals {
@@ -251,6 +253,7 @@ pub(crate) async fn run(
                     task_id = %task.id,
                     generation = task.generation,
                     attachment_ordinal = index + 1,
+                    component = "Telegram MTProto",
                     category = rejection.category_label(),
                     phase = rejection.phase_label(),
                     diagnostic = rejection.diagnostic_label(),
@@ -585,6 +588,7 @@ async fn deliver_instagram_album(
                         generation = task.generation,
                         first_attachment = first + 1,
                         attachment_count = indices.len(),
+                        component = "Telegram MTProto",
                         category = rejection.category_label(),
                         phase = rejection.phase_label(),
                         diagnostic = rejection.diagnostic_label(),
@@ -2036,7 +2040,7 @@ fn reply_runtime(_config: &AppConfig) -> Result<(PathBuf, PathBuf)> {
     );
     ensure!(
         python.is_file(),
-        "The private Telegram Python runtime is unavailable"
+        "The private Telegram MTProto runtime is unavailable"
     );
     Ok((python, credentials_path))
 }
@@ -2046,6 +2050,7 @@ async fn call_reply_helper(
     request: &impl Serialize,
     timeout: Duration,
 ) -> Result<()> {
+    let _reply_guard = REPLY_HELPER_LOCK.lock().await;
     let mut child = tokio::process::Command::new(python)
         .args(["-I", "-c", REPLY_HELPER])
         .stdin(Stdio::piped())
@@ -2053,38 +2058,45 @@ async fn call_reply_helper(
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()
-        .context("Could not start the private Telegram file sender")?;
+        .context("Could not start the Telegram MTProto sender")?;
     let mut input = child
         .stdin
         .take()
-        .context("Telegram sender stdin unavailable")?;
+        .context("Telegram MTProto sender stdin unavailable")?;
     let output = child
         .stdout
         .take()
-        .context("Telegram sender stdout unavailable")?;
+        .context("Telegram MTProto sender stdout unavailable")?;
     let mut bytes = serde_json::to_vec(request)?;
     bytes.push(b'\n');
     let response = tokio::time::timeout(timeout, async {
-        input.write_all(&bytes).await?;
+        input
+            .write_all(&bytes)
+            .await
+            .context("Could not write the Telegram MTProto sender request")?;
         drop(input);
         let mut response = Vec::new();
         output
             .take((MAX_HELPER_RESPONSE + 1) as u64)
             .read_to_end(&mut response)
-            .await?;
+            .await
+            .context("Could not read the Telegram MTProto sender response")?;
         if response.len() > MAX_HELPER_RESPONSE {
-            bail!("Private Telegram file sender exceeded its response limit");
+            bail!("Telegram MTProto sender exceeded its response limit");
         }
-        let status = child.wait().await?;
+        let status = child
+            .wait()
+            .await
+            .context("Could not wait for the Telegram MTProto sender")?;
         let response: ReplyResponse = serde_json::from_slice(&response)
-            .map_err(|_| anyhow!("No verified result from the private Telegram file sender"))?;
+            .map_err(|_| anyhow!("No verified result from the Telegram MTProto sender"))?;
         if !status.success() || !response.ok {
             return Err(reply_error(&response).into());
         }
         Ok(())
     })
     .await;
-    response.context("Telegram original-file upload timed out")?
+    response.context("Telegram MTProto upload timed out")?
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -2123,6 +2135,8 @@ impl ReplyFailureInfo {
             "invalid_request",
             "rate_limited",
             "request_timeout",
+            "session_busy",
+            "session_storage_unavailable",
             "storage_unavailable",
             "telegram_error",
         ];
@@ -2180,7 +2194,12 @@ impl ReplyFailureInfo {
                 }
             }
         }
-        parts.push(self.category.to_owned());
+        let category = match self.category {
+            "session_busy" => "session busy",
+            "session_storage_unavailable" => "session storage unavailable",
+            category => category,
+        };
+        parts.push(category.to_owned());
         parts.join(", ")
     }
 }
@@ -2236,13 +2255,13 @@ impl std::fmt::Display for ReplyRejection {
             }
             Self::DeliveryUnknown(info) => write!(
                 formatter,
-                "Telegram attachment: {}. Telegram did not confirm whether the original file was delivered",
+                "Telegram MTProto attachment: {}. Telegram did not confirm whether the original file was delivered",
                 info.safe_summary()
             ),
             Self::Other(message, info) => {
                 write!(
                     formatter,
-                    "Telegram attachment: {}. {message}",
+                    "Telegram MTProto attachment: {}. {message}",
                     info.safe_summary()
                 )
             }
@@ -2282,6 +2301,8 @@ fn reply_error_fields(
                 | "file_unavailable"
                 | "storage_unavailable" => "The original file no longer matches the saved download",
                 "rate_limited" => "Telegram has temporarily limited uploads",
+                "session_storage_unavailable" => "Telegram session storage is unavailable",
+                "session_busy" => "Telegram session is busy; retry this task from /queue later",
                 "bot_identity_invalid" | "credentials_unavailable" => {
                     "The Telegram file sender could not authenticate"
                 }
@@ -2304,7 +2325,7 @@ fn unconfirmed_delivery_message(
     archive: &Path,
 ) -> String {
     let detail = info
-        .map(|info| format!("Telegram attachment: {}. ", info.safe_summary()))
+        .map(|info| format!("Telegram MTProto attachment: {}. ", info.safe_summary()))
         .unwrap_or_default();
     format!(
         "{detail}Telegram did not confirm delivery of {count} file(s). {}",
@@ -2319,7 +2340,7 @@ fn unconfirmed_instagram_delivery_message(
     archive: &Path,
 ) -> String {
     let detail = info
-        .map(|info| format!("Telegram attachment: {}. ", info.safe_summary()))
+        .map(|info| format!("Telegram MTProto attachment: {}. ", info.safe_summary()))
         .unwrap_or_default();
     format!(
         "{detail}Telegram did not confirm delivery of {count} file(s) in {groups} Instagram attachment group(s). {}",
@@ -3247,7 +3268,7 @@ print(json.dumps({"ok": True}))
         assert!(rejection.is_delivery_unknown());
         assert_eq!(
             rejection.to_string(),
-            "Telegram attachment: delivery_unknown. Telegram did not confirm whether the original file was delivered"
+            "Telegram MTProto attachment: delivery_unknown. Telegram did not confirm whether the original file was delivered"
         );
 
         let response = ReplyResponse {
@@ -3265,6 +3286,30 @@ print(json.dumps({"ok": True}))
                 .contains("final send, RPC 500, delivery_unknown")
         );
         assert_eq!(rejection.rpc_code(), Some(500));
+
+        for (category, safe_category, user_message) in [
+            (
+                "session_storage_unavailable",
+                "session storage unavailable",
+                "Telegram session storage is unavailable",
+            ),
+            (
+                "session_busy",
+                "session busy",
+                "Telegram session is busy; retry this task from /queue later",
+            ),
+        ] {
+            let rejection = reply_error_fields(Some(category), Some("auth"), None);
+            let text = rejection.to_string();
+            assert!(
+                text.starts_with(&format!(
+                    "Telegram MTProto attachment: authentication, {safe_category}."
+                )),
+                "{text}"
+            );
+            assert!(text.contains(user_message), "{text}");
+            assert!(!text.contains(category), "{text}");
+        }
 
         let invalid = ReplyFailureInfo::from_wire(
             Some("token=secret"),
@@ -3308,6 +3353,7 @@ print(json.dumps({"ok": True}))
             Some(&serde_json::json!({"kind":"rpc_error", "rpc_code":500})),
         );
         let message = unconfirmed_delivery_message(1, Some(&info), Path::new("/archive"));
+        assert!(message.starts_with("Telegram MTProto attachment: final send, RPC 500"));
         let detail_position = message.find("RPC 500").unwrap();
         let retry_position = message.find("Originals saved in /archive").unwrap();
         assert!(detail_position < retry_position);
@@ -3361,25 +3407,33 @@ print(json.dumps({"ok": True}))
         for (message, short_detail) in [
             (
                 retryable_reply_error(auth.into(), archive).to_string(),
-                "authentication, network error",
+                "Telegram MTProto attachment: authentication, network error",
             ),
             (
                 unconfirmed_delivery_message(1, Some(&duplicate), archive),
-                "final send, duplicate random ID, RPC 500",
+                "Telegram MTProto attachment: final send, duplicate random ID, RPC 500",
             ),
             (
                 retryable_reply_error(
-                    anyhow!("No verified result from the private Telegram file sender"),
+                    anyhow!("No verified result from the Telegram MTProto sender"),
                     archive,
                 )
                 .to_string(),
-                "No verified result from the private Telegram file sender",
+                "No verified result from the Telegram MTProto sender",
             ),
         ] {
             task.error = Some(message);
             let detail = crate::queue_task_detail_notice(&task).unwrap();
             assert!(detail.contains(short_detail), "{detail}");
         }
+
+        let busy = reply_error_fields(Some("session_busy"), Some("auth"), None);
+        task.error = Some(retryable_reply_error(busy.into(), archive).to_string());
+        let detail = crate::queue_task_detail_notice(&task).unwrap();
+        assert!(
+            detail.starts_with("Telegram MTProto attachment: authentication, session busy"),
+            "{detail}"
+        );
     }
 
     #[test]

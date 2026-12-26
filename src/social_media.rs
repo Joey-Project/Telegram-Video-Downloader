@@ -1014,7 +1014,9 @@ async fn run_instagram_with_recovery(
     let restored = match tempfile::tempdir() {
         Ok(scratch) => {
             command.env("TMPDIR", scratch.path());
-            run_worker_with_diagnostics(command, staging, WorkerDiagnosticKind::Instagram).await
+            run_worker_with_diagnostics(command, staging, WorkerDiagnosticKind::Instagram)
+                .await
+                .context("gallery-dl session recovery worker failed")
         }
         Err(error) => Err(error.into()),
     };
@@ -1137,7 +1139,9 @@ async fn run_instagram(
     command.arg("--cookies-from-browser");
     command.arg(format!("chrome/instagram.com:{}", profile.display()));
     command.arg("--").arg(url);
-    run_worker_with_diagnostics(command, staging, WorkerDiagnosticKind::Instagram).await
+    run_worker_with_diagnostics(command, staging, WorkerDiagnosticKind::Instagram)
+        .await
+        .context("gallery-dl worker failed")
 }
 
 async fn gallery_dl_supports_carousel_extractors(executable: &Path, staging: &Path) -> bool {
@@ -1381,7 +1385,8 @@ enum WorkerIssue {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum InstagramWorkerStage {
-    ExtractorApi,
+    InstagramApi,
+    GalleryDlRuntime,
     MediaTransfer,
     Unknown,
 }
@@ -1389,8 +1394,9 @@ enum InstagramWorkerStage {
 impl InstagramWorkerStage {
     fn label(self) -> &'static str {
         match self {
-            Self::ExtractorApi => "Instagram extractor/API",
-            Self::MediaTransfer => "media transfer",
+            Self::InstagramApi => "Instagram API",
+            Self::GalleryDlRuntime => "gallery-dl local error",
+            Self::MediaTransfer => "Instagram media transfer",
             Self::Unknown => "origin unknown",
         }
     }
@@ -1493,11 +1499,11 @@ impl WorkerDiagnostics {
             let (reported_stage, payload) = instagram_worker_error(&text);
             stage = reported_stage;
             let status = payload.and_then(|payload| match stage {
-                InstagramWorkerStage::ExtractorApi => error_payload_http_status(payload),
+                InstagramWorkerStage::InstagramApi => error_payload_http_status(payload),
                 InstagramWorkerStage::MediaTransfer => {
                     parse_status_digits(trim_status_quotes(payload))
                 }
-                InstagramWorkerStage::Unknown => None,
+                InstagramWorkerStage::GalleryDlRuntime | InstagramWorkerStage::Unknown => None,
             });
             if let Some(status) = failed_media_terminal_status(&text)
                 .filter(|&media_status| media_status == 429 || status != Some(429))
@@ -1513,6 +1519,16 @@ impl WorkerDiagnostics {
             }
             if issue == WorkerIssue::HttpStatus(429) {
                 failure = InstagramFailure::Rate;
+            }
+            if stage == InstagramWorkerStage::GalleryDlRuntime {
+                let runtime_stderr = text
+                    .lines()
+                    .filter(|line| gallery_dl_runtime_error_line(line))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if !runtime_stderr.is_empty() {
+                    issue = gallery_dl_runtime_issue(&runtime_stderr, failure);
+                }
             }
         }
         let retry_reason = if failure == InstagramFailure::Download && !provider_login_rejected {
@@ -1720,7 +1736,15 @@ fn instagram_worker_error(stderr: &str) -> (InstagramWorkerStage, Option<&str>) 
     let media_failed = stderr.lines().any(is_failed_download_line);
     for line in stderr.lines().rev() {
         if let Some(payload) = line.strip_prefix("[instagram][error] ") {
-            return (InstagramWorkerStage::ExtractorApi, Some(payload));
+            let stage =
+                if error_payload_http_status(payload).is_some() || provider_login_rejection(line) {
+                    InstagramWorkerStage::InstagramApi
+                } else if instagram_extractor_runtime_error(payload) {
+                    InstagramWorkerStage::GalleryDlRuntime
+                } else {
+                    InstagramWorkerStage::Unknown
+                };
+            return (stage, Some(payload));
         }
         if media_failed && let Some(payload) = http_warning_payload(line) {
             return (InstagramWorkerStage::MediaTransfer, Some(payload));
@@ -1729,7 +1753,51 @@ fn instagram_worker_error(stderr: &str) -> (InstagramWorkerStage, Option<&str>) 
     if media_failed {
         return (InstagramWorkerStage::MediaTransfer, None);
     }
+    if stderr.lines().any(gallery_dl_runtime_error_line) {
+        return (InstagramWorkerStage::GalleryDlRuntime, None);
+    }
     (InstagramWorkerStage::Unknown, None)
+}
+
+fn instagram_extractor_runtime_error(payload: &str) -> bool {
+    let payload = payload.trim_start();
+    payload.starts_with("an unexpected error occurred")
+        || payload.starts_with("unexpected parser failure")
+        || payload.starts_with("keyerror:")
+}
+
+fn gallery_dl_runtime_error_line(line: &str) -> bool {
+    if let Some(payload) = line.strip_prefix("[instagram][error] ") {
+        return instagram_extractor_runtime_error(payload);
+    }
+    if line.starts_with("[cookies][error] ") {
+        return true;
+    }
+    let Some(payload) = downloader_error_payload(line) else {
+        return false;
+    };
+    ["extractorerror:", "extractor error:"]
+        .iter()
+        .any(|prefix| payload.starts_with(prefix))
+}
+
+fn gallery_dl_runtime_issue(stderr: &str, failure: InstagramFailure) -> WorkerIssue {
+    let text = stderr.to_ascii_lowercase();
+    for line in text.lines() {
+        if line.starts_with("[cookies][error] ") {
+            return WorkerIssue::CookieError;
+        }
+        if line.starts_with("[instagram][error] unexpected parser failure")
+            || downloader_error_payload(line).is_some_and(|payload| {
+                ["extractorerror:", "extractor error:"]
+                    .iter()
+                    .any(|prefix| payload.starts_with(prefix))
+            })
+        {
+            return WorkerIssue::ExtractorError;
+        }
+    }
+    worker_issue(stderr, failure)
 }
 
 fn is_failed_download_line(line: &str) -> bool {
@@ -1987,10 +2055,17 @@ fn worker_failure_detail(
         })
         .unwrap_or_else(|| outcome.diagnostics.issue.label());
     match profile {
+        Some(role) if outcome.diagnostics.stage == InstagramWorkerStage::GalleryDlRuntime => {
+            format!(
+                "{}, {status}, {}, {issue}",
+                outcome.diagnostics.stage.label(),
+                role.label()
+            )
+        }
         Some(role) => format!(
-            "{tool} {status}, {}, {}, {issue}",
-            role.label(),
-            outcome.diagnostics.stage.label()
+            "{}, {tool} {status}, {}, {issue}",
+            outcome.diagnostics.stage.label(),
+            role.label()
         ),
         None => format!("{tool} {status}, {issue}"),
     }
@@ -3480,7 +3555,8 @@ for arg do
         'chrome/instagram.com:/test/primary-key-error')
             echo '[cookies][info] Extracted cookies' >&2; echo '[instagram][error] An unexpected error occurred: KeyError - '\''query'\''. /private/worker/path https://private.example/private/path?token=secret_token_123 account=@private_account' >&2; exit 7 ;;
         'chrome/instagram.com:/test/primary-extractor-error')
-            echo '[cookies][info] Extracted cookies' >&2; echo '[instagram][error] Unexpected parser failure for query /private/worker/path' >&2; exit 8 ;;
+            echo '[download][error] HttpError: '\''503 Service Unavailable'\'' https://private.example/stale?token=secret_token_123' >&2
+            echo '[instagram][error] Unexpected parser failure for query /private/worker/path' >&2; exit 8 ;;
         'chrome/instagram.com:/test/fallback-error')
             echo '[download][error] HTTP Error 503: Service Unavailable' >&2; exit 17 ;;
         'chrome/instagram.com:/test/fallback')
@@ -3533,7 +3609,7 @@ exit 2
                 assert_eq!(result.unwrap(), [staging.join("003.mp4")]);
             } else {
                 let detail = result.unwrap_err().to_string();
-                assert!(detail.contains("gallery-dl exit status"));
+                assert!(detail.contains("exit status"));
                 let expected_role = if case == "fallback-error" {
                     "fallback profile"
                 } else {
@@ -3547,7 +3623,7 @@ exit 2
                 if case == "http-error" {
                     assert!(detail.contains("Could not download the Instagram media"));
                     assert!(detail.starts_with(
-                        "gallery-dl exit status 22, primary profile, origin unknown, HTTP 403 — "
+                        "origin unknown, gallery-dl exit status 22, primary profile, HTTP 403 — "
                     ));
                     for secret in [
                         "secret_token_123",
@@ -3559,7 +3635,7 @@ exit 2
                     }
                 } else if case == "key-error" {
                     assert!(detail.starts_with(
-                        "gallery-dl exit status 7, primary profile, Instagram extractor/API, extractor KeyError — "
+                        "gallery-dl local error, exit status 7, primary profile, extractor KeyError — "
                     ));
                     assert!(detail.contains("extractor KeyError"));
                     assert!(!detail.contains("query"));
@@ -3572,30 +3648,31 @@ exit 2
                         assert!(!detail.contains(secret));
                     }
                 } else if case == "extractor-error" {
-                    assert!(detail.contains("no recognized stderr category"));
+                    assert!(detail.starts_with(
+                        "gallery-dl local error, exit status 8, primary profile, extractor error — "
+                    ));
+                    assert!(!detail.contains("HTTP 503"));
                     assert!(!detail.contains("cookie error"));
                     assert!(!detail.contains("query"));
                     assert!(!detail.contains("/private/worker/path"));
                 } else if case == "rate" {
-                    assert!(
-                        detail
-                            .starts_with("gallery-dl exit status 1, primary profile, Instagram extractor/API, HTTP 429 — ")
-                    );
+                    assert!(detail.starts_with(
+                        "Instagram API, gallery-dl exit status 1, primary profile, HTTP 429 — "
+                    ));
                 } else if case == "fallback-error" {
                     assert!(detail.starts_with(
                         "Instagram rejected the saved login; fallback also failed — "
                     ));
                     assert!(detail.contains(
-                        "gallery-dl exit status 17, fallback profile, origin unknown, HTTP 503 — "
+                        "origin unknown, gallery-dl exit status 17, fallback profile, HTTP 503 — "
                     ));
                 } else if case == "http-503" {
-                    assert!(
-                        detail
-                            .starts_with("gallery-dl exit status 25, primary profile, Instagram extractor/API, HTTP 503 — ")
-                    );
+                    assert!(detail.starts_with(
+                        "Instagram API, gallery-dl exit status 25, primary profile, HTTP 503 — "
+                    ));
                 } else if case == "query-status" {
                     assert!(detail.starts_with(
-                        "gallery-dl exit status 24, primary profile, origin unknown, no recognized stderr category — "
+                        "origin unknown, gallery-dl exit status 24, primary profile, no recognized stderr category — "
                     ));
                     assert!(!detail.contains("HTTP 427"));
                     assert!(!detail.contains("private.example"));
@@ -3831,11 +3908,9 @@ exit 2
         .await
         .unwrap_err()
         .to_string();
-        assert!(
-            detail.starts_with(
-                "gallery-dl exit status 1, primary profile, media transfer, HTTP 503 — "
-            )
-        );
+        assert!(detail.starts_with(
+            "Instagram media transfer, gallery-dl exit status 1, primary profile, HTTP 503 — "
+        ));
         assert_eq!(
             std::fs::read_to_string(counter_root.join("exhausted")).unwrap(),
             "3"
@@ -3855,11 +3930,9 @@ exit 2
         .await
         .unwrap_err()
         .to_string();
-        assert!(
-            detail.starts_with(
-                "gallery-dl exit status 1, primary profile, media transfer, HTTP 400 — "
-            )
-        );
+        assert!(detail.starts_with(
+            "Instagram media transfer, gallery-dl exit status 1, primary profile, HTTP 400 — "
+        ));
         assert_eq!(
             std::fs::read_to_string(counter_root.join("bad-request")).unwrap(),
             "1"
@@ -3878,11 +3951,9 @@ exit 2
         .await
         .unwrap_err()
         .to_string();
-        assert!(
-            detail.starts_with(
-                "gallery-dl exit status 1, primary profile, media transfer, HTTP 400 — "
-            )
-        );
+        assert!(detail.starts_with(
+            "Instagram media transfer, gallery-dl exit status 1, primary profile, HTTP 400 — "
+        ));
         assert_eq!(
             std::fs::read_to_string(counter_root.join("mixed-status")).unwrap(),
             "1"
@@ -3900,9 +3971,11 @@ exit 2
         .await
         .unwrap_err()
         .to_string();
-        assert!(detail.starts_with(
-            "gallery-dl exit status 1, primary profile, Instagram extractor/API, HTTP 429 — "
-        ));
+        assert!(
+            detail.starts_with(
+                "Instagram API, gallery-dl exit status 1, primary profile, HTTP 429 — "
+            )
+        );
         assert_eq!(
             std::fs::read_to_string(counter_root.join("rate-limit")).unwrap(),
             "1"
@@ -3961,11 +4034,9 @@ exit 2
         .await
         .unwrap_err()
         .to_string();
-        assert!(
-            detail.starts_with(
-                "gallery-dl exit status 1, primary profile, media transfer, HTTP 503 — "
-            )
-        );
+        assert!(detail.starts_with(
+            "Instagram media transfer, gallery-dl exit status 1, primary profile, HTTP 503 — "
+        ));
         assert_eq!(
             std::fs::read_to_string(counter_root.join("partial")).unwrap(),
             "1"
@@ -4203,7 +4274,8 @@ exit 2
         .await
         .unwrap_err()
         .to_string();
-        assert!(error.contains("media transfer, HTTP 503"), "{error}");
+        assert!(error.contains("Instagram media transfer"), "{error}");
+        assert!(error.contains("HTTP 503"), "{error}");
         assert!(!error.contains("private.example"), "{error}");
         assert!(!error.contains("synthetic-secret"), "{error}");
         assert_eq!(

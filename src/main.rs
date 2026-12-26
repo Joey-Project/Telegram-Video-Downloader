@@ -22343,7 +22343,7 @@ print(json.dumps({"ok": True}))
         for (ordinal, (id, detail, headline)) in [
             (
                 "instagram-rate-limit",
-                "gallery-dl exit status 1, primary profile, Instagram extractor/API, HTTP 429",
+                "Instagram API, gallery-dl exit status 1, primary profile, HTTP 429",
                 "Instagram has temporarily limited downloads",
             ),
             (
@@ -22353,7 +22353,7 @@ print(json.dumps({"ok": True}))
             ),
             (
                 "instagram-attachment-error",
-                "Telegram attachment: final send, duplicate random ID, RPC 500",
+                "Telegram MTProto attachment: final send, duplicate random ID, RPC 500",
                 "Telegram did not confirm delivery",
             ),
         ]
@@ -22425,9 +22425,15 @@ print(json.dumps({"ok": True}))
         )
         .unwrap();
         assert!(text.encode_utf16().count() <= QUEUE_PAGE_MAX_TEXT_UNITS);
-        assert!(text.contains("Instagram extractor/API, HTTP 429"), "{text}");
+        assert!(
+            text.contains("Instagram API, gallery-dl exit status 1"),
+            "{text}"
+        );
         assert!(text.contains("[Share resolution: HTTP 400]"), "{text}");
-        assert!(text.contains("RPC 500"), "{text}");
+        assert!(
+            text.contains("Telegram MTProto attachment: final send, duplicate random ID, RPC 500"),
+            "{text}"
+        );
         assert_eq!(text.matches("Title: Collection").count(), 7);
         let rows = keyboard.unwrap().inline_keyboard;
         assert_eq!(rows.len(), 10);
