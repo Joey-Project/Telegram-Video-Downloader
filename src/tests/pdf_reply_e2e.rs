@@ -18,7 +18,7 @@ async fn completed_document_reply_preserves_artifact_when_attachment_fails_e2e()
             "attachment-failure",
             "/pdf https://example.test/report.pdf",
             false,
-            "Telegram did not confirm delivery of the PDF attachment.",
+            "Telegram MTProto attachment: rate_limited. Telegram has temporarily limited uploads",
         ),
         (
             "automatic-zhihu",
@@ -42,7 +42,7 @@ async fn completed_document_reply_preserves_artifact_when_attachment_fails_e2e()
             "html-attachment-failure",
             "/html https://example.test/report",
             false,
-            "Telegram did not confirm delivery of the HTML archive attachment.",
+            "Telegram MTProto attachment: rate_limited. Telegram has temporarily limited uploads",
         ),
     ]
     .into_iter()

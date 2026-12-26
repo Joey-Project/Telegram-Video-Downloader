@@ -15737,58 +15737,76 @@ async fn run_queued_job(
     }
 
     let completion_progress = progress_tx.clone();
-    let result = release_download_permit_after(
-        permit,
-        select_worker_result_or_cancel(&cancel, async {
-            if is_bilibili_episode_group(&job) {
-                return run_bilibili_episode_group(
-                    &config,
-                    &job,
-                    updated_task.bilibili_attempt.clone(),
-                    updated_task.plan.clone(),
-                    Some(progress_tx),
-                )
-                .await;
-            }
-            match run_mode {
-                JobRunMode::Duplicate(duplicate_run) => {
-                    run_job_with_duplicate_action(
+    let direct_social_url = match (&run_mode, &job) {
+        (JobRunMode::Direct, JobRequest::Social { url }) => Some(url.as_str()),
+        _ => None,
+    };
+    let result = if let Some(url) = direct_social_url {
+        let result = select_worker_result_or_cancel(
+            &cancel,
+            social_media_job::run(
+                &config,
+                &updated_task,
+                url,
+                Some(&progress_tx),
+                Some(permit),
+            ),
+        )
+        .await;
+        // Allow the completion path to close the progress stream after delivery.
+        drop(progress_tx);
+        result
+    } else {
+        release_download_permit_after(
+            permit,
+            select_worker_result_or_cancel(&cancel, async {
+                if is_bilibili_episode_group(&job) {
+                    return run_bilibili_episode_group(
                         &config,
                         &job,
-                        duplicate_run.action,
-                        &duplicate_run.duplicate,
-                        Some(progress_tx),
-                    )
-                    .await
-                }
-                JobRunMode::StagedKeepBoth => {
-                    run_video_job_staged_keep_both_with_plan(
-                        &config,
-                        &job,
+                        updated_task.bilibili_attempt.clone(),
                         updated_task.plan.clone(),
                         Some(progress_tx),
                     )
-                    .await
+                    .await;
                 }
-                JobRunMode::Direct => match &job {
-                    JobRequest::Social { url } => {
-                        social_media_job::run(&config, &updated_task, url, Some(&progress_tx)).await
-                    }
-                    JobRequest::Pdf { url } => {
-                        run_pdf_job(
+                match run_mode {
+                    JobRunMode::Duplicate(duplicate_run) => {
+                        run_job_with_duplicate_action(
                             &config,
-                            url,
-                            pdf_reply_job::permits_zhihu_profile(&config, &updated_task),
+                            &job,
+                            duplicate_run.action,
+                            &duplicate_run.duplicate,
                             Some(progress_tx),
                         )
                         .await
                     }
-                    _ => run_job(&config, &job, Some(progress_tx)).await,
-                },
-            }
-        }),
-    )
-    .await;
+                    JobRunMode::StagedKeepBoth => {
+                        run_video_job_staged_keep_both_with_plan(
+                            &config,
+                            &job,
+                            updated_task.plan.clone(),
+                            Some(progress_tx),
+                        )
+                        .await
+                    }
+                    JobRunMode::Direct => match &job {
+                        JobRequest::Pdf { url } => {
+                            run_pdf_job(
+                                &config,
+                                url,
+                                pdf_reply_job::permits_zhihu_profile(&config, &updated_task),
+                                Some(progress_tx),
+                            )
+                            .await
+                        }
+                        _ => run_job(&config, &job, Some(progress_tx)).await,
+                    },
+                }
+            }),
+        )
+        .await
+    };
     drop(site_permit);
     let mut bilibili_attempt = completion_progress.bilibili_attempt_snapshot();
     if (result.is_none() || result.as_ref().is_some_and(Result::is_err))
@@ -15956,9 +15974,14 @@ async fn run_queued_job(
                                     error = %redact_sensitive_text(&format!("{err:#}")),
                                     "completed document was saved but its Telegram reply could not be sent"
                                 );
-                                format!(
-                                    "{success_message}\nTelegram did not confirm delivery of the {reply_format} attachment."
-                                )
+                                let attachment_error =
+                                    social_media_job::safe_reply_rejection_message(&err)
+                                        .unwrap_or_else(|| {
+                                            format!(
+                                                "Telegram did not confirm delivery of the {reply_format} attachment."
+                                            )
+                                        });
+                                format!("{success_message}\n{attachment_error}")
                             }
                         }
                     } else {
@@ -20287,6 +20310,7 @@ import hashlib
 import json
 from pathlib import Path
 import sys
+import time
 
 request = json.load(sys.stdin)
 file = Path(request["file_path"])
@@ -20296,6 +20320,15 @@ assert file.name == request["file_name"]
 log = Path(__file__).with_name("replies.jsonl")
 with log.open("a") as stream:
     stream.write(json.dumps(request) + "\n")
+if file.name == "001.mp4":
+    started = Path(__file__).with_name("mtproto-send-started")
+    release = Path(__file__).with_name("mtproto-send-release")
+    started.touch()
+    deadline = time.monotonic() + 5
+    while not release.exists():
+        if time.monotonic() >= deadline:
+            sys.exit(2)
+        time.sleep(0.01)
 if file.name == "002.mp4":
     first_failure = log.with_name("first-failure")
     if not first_failure.exists():
@@ -20361,6 +20394,29 @@ print(json.dumps({"ok": True}))
         assert_eq!(offset, Some(2_003));
         assert!(queue.get("u2001-0").unwrap().is_none());
 
+        let mtproto_started = root.join("mtproto-send-started");
+        let mtproto_release = root.join("mtproto-send-release");
+        tokio_timeout(Duration::from_secs(10), async {
+            loop {
+                if mtproto_started.exists() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("mock MTProto sender should start");
+        let unrelated_download_permit = tokio_timeout(
+            Duration::from_secs(1),
+            Arc::clone(&context.job_dispatch.download_semaphore).acquire_owned(),
+        )
+        .await;
+        fs::write(&mtproto_release, b"continue").expect("mock sender should be released");
+        let unrelated_download_permit = unrelated_download_permit
+            .expect("blocked MTProto delivery should release download capacity")
+            .expect("download semaphore should remain open");
+        drop(unrelated_download_permit);
+
         tokio_timeout(Duration::from_secs(30), async {
             loop {
                 let request = requests.recv().await.expect("fake Telegram API ended");
@@ -20393,7 +20449,7 @@ print(json.dumps({"ok": True}))
         let mut other_bot = context.config.as_ref().clone();
         other_bot.telegram.token = format!("{}:{}", bot_id + 1, "test-token");
         let wrong_bot_error =
-            social_media_job::run(&other_bot, &failed, &failed.original_url, None)
+            social_media_job::run(&other_bot, &failed, &failed.original_url, None, None)
                 .await
                 .unwrap_err();
         assert!(wrong_bot_error.to_string().contains("Bot that received"));

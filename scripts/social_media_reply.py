@@ -165,6 +165,7 @@ def _load_telethon() -> TelegramBindings:
         from telethon.errors import (
             AuthKeyDuplicatedError,
             AuthKeyInvalidError,
+            AuthKeyNotFound,
             AuthKeyUnregisteredError,
             SessionExpiredError,
             SessionRevokedError,
@@ -200,6 +201,7 @@ def _load_telethon() -> TelegramBindings:
         auth_loss_error_types=(
             AuthKeyDuplicatedError,
             AuthKeyInvalidError,
+            AuthKeyNotFound,
             AuthKeyUnregisteredError,
             SessionExpiredError,
             SessionRevokedError,

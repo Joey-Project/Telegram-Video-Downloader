@@ -162,6 +162,7 @@ pub(crate) async fn run(
     task: &TaskRecord,
     url: &str,
     progress: Option<&JobProgressSender>,
+    download_permit: Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> Result<JobReport> {
     ensure!(
         owner_matches(
@@ -198,6 +199,7 @@ pub(crate) async fn run(
         ))
         .await?
     };
+    drop(download_permit);
 
     // Preserve the original delivery mode across retries, including v1 archives
     // whose standalone sends may have reached Telegram without a local receipt.
@@ -2271,6 +2273,12 @@ impl std::fmt::Display for ReplyRejection {
 
 impl std::error::Error for ReplyRejection {}
 
+pub(crate) fn safe_reply_rejection_message(error: &anyhow::Error) -> Option<String> {
+    error
+        .downcast_ref::<ReplyRejection>()
+        .map(ToString::to_string)
+}
+
 fn reply_error(response: &ReplyResponse) -> ReplyRejection {
     if response.error.as_deref() == Some("file_too_large")
         && let Some(index) = response.file_index
@@ -2302,7 +2310,7 @@ fn reply_error_fields(
                 | "storage_unavailable" => "The original file no longer matches the saved download",
                 "rate_limited" => "Telegram has temporarily limited uploads",
                 "session_storage_unavailable" => "Telegram session storage is unavailable",
-                "session_busy" => "Telegram session is busy; retry this task from /queue later",
+                "session_busy" => "Telegram session is busy",
                 "bot_identity_invalid" | "credentials_unavailable" => {
                     "The Telegram file sender could not authenticate"
                 }
@@ -3293,11 +3301,7 @@ print(json.dumps({"ok": True}))
                 "session storage unavailable",
                 "Telegram session storage is unavailable",
             ),
-            (
-                "session_busy",
-                "session busy",
-                "Telegram session is busy; retry this task from /queue later",
-            ),
+            ("session_busy", "session busy", "Telegram session is busy"),
         ] {
             let rejection = reply_error_fields(Some(category), Some("auth"), None);
             let text = rejection.to_string();
@@ -3309,6 +3313,9 @@ print(json.dumps({"ok": True}))
             );
             assert!(text.contains(user_message), "{text}");
             assert!(!text.contains(category), "{text}");
+            if category == "session_busy" {
+                assert!(!text.contains("/queue"), "{text}");
+            }
         }
 
         let invalid = ReplyFailureInfo::from_wire(

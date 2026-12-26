@@ -50,6 +50,10 @@ class AuthKeyUnregisteredError(Exception):
     pass
 
 
+class AuthKeyNotFound(Exception):
+    pass
+
+
 class FakeFloodWaitError(Exception):
     def __init__(self):
         self.code = 420
@@ -190,7 +194,7 @@ class FakeBindings:
         return reply.TelegramBindings(
             client_type=self.client_type,
             string_session_type=FakeStringSession,
-            auth_loss_error_types=(AuthKeyUnregisteredError,),
+            auth_loss_error_types=(AuthKeyUnregisteredError, AuthKeyNotFound),
             user_migrate_error_type=UserMigrateError,
             input_peer_user_type=self.input_peer_user_type,
             input_media_uploaded_document_type=self.input_media_uploaded_document_type,
@@ -371,26 +375,27 @@ class SocialMediaReplyTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_expired_cached_session_is_repaired_once_before_sending(self):
         request, _ = self._request()
-        await reply.send_reply(
-            request, {"api_id": 123, "api_hash": "test"}, self.bindings.as_bindings()
-        )
-        FakeClient.connect_error = AuthKeyUnregisteredError()
+        credentials = {"api_id": 123, "api_hash": "test"}
+        bindings = self.bindings.as_bindings()
+        await reply.send_reply(request, credentials, bindings)
+        for lost_key in (AuthKeyUnregisteredError, AuthKeyNotFound):
+            with self.subTest(error=lost_key.__name__):
+                client_count = len(FakeClient.instances)
+                FakeClient.connect_error = lost_key()
+                await reply.send_reply(request, credentials, bindings)
 
-        await reply.send_reply(
-            request, {"api_id": 123, "api_hash": "test"}, self.bindings.as_bindings()
-        )
-
-        _, expired_client, repaired_client = FakeClient.instances
-        self.assertTrue(expired_client.disconnected)
-        self.assertEqual(expired_client.calls, [])
-        self.assertEqual(repaired_client.start_attempts, 1)
-        self.assertEqual(
-            sum(
-                type(call) is self.bindings.send_media_request_type
-                for call in repaired_client.calls
-            ),
-            1,
-        )
+                self.assertEqual(len(FakeClient.instances), client_count + 2)
+                expired_client, repaired_client = FakeClient.instances[-2:]
+                self.assertTrue(expired_client.disconnected)
+                self.assertEqual(expired_client.calls, [])
+                self.assertEqual(repaired_client.start_attempts, 1)
+                self.assertEqual(
+                    sum(
+                        type(call) is self.bindings.send_media_request_type
+                        for call in repaired_client.calls
+                    ),
+                    1,
+                )
 
     async def test_cached_flood_wait_is_not_reauthenticated_or_invalidated(self):
         request, _ = self._request()
@@ -541,7 +546,7 @@ class SocialMediaReplyTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_auth_loss_during_final_send_is_unknown_and_invalidates_without_retry(self):
         request, _ = self._request()
-        FakeClient.send_error = AuthKeyUnregisteredError()
+        FakeClient.send_error = AuthKeyNotFound()
 
         with self.assertRaises(reply.ReplyError) as raised:
             await reply.send_reply(

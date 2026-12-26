@@ -1374,6 +1374,7 @@ impl InstagramFailure {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WorkerIssue {
     HttpStatus(u16),
+    InstagramRedirect(&'static str),
     ExtractorKeyError,
     ExtractorError,
     CookieError,
@@ -1460,6 +1461,7 @@ impl WorkerIssue {
     fn label(self) -> String {
         match self {
             Self::HttpStatus(status) => format!("HTTP {status}"),
+            Self::InstagramRedirect(page) => format!("redirected to {page} page"),
             Self::ExtractorKeyError => "extractor KeyError".into(),
             Self::ExtractorError => "extractor error".into(),
             Self::CookieError => "cookie error".into(),
@@ -1520,13 +1522,20 @@ impl WorkerDiagnostics {
             if issue == WorkerIssue::HttpStatus(429) {
                 failure = InstagramFailure::Rate;
             }
-            if stage == InstagramWorkerStage::GalleryDlRuntime {
+            if stage == InstagramWorkerStage::InstagramApi
+                && let Some(redirect) = payload.and_then(instagram_api_redirect)
+            {
+                issue = redirect;
+            } else if stage == InstagramWorkerStage::GalleryDlRuntime
+                || (stage == InstagramWorkerStage::Unknown && retry_reason.is_none())
+            {
                 let runtime_stderr = text
                     .lines()
                     .filter(|line| gallery_dl_runtime_error_line(line))
                     .collect::<Vec<_>>()
                     .join("\n");
                 if !runtime_stderr.is_empty() {
+                    stage = InstagramWorkerStage::GalleryDlRuntime;
                     issue = gallery_dl_runtime_issue(&runtime_stderr, failure);
                 }
             }
@@ -1736,14 +1745,16 @@ fn instagram_worker_error(stderr: &str) -> (InstagramWorkerStage, Option<&str>) 
     let media_failed = stderr.lines().any(is_failed_download_line);
     for line in stderr.lines().rev() {
         if let Some(payload) = line.strip_prefix("[instagram][error] ") {
-            let stage =
-                if error_payload_http_status(payload).is_some() || provider_login_rejection(line) {
-                    InstagramWorkerStage::InstagramApi
-                } else if instagram_extractor_runtime_error(payload) {
-                    InstagramWorkerStage::GalleryDlRuntime
-                } else {
-                    InstagramWorkerStage::Unknown
-                };
+            let stage = if error_payload_http_status(payload).is_some()
+                || provider_login_rejection(line)
+                || instagram_api_redirect(payload).is_some()
+            {
+                InstagramWorkerStage::InstagramApi
+            } else if instagram_extractor_runtime_error(payload) {
+                InstagramWorkerStage::GalleryDlRuntime
+            } else {
+                InstagramWorkerStage::Unknown
+            };
             return (stage, Some(payload));
         }
         if media_failed && let Some(payload) = http_warning_payload(line) {
@@ -1757,6 +1768,19 @@ fn instagram_worker_error(stderr: &str) -> (InstagramWorkerStage, Option<&str>) 
         return (InstagramWorkerStage::GalleryDlRuntime, None);
     }
     (InstagramWorkerStage::Unknown, None)
+}
+
+fn instagram_api_redirect(payload: &str) -> Option<WorkerIssue> {
+    let (page, _) = payload
+        .strip_prefix("http redirect to ")?
+        .split_once(" page (")?;
+    let page = match page {
+        "login" => "login",
+        "challenge" => "challenge",
+        "home" => "home",
+        _ => return None,
+    };
+    Some(WorkerIssue::InstagramRedirect(page))
 }
 
 fn instagram_extractor_runtime_error(payload: &str) -> bool {
@@ -4445,6 +4469,34 @@ exit 2
             .count()
                 < 96
         );
+    }
+
+    #[test]
+    fn instagram_diagnostics_keep_provider_redirects_and_local_cookie_errors_distinct() {
+        let logs = [
+            (
+                "[cookies][error] Failed to decrypt cookies\n[instagram][error] HTTP redirect to login page (https://private.example/secret)",
+                InstagramWorkerStage::InstagramApi,
+                WorkerIssue::InstagramRedirect("login"),
+            ),
+            (
+                "[instagram][error] HTTP redirect to challenge page (https://private.example/secret)",
+                InstagramWorkerStage::InstagramApi,
+                WorkerIssue::InstagramRedirect("challenge"),
+            ),
+            (
+                "[cookies][error] Failed to decrypt cookies\n[instagram][error] Operation failed",
+                InstagramWorkerStage::GalleryDlRuntime,
+                WorkerIssue::CookieError,
+            ),
+        ];
+        for (stderr, stage, issue) in logs {
+            let diagnostics = WorkerDiagnostics::parse(stderr, WorkerDiagnosticKind::Instagram);
+            assert_eq!(diagnostics.stage, stage);
+            assert_eq!(diagnostics.issue, issue);
+            assert!(!diagnostics.provider_login_rejected);
+            assert!(diagnostics.retry_reason.is_none());
+        }
     }
 
     #[test]
