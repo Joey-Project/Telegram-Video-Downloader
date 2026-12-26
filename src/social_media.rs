@@ -250,28 +250,29 @@ fn instagram_share_request_error(error: reqwest::Error) -> InstagramShareRequest
     if error.is_timeout() {
         return InstagramShareRequestError::Timeout;
     }
-    if error.is_connect() {
-        let mut source = error.source();
-        while let Some(cause) = source {
-            if let Some(io_error) = cause.downcast_ref::<std::io::Error>()
-                && matches!(
-                    io_error.kind(),
-                    std::io::ErrorKind::ConnectionRefused
-                        | std::io::ErrorKind::ConnectionReset
-                        | std::io::ErrorKind::ConnectionAborted
-                        | std::io::ErrorKind::NotConnected
-                        | std::io::ErrorKind::BrokenPipe
-                        | std::io::ErrorKind::WouldBlock
-                        | std::io::ErrorKind::Interrupted
-                )
-            {
-                return InstagramShareRequestError::Connection;
-            }
-            source = cause.source();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        if let Some(io_error) = cause.downcast_ref::<std::io::Error>()
+            && matches!(
+                io_error.kind(),
+                std::io::ErrorKind::ConnectionRefused
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::NotConnected
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::WouldBlock
+                    | std::io::ErrorKind::Interrupted
+            )
+        {
+            return InstagramShareRequestError::Connection;
         }
-        return InstagramShareRequestError::ConnectionUnverified;
+        source = cause.source();
     }
-    InstagramShareRequestError::Other
+    if error.is_connect() {
+        InstagramShareRequestError::ConnectionUnverified
+    } else {
+        InstagramShareRequestError::Other
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -2525,6 +2526,135 @@ exit 39
         assert!(
             requests.iter().all(|(url, _)| url.as_str()
                 == "https://www.instagram.com/share/TransientShareSynthetic/")
+        );
+    }
+
+    #[tokio::test]
+    async fn instagram_share_resolution_retries_reset_after_http_request_was_sent() {
+        use std::os::fd::AsRawFd;
+        use tokio::net::TcpListener;
+
+        async fn read_request_headers(stream: &mut tokio::net::TcpStream) -> Vec<u8> {
+            let mut request = Vec::new();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                let mut buffer = [0_u8; 256];
+                while request.len() < 16 * 1024 && !request.ends_with(b"\r\n\r\n") {
+                    let count = stream
+                        .read(&mut buffer)
+                        .await
+                        .expect("read request headers");
+                    if count == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buffer[..count]);
+                }
+            })
+            .await
+            .expect("request headers arrive within the bound");
+            assert!(request.ends_with(b"\r\n\r\n"), "complete request headers");
+            request
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback listener");
+        let address = listener.local_addr().expect("listener address");
+        let server = tokio::spawn(async move {
+            let (mut first, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+                .await
+                .expect("first request is accepted within the bound")
+                .expect("accept first request");
+            let first_request = read_request_headers(&mut first).await;
+            assert!(first_request.starts_with(b"GET /share/ResetShareSynthetic/ HTTP/1.1\r\n"));
+
+            let linger = libc::linger {
+                l_onoff: 1,
+                l_linger: 0,
+            };
+            // SAFETY: `first` is a live TCP socket and `linger` points to a valid
+            // value for the duration of this setsockopt call.
+            let result = unsafe {
+                libc::setsockopt(
+                    first.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_LINGER,
+                    (&linger as *const libc::linger).cast(),
+                    std::mem::size_of::<libc::linger>() as libc::socklen_t,
+                )
+            };
+            assert_eq!(result, 0, "configure reset on close");
+            drop(first);
+
+            let (mut second, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+                .await
+                .expect("retry request is accepted within the bound")
+                .expect("accept retry request");
+            let second_request = read_request_headers(&mut second).await;
+            assert!(second_request.starts_with(b"GET /share/ResetShareSynthetic/ HTTP/1.1\r\n"));
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                tokio::io::AsyncWriteExt::write_all(
+                    &mut second,
+                    b"HTTP/1.1 302 Found\r\nLocation: /reel/ResolvedAfterResetSynthetic/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                ),
+            )
+            .await
+            .expect("response write completes within the bound")
+            .expect("write redirect response");
+        });
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .timeout(Duration::from_secs(2))
+            .build()
+            .expect("build local-only test client");
+        let resolved = resolve_instagram_share_url_with(
+            "https://www.instagram.com/share/ResetShareSynthetic/?igsh=ignored",
+            tokio::time::Instant::now() + Duration::from_secs(5),
+            |mut url, timeout| {
+                let client = client.clone();
+                async move {
+                    url.set_scheme("http").expect("use plain HTTP on loopback");
+                    url.set_host(Some("127.0.0.1"))
+                        .expect("replace request host");
+                    url.set_port(Some(address.port()))
+                        .expect("replace request port");
+                    client
+                        .get(url)
+                        .timeout(timeout)
+                        .send()
+                        .await
+                        .map(|response| InstagramShareHttpResponse {
+                            status: response.status(),
+                            location: response
+                                .headers()
+                                .get(reqwest::header::LOCATION)
+                                .and_then(|value| value.to_str().ok())
+                                .map(str::to_owned),
+                            retry_after: None,
+                        })
+                        .map_err(|error| {
+                            assert!(
+                                !error.is_connect(),
+                                "request reached the server before reset"
+                            );
+                            instagram_share_request_error(error)
+                        })
+                }
+            },
+        )
+        .await
+        .expect("reset request is retried and redirect is resolved");
+
+        tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .expect("loopback server completes within the bound")
+            .expect("loopback server task succeeds");
+        assert_eq!(
+            resolved,
+            "https://www.instagram.com/reel/ResolvedAfterResetSynthetic/"
         );
     }
 
